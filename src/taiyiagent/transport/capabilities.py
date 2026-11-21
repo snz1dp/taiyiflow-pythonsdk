@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeAlias, cast
 
-from ..errors import ProtocolError
+from ..errors import ApiError, ConfigurationError, ProtocolError
 from .config import FlowMetadata, ServiceConfig
 from .rest import RestClient, path_segment
 
@@ -26,6 +26,10 @@ def _object(value: object, operation: str) -> JsonObject:
     if not isinstance(value, dict):
         raise ProtocolError(f"{operation} response must be an object")
     return cast(JsonObject, value)
+
+
+def _query(params: Mapping[str, object]) -> dict[str, object]:
+    return {key: value for key, value in params.items() if value is not None}
 
 
 class SessionClient:
@@ -739,6 +743,196 @@ async def _read_file_chunks(source: Path, chunk_size: int = 1024 * 1024) -> Asyn
             yield chunk
     finally:
         await asyncio.to_thread(handle.close)
+
+
+class IntentionClient:
+    """Run/message intention records, used as a fallback after stream close."""
+
+    def __init__(self, rest: RestClient) -> None:
+        self._rest = rest
+
+    async def for_run(self, flow_id: str, run_id: str) -> JsonObject | None:
+        return await self._get_or_null(
+            f"/api/v1/agents/flows/{path_segment(flow_id)}/runs/{path_segment(run_id)}/intention"
+        )
+
+    async def for_message(self, flow_id: str, message_id: str) -> JsonObject | None:
+        return await self._get_or_null(
+            f"/api/v1/agents/flows/{path_segment(flow_id)}/messages/"
+            f"{path_segment(message_id)}/intention"
+        )
+
+    async def _get_or_null(self, path: str) -> JsonObject | None:
+        try:
+            return _object(await self._rest.get(path), "Intention")
+        except ApiError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+
+
+class ClientDirectoryClient:
+    """Initiator-side directory for remote subtask dispatch.
+
+    Callers must filter out connections with ``can_receive_task == false`` (e.g. dialogue
+    voice connections) before dispatching; the SDK does not filter them automatically.
+    """
+
+    def __init__(self, rest: RestClient) -> None:
+        self._rest = rest
+
+    async def online_desktops(self) -> JsonObject:
+        return _object(
+            await self._rest.get("/api/v1/agents/client/online-desktops"), "Online desktops"
+        )
+
+    async def principals(self) -> JsonObject:
+        return _object(await self._rest.get("/api/v1/agents/client/principals"), "Principals")
+
+
+class QuotaCreditClient:
+    """Quota and credit preflight; check before chat so exhaustion is a structured result.
+
+    HTTP 4003 is a WebSocket close code (quota_session_exceeded), not an HTTP status.
+    """
+
+    def __init__(self, rest: RestClient) -> None:
+        self._rest = rest
+
+    async def current_usage(self) -> JsonObject:
+        return _object(await self._rest.get("/api/v1/quotas/usage/current"), "Quota usage")
+
+    async def check_quota(self, required_credits: int) -> JsonObject:
+        if required_credits < 1:
+            raise ConfigurationError("required_credits must be >= 1")
+        return _object(
+            await self._rest.post("/api/v1/quotas/check", {"required_credits": required_credits}),
+            "Quota check",
+        )
+
+    async def balance(self, owner_appid: str | None = None) -> JsonObject:
+        return _object(
+            await self._rest.get(
+                "/api/v1/credits/balance", params=_query({"owner_appid": owner_appid})
+            ),
+            "Credit balance",
+        )
+
+    async def check_credits(
+        self,
+        model_key: str,
+        *,
+        model_feature: str | None = None,
+        estimated_input_tokens: int | None = None,
+        estimated_output_tokens: int | None = None,
+        owner_appid: str | None = None,
+    ) -> JsonObject:
+        body: JsonObject = {"model_key": model_key}
+        if model_feature is not None:
+            body["model_feature"] = model_feature
+        if estimated_input_tokens is not None:
+            body["estimated_input_tokens"] = estimated_input_tokens
+        if estimated_output_tokens is not None:
+            body["estimated_output_tokens"] = estimated_output_tokens
+        if owner_appid is not None:
+            body["owner_appid"] = owner_appid
+        return _object(await self._rest.post("/api/v1/credits/check", body), "Credit check")
+
+
+class PlatformProbeClient:
+    """Liveness/readiness probes (unauthenticated) and server version (authenticated)."""
+
+    def __init__(self, rest: RestClient) -> None:
+        self._rest = rest
+
+    async def health(self) -> JsonObject:
+        return _object(await self._rest.get_anonymous("/health"), "Health probe")
+
+    async def health_check(self) -> JsonObject:
+        return _object(await self._rest.get_anonymous("/api/health_check"), "Health check")
+
+    async def version(self) -> JsonObject:
+        return _object(await self._rest.get("/api/v1/version"), "Server version")
+
+
+class AgentAppClient:
+    """Read-only agent app catalog; installation lifecycle stays on the platform/desktop.
+
+    ``get``/``download``/``icon`` wrap backend endpoints that the Java SDK does not expose;
+    download artifacts may be zip/tgz/tar.gz and icon returns 404 for non-image icons.
+    """
+
+    def __init__(self, rest: RestClient) -> None:
+        self._rest = rest
+
+    async def list(
+        self, *, installed_only: bool | None = None, offset: int = 0, limit: int = 100
+    ) -> JsonValue:
+        return _json(
+            await self._rest.get(
+                "/api/v1/agents/agent-apps",
+                params=_query({"installed_only": installed_only, "offset": offset, "limit": limit}),
+            )
+        )
+
+    async def get(self, app_id: str) -> JsonObject:
+        return _object(
+            await self._rest.get(f"/api/v1/agents/agent-apps/{path_segment(app_id)}"), "Agent app"
+        )
+
+    async def download(self, app_id: str) -> bytes:
+        return await self._rest.get_bytes(
+            f"/api/v1/agents/agent-apps/{path_segment(app_id)}/download"
+        )
+
+    async def icon(self, app_id: str) -> bytes:
+        return await self._rest.get_bytes(f"/api/v1/agents/agent-apps/{path_segment(app_id)}/icon")
+
+
+class AgentPluginClient:
+    """Read-only agent plugin catalog; install/uninstall/enable are desktop lifecycle operations.
+
+    ``terminal_type`` is one of desktop|web|cli (validated by the backend). ``get``/``download``
+    wrap backend endpoints absent from the Java SDK; plugins have no icon endpoint.
+    """
+
+    def __init__(self, rest: RestClient) -> None:
+        self._rest = rest
+
+    async def list(
+        self,
+        *,
+        installed_only: bool | None = None,
+        agent_app_id: str | None = None,
+        terminal_type: str | None = None,
+        offset: int = 0,
+        limit: int = 100,
+    ) -> JsonValue:
+        return _json(
+            await self._rest.get(
+                "/api/v1/agents/plugins",
+                params=_query(
+                    {
+                        "installed_only": installed_only,
+                        "agent_app_id": agent_app_id,
+                        "terminal_type": terminal_type,
+                        "offset": offset,
+                        "limit": limit,
+                    }
+                ),
+            )
+        )
+
+    async def get(self, plugin_id: str) -> JsonObject:
+        return _object(
+            await self._rest.get(f"/api/v1/agents/plugins/{path_segment(plugin_id)}"),
+            "Agent plugin",
+        )
+
+    async def download(self, plugin_id: str) -> bytes:
+        return await self._rest.get_bytes(
+            f"/api/v1/agents/plugins/{path_segment(plugin_id)}/download"
+        )
 
 
 def _flow_sessions(flow_id: str) -> str:

@@ -60,6 +60,35 @@ class ServiceConfig:
     def once_max_file_count(self) -> int | None:
         return self._positive_int("once_max_file_count", None)
 
+    def max_parallelism_subtask(self) -> int | None:
+        """Server subtask parallelism quota; None when absent, 0 disables run_subtask."""
+        value = self._non_negative_int("max_parallelism_subtask")
+        return None if value is None else min(value, 32)
+
+    def client_max_session_concurrency(self) -> int:
+        """0 blocks new chats; negative values pass through (guard treats <0 as unlimited)."""
+        value = self._raw.get("client_max_session_concurrency")
+        if isinstance(value, bool) or not isinstance(value, int):
+            return 3
+        return value
+
+    def agent_auto_loop_max_rounds(self) -> int | None:
+        return self._non_negative_int("agent_auto_loop_max_rounds")
+
+    def max_input_tokens(self) -> int | None:
+        """Server-authoritative input budget; accessor only, never sent back to the platform."""
+        value = self._non_negative_int("max_input_tokens")
+        return value if value is not None and value > 0 else None
+
+    def ontology(self) -> bool:
+        return self._raw.get("ontology") is True
+
+    def _non_negative_int(self, name: str) -> int | None:
+        value = self._raw.get(name)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        return value
+
     def _required_text(self, name: str) -> str:
         value = self._text(name)
         if value is None or not value.strip():

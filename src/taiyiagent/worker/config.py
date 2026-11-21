@@ -285,12 +285,34 @@ class WorkerBrowserConfig:
 
 
 @dataclass(frozen=True)
+class WorkerShellConfig:
+    command_timeout: float = 30.0
+
+    def __post_init__(self) -> None:
+        if self.command_timeout <= 0:
+            raise ConfigurationError("tools.shell.command-timeout must be positive")
+
+
+@dataclass(frozen=True)
+class WorkerSubtaskConfig:
+    max_tasks: int = 16
+    max_parallelism: int = 4
+    timeout: float = 3600.0
+
+    def __post_init__(self) -> None:
+        if self.max_tasks <= 0 or self.max_parallelism <= 0 or self.timeout <= 0:
+            raise ConfigurationError("tools.subtask limits must be positive")
+
+
+@dataclass(frozen=True)
 class WorkerToolsConfig:
     builtin_tools: bool = False
     allowed_shell_commands: tuple[str, ...] = ()
     media: bool = False
     skills: WorkerSkillsConfig = field(default_factory=WorkerSkillsConfig)
     browser: WorkerBrowserConfig = field(default_factory=WorkerBrowserConfig)
+    shell: WorkerShellConfig = field(default_factory=WorkerShellConfig)
+    subtask: WorkerSubtaskConfig = field(default_factory=WorkerSubtaskConfig)
 
 
 @dataclass(frozen=True)
@@ -610,10 +632,18 @@ def _tools(values: dict[str, object]) -> WorkerToolsConfig:
     section = _section(values, "tools")
     skills = _section(section, "skills")
     browser = _section(section, "browser")
+    shell = _section(section, "shell")
+    subtask = _section(section, "subtask")
     return WorkerToolsConfig(
         builtin_tools=_boolean_value(section.get("builtin_tools"), False),
         allowed_shell_commands=_strings(section.get("allowed_shell_commands")),
         media=_boolean_value(section.get("media"), False),
+        shell=WorkerShellConfig(command_timeout=_number(shell, "command_timeout", 30.0)),
+        subtask=WorkerSubtaskConfig(
+            max_tasks=_integer(subtask.get("max_tasks"), 16),
+            max_parallelism=_integer(subtask.get("max_parallelism"), 4),
+            timeout=_number(subtask, "timeout", 3600.0),
+        ),
         skills=WorkerSkillsConfig(
             enabled=_boolean_value(skills.get("enabled"), False),
             platform_enabled=_boolean_value(skills.get("platform_enabled"), False),

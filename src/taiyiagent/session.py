@@ -45,6 +45,18 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+EXECUTING_STATES = frozenset(
+    {
+        SessionState.CONNECTING,
+        SessionState.STREAMING,
+        SessionState.TOOL_CALLING,
+        SessionState.PAUSING,
+        SessionState.PAUSED,
+        SessionState.RESUMING,
+        SessionState.RESTARTING,
+    }
+)
+
 _ACTIVE_RUN_STATUSES = {
     "running",
     "resuming",
@@ -203,6 +215,7 @@ class AgentSession:
         self._terminal_stream_error: Exception | None = None
         self._tool_cancellation = _ToolCancellation()
         self._resume_lease: tuple[str, str] | None = None
+        self._concurrency_pending = False
 
     @property
     def session_id(self) -> str:
@@ -238,6 +251,7 @@ class AgentSession:
                 SessionState.DISCONNECTED,
             }
         )
+        concurrency_pending = self._agent._check_execution_concurrency(self)
         if isinstance(message, ChatRequest):
             if tweaks is not None or input_files is not None or request_type is not None:
                 raise ValueError("ChatRequest cannot be combined with chat field overrides")
@@ -254,7 +268,12 @@ class AgentSession:
         request.subscription_id = request.subscription_id or str(uuid.uuid4())
         self._context.begin(request)
         self._reset_execution_tracking()
-        return self._start_stream(request, SessionState.CONNECTING, notify_start=True)
+        return self._start_stream(
+            request,
+            SessionState.CONNECTING,
+            notify_start=True,
+            concurrency_pending=concurrency_pending,
+        )
 
     async def attach(self) -> SessionStream:
         self._require_recoverable_state()
@@ -496,6 +515,7 @@ class AgentSession:
         *,
         notify_start: bool,
         increment_generation: bool = True,
+        concurrency_pending: bool = False,
     ) -> SessionStream:
         if self._closed:
             raise SessionClosedError("Session has been closed")
@@ -504,6 +524,7 @@ class AgentSession:
             self._context.next_recovery_generation()
         self._context.last_request = request.model_copy(deep=True)
         self._state = state
+        self._concurrency_pending = concurrency_pending
         self._tool_cancellation = _ToolCancellation()
         self._events = SessionEventQueue(self._agent.event_queue_size)
         self._terminal_notified = False
@@ -559,6 +580,8 @@ class AgentSession:
         try:
             if request is None:
                 raise RuntimeError("Session request has not been initialized")
+            if self._concurrency_pending:
+                await self._agent._recheck_execution_concurrency(self)
             if stream._notify_start:
                 await self._notify_start()
             while self._stream is stream and not self._terminal_notified:
@@ -1090,6 +1113,16 @@ class SessionManager:
     def remove(self, session: AgentSession) -> None:
         if self._sessions.get(session.session_id) is session:
             del self._sessions[session.session_id]
+
+    def executing_count(
+        self, *, excluding: AgentSession | None = None, admitted_only: bool = False
+    ) -> int:
+        return sum(
+            session is not excluding
+            and session.state in EXECUTING_STATES
+            and (not admitted_only or not session._concurrency_pending)
+            for session in self._sessions.values()
+        )
 
     async def interrupt_all(self) -> None:
         await asyncio.gather(

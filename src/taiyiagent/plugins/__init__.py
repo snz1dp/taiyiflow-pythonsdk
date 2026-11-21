@@ -30,8 +30,11 @@ def register_builtin_plugins(
     metadata_provider: Callable[[], Awaitable[FlowMetadata]] | None = None,
     user_interaction_handler: UserInteractionHandler | None = None,
     enable_media: bool = True,
+    shell_command_timeout: float = 30.0,
 ) -> None:
-    ShellPlugin.register(manager, sandbox_root, allowed_shell_commands)
+    ShellPlugin.register(
+        manager, sandbox_root, allowed_shell_commands, timeout=shell_command_timeout
+    )
     FilePlugin.register(manager, sandbox_root)
     SearchPlugin.register(manager, sandbox_root)
     if rest is not None:

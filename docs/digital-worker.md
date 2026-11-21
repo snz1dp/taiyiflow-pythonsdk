@@ -98,11 +98,17 @@ request:
   # reasoning: true
   # relation-sessions: [session-a]
   # instruction-directories: [./project]
-  # client-type: cli
+  # client-type: device
 tools:
   builtin-tools: false
   allowed-shell-commands: []
   media: false
+  shell:
+    command-timeout: PT30S
+  subtask:
+    max-tasks: 16
+    max-parallelism: 4
+    timeout: PT1H
   skills:
     enabled: false
     platform-enabled: false
@@ -160,13 +166,16 @@ Worker 将审批接入 Agent 的策略级 `permission_hook`，因此不会在平
 - `image-generation` 取 `auto`/`on`/`off`；`on`、`off` 必须加引号（`"on"`），否则 YAML 会解析为布尔值导致配置报错。
 - `relation-sessions` 空白条目或去重后超过 5 个在加载配置时直接报错。
 - `instruction-directories` 默认关闭；启用后从显式目录加载项目指令文件，规则与构造层一致。
-- `client-type` 留空时使用 Agent 默认值 `cli`。
+- `client-type` 留空时使用 Agent 默认值 `device`；协同 WS 的 `client-type=text` 有意不变。
 
 ## 工具、技能与浏览器
 
 Worker 的内置工具、媒体、SKILL 和浏览器默认全部关闭：
 
 - `tools.builtin-tools=true` 显式启用 File/Search/Shell；Shell 仍需命令白名单。
+- `tools.shell.command-timeout` 设置前台 Shell 命令超时（默认 `PT30S`，数值秒或 ISO-8601 `PT`），必须为正；与构造层 `shell_command_timeout` 是同一能力的两层入口。
+- `tools.subtask.max-tasks`/`max-parallelism`/`timeout` 暴露受控子任务装配上限（默认 16/4/`PT1H`），必须为正；`max-parallelism` 装配时收敛到 `min(max-parallelism, max-tasks)`。
+- 启动时拉取 `/api/v1/config` 合并子任务配额：服务端 `max_parallelism_subtask=0` 禁用 `run_subtask` 供应（不注册工具）；正值取 `min(本地, 服务端)`（服务端访问器已上限 32）；缺失或拉取失败保留本地上限并打印 WARN（`Failed to load /config quotas; keeping local subtask limits`）。
 - `tools.media=true` 可独立启用媒体理解，不隐式开启其他工具。
 - 技能默认目录为 `<workspace>/.snz1dp/skills`，可配置 workspace/user/compat/bundled/platform 来源。
 - 浏览器使用 `tools.browser.mode: HEADLESS` 或 `REMOTE_CDP`。
@@ -209,3 +218,15 @@ persistentToken 使用 `/xeai/sso` 外部身份服务，该服务不在 `taiyifl
 
 - 创建请求异常或响应不是含 `id` 的有效记录时，按 idempotency key 或 child IDs 查询平台对账，不直接重建。对账失败与查无匹配是两种不同的不确定状态消息，均不伪报成功。
 - 父请求的 `model` 经能力快照继承到子任务首帧（空白视为未设置）；子任务请求体不携带 `execution_mode`，由会话启动机制设置。retry/repeat 复制请求选项时保留 model。
+
+## 生态能力面
+
+Worker 复用底层 REST 客户端暴露三个生态入口（与 `TaiyiAgent` 同名属性一致）：`client_directory`（在线桌面/协同主体目录）、`quota_credits`（配额/积分预检）、`probes`（免鉴权健康探针与鉴权版本）。完整六客户端语义见 [智能体与会话](agent-and-session.md#rest-能力面)。
+
+## 口径项与不适用能力
+
+- **release.push 收而不报**：协同 WS 的 `release.push` 事件被接收但不主动回报；可选 `on_release` 消费者处理版本推送，未注册时静默忽略，其余未知事件打印 `Unhandled collaboration event` debug 日志。容器镜像升级由发布链路负责，SDK 不实现自我升级。
+- **knowledge retry/parse-record 不封装**：`POST /knowledge/documents/{id}/import` 与 `GET /knowledge/documents/{id}/parse-record` 要求非空角色，服务账号角色恒为空、预期恒 403 fail-closed，SDK 不封装这两个端点；如确有需要直接使用底层 `rest` 客户端。
+- **扫描 edit 补报归属过滤不适用**：Java SDK 的 `WorkspaceAudit`（markSnapshot/hasSnapshot，前台与后台 shell 跳过无快照的 edit 变更）服务于桌面端扫描补报链路；Python SDK 无扫描补报链路，此项不适用，File 写入与 shell 声明操作不做快照归属过滤。
+- **不预留假配置开关**：`computer`、`chrome_session`、`whiteboard`、桌面 prefs 等桌面端专属配置在后台 Worker 不适用，SDK 不预留对应开关；浏览器能力以 `tools.browser` 为准。
+- **同工作区占用 WARN**：Agent 并发守卫在同一工作区被多个执行态会话占用时打印非阻断 WARN（纯本地状态，无协议变更），见 [智能体与会话](agent-and-session.md)。

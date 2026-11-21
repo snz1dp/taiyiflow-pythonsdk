@@ -72,6 +72,8 @@ agent = TaiyiAgent(
 
 Shell 不使用系统 shell 字符串解析，白名单按可执行命令收敛。空白名单拒绝所有命令。工作目录限制不能阻止一个已允许的程序访问其操作系统权限范围内的其他资源。
 
+前台命令超时默认 30 秒，超时返回 `Command timed out after Ns`。构造层 `shell_command_timeout` 与 Worker YAML `tools.shell.command-timeout` 是同一能力的两层入口，必须为正。
+
 后台进程句柄是 SDK 私有句柄，不是平台 taskId，也不应被当作可长期信任的 PID。停止和清理只针对当前注册表内匹配的进程树；会话取消与 Agent/Worker 关闭会清理所属资源。
 
 生产部署建议：

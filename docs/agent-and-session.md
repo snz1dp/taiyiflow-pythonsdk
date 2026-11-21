@@ -27,7 +27,7 @@ agent = TaiyiAgent(
 | `client_id` | 本地持久化标识 | 客户端标识 |
 | `device_id` | 回退 `client_id` | 设备标识 |
 | `identity_path` | 默认身份文件位置 | 自定义客户端标识文件 |
-| `client_type` | `cli` | 首帧客户端类型：`web`、`device`、`cli` 或 `desktop`；显式请求值优先 |
+| `client_type` | `device` | 首帧客户端类型：`web`、`device`、`cli` 或 `desktop`；显式请求值优先且跨 resume/retry 持久。服务端按 `client_type` 合并内置技能：`web`/`desktop` 合并完整领域技能集，`cli` 合并 echarts/mermaid，`device` 当前仅合并基础 `all` 列表（后端无 `device` 专属技能键），改动此值会影响平台侧技能目录 |
 | `timeout` | 30 秒 | REST 请求超时 |
 | `connect_timeout` | 10 秒 | 流连接超时 |
 | `credential_headers` | 空 | 附加凭证头 |
@@ -37,6 +37,7 @@ agent = TaiyiAgent(
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
 | `max_sessions` | 100 | 本地会话上限 |
+| `max_session_concurrency` | 无（用服务端配额） | 显式并发执行上限，`>=0`；`0` 阻止新对话。未设置时消费 `/api/v1/config` 的 `client_max_session_concurrency`（缺省 3，负值视为不限） |
 | `event_queue_size` | 256 | 单会话有界事件队列容量 |
 | `stream_protocol` | `AUTO` | `AUTO`、`SSE` 或 `WEBSOCKET` |
 | `stream_idle_timeout` | 1200 秒 | 流空闲看门狗；0 关闭空闲检查 |
@@ -47,6 +48,10 @@ agent = TaiyiAgent(
 AUTO 读取服务端 `stream_protocol`。WebSocket 建连失败可以回退 SSE；已建立执行不会在活跃流中盲目切换协议并重复启动。
 
 流空闲看门狗按 Java SDK 语义推导工具执行期：`max(31 分钟, 已注册工具最大时长 + 60 秒)`，无注册时长时为 31 分钟。任一入站事件（含心跳）都会重置计时；工具事件分发期间改用工具执行期，结束后回到空闲期。`register_tool(..., max_execution_time=...)` 声明工具时长：媒体理解工具默认文档/图片 29 分钟、音视频 59 分钟，`run_subtask` 默认 1 小时。超时会话进入可恢复错误：`MANUAL` 置为 `ERROR`，`AUTO` 走正常恢复链路。
+
+**会话并发守卫**：只在 `chat()` 新执行入口计数处于执行态的会话（`CONNECTING`/`STREAMING`/`TOOL_CALLING`/`PAUSING`/`PAUSED`/`RESUMING`/`RESTARTING`；`DISCONNECTED`/`IDLE`/`DONE` 等不计），达到上限抛 `SessionConflictError`（`Maximum concurrent executing sessions reached: N`）。`resume()`/`attach()`/`retry()`/`repeat()` 与自动恢复豁免。上限取显式 `max_session_concurrency`，否则取已缓存的 `/api/v1/config` 配额；`chat()` 是同步入口不能阻塞拉取配置，因此冷启动（配置尚未解析）的首个会话先放行，待配置解析后从第二个并发会话起在流建立前复核（拉取失败回落不限）。这是相对 Java 阻塞式入口的文档化偏差。同一工作区被多个执行态会话占用时打印非阻断 WARN（并行执行可能覆盖文件）。
+
+**`/api/v1/config` 缓存**：成功结果永久缓存；失败进入约 30 秒负缓存后重试，不再一次失败永久缓存。`get_service_config(refresh=True)` 强制刷新。配额访问器：`max_parallelism_subtask()`（缺失/非法→`None`，`0` 保留表示禁用 `run_subtask`，其余上限 32）、`client_max_session_concurrency()`（缺失/非法→3，显式 `0` 与负值原样返回）、`agent_auto_loop_max_rounds()`（非负整数，`0` 有效）、`max_input_tokens()`（正整数，服务端权威仅访问器不下发）、`ontology()`（严格布尔 `true`）。
 
 ### 权限与工具
 
@@ -59,6 +64,7 @@ AUTO 读取服务端 `stream_protocol`。WebSocket 建连失败可以回退 SSE�
 | `permission_timeout` | 300 秒 | 本地 ASK 等待超时 |
 | `workspace` | 当前目录 | File/Search/Shell 与受控子进程工作区 |
 | `allowed_shell_commands` | 空 | Shell 可执行命令白名单 |
+| `shell_command_timeout` | 30 秒 | 前台 Shell 命令超时（`Command timed out after Ns`）；必须为正 |
 | `enable_builtin_tools` | `True` | 注册内置 File/Search/Shell 等工具 |
 | `enable_media_tools` | 跟随内置工具 | 独立控制媒体理解工具 |
 | `tool_hooks` | 空 | 全局工具 Hook 列表 |
@@ -113,6 +119,7 @@ agent = TaiyiAgent(
 - `image_generation` 为 `AUTO` 时不发送字段（由服务端决定）；`ON`/`OFF` 发送显式布尔值。
 - `relation_sessions` 在配置层校验：空白条目或去重后超过 5 个直接报错；会话层再做去空白、按序去重并截断到 5 个。
 - `retry()`、`repeat()` 与执行丢失后的安全 restart 复用首轮请求的选项快照，默认值变化不会导致重发漂移；`attach()`/`resume()` 不重发请求选项。
+- `auto_loop_enabled=True` 且未显式指定 `auto_loop_max_rounds` 时，首帧装配回落服务端 `/api/v1/config` 的 `agent_auto_loop_max_rounds`（`0` 有效）；配置不可用时保持未指定，不阻断对话。显式值始终优先。
 
 `instruction_directories` 默认关闭，不扫描用户主目录。启用后按目录加载 `CLAUDE.md`、`AGENTS.md`、`.github/copilot-instructions.md` 及对应 `.local.md` 变体，以 `client_instructions` 随首帧发送。项目文件优先级 20 排在 local 变体（优先级 25）之前，同级按目录与文件发现顺序排列：
 
@@ -217,6 +224,11 @@ async with TaiyiAgent(...) as agent:
 | `execution` | run 执行控制与可恢复 checkpoint |
 | `tool_call_records` | 平台工具调用记录查询（死信对账依据） |
 | `notifications` | 平台通知 REST 兜底：`recent(limit)`、`mark_read(notification_id)` |
+| `intentions` | run/message 意图记录（`for_run`/`for_message`）；404→`None`，403 等抛出 |
+| `client_directory` | 远程派发目录：`online_desktops()`、`principals()`；派发前需自行过滤 `can_receive_task=false` 的连接 |
+| `quota_credits` | 配额/积分预检：`current_usage()`、`check_quota(required_credits>=1)`、`balance(owner_appid=None)`、`check_credits(model_key, ...)`；不足返回 HTTP 200 `passed=false`/`pass=false`，4003 是 WS 关闭码非 HTTP |
+| `probes` | `health()`、`health_check()` 免鉴权；`version()` 保持鉴权 |
+| `agent_apps` / `agent_plugins` | 只读应用/插件目录（`list`/`get`）；`download` 与 `agent_apps.icon` 为后端权威补充端点（Java SDK 未封装），插件无图标端点 |
 | `rest` | 底层异步 REST 客户端 |
 
 后端没有 Java `ScheduleClient.getRun()` 对应路由，Python SDK 不提供该伪能力。

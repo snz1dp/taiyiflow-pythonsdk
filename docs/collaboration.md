@@ -44,6 +44,8 @@ finally:
 
 协同封套为 `{type, event, payload}`，握手传 client/device/instance 信息并等待 `connection.ready`，没有额外 register 首帧。
 
+`release.push` 收而不报：事件被接收但不主动回报，未注册 `on_release` 时静默忽略；版本升级由部署发布链路负责，SDK 不实现自我升级。
+
 ## 重连与任务对账
 
 插件实现心跳、入站静默检测、有界重连、任务版本去重、cancel/release 和 SchedulePlugin。重连快照中：

@@ -82,13 +82,17 @@ def build_worker(config: WorkerConfig, secrets: Mapping[str, str]) -> DigitalWor
         tool_execution_timeout=config.execution.tool_execution_timeout,
         enable_builtin_tools=config.tools.builtin_tools,
         allowed_shell_commands=config.tools.allowed_shell_commands,
+        shell_command_timeout=config.tools.shell.command_timeout,
         enable_media_tools=config.tools.media,
+        subtask_max_tasks=config.tools.subtask.max_tasks,
+        subtask_max_parallelism=config.tools.subtask.max_parallelism,
+        subtask_timeout=config.tools.subtask.timeout,
         skills=config.tools.skills,
         browser_settings=config.tools.browser.create_settings(secrets),
         request_defaults=config.request.create_defaults(),
         instruction_directories=config.request.instruction_directories,
         client_type=cast(
-            Literal["web", "device", "cli", "desktop"], config.request.client_type or "cli"
+            Literal["web", "device", "cli", "desktop"], config.request.client_type or "device"
         ),
     )
 

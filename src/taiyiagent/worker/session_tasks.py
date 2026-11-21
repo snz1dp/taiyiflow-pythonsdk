@@ -12,7 +12,7 @@ from ..collaboration import ResumeRequest, TaskDispatch
 from ..errors import ConfigurationError, SessionConflictError, ToolExecutionError
 from ..hooks import StreamHook, maybe_await
 from ..models import ChatRequest, ResumableCheckpoint, SessionState, StreamEvent
-from ..session import AgentSession, SessionStream
+from ..session import EXECUTING_STATES, AgentSession, SessionStream
 from ..tools import InMemoryReportOutbox, OutboxType
 from ..transport import JsonValue
 from .subtasks import SubtaskCapabilitySnapshot, SubtaskMcpResolver
@@ -20,17 +20,6 @@ from .tasks import ProgressReporter, TaskCancelledError
 
 log = logging.getLogger(__name__)
 
-_EXECUTING_STATES = frozenset(
-    {
-        SessionState.CONNECTING,
-        SessionState.STREAMING,
-        SessionState.TOOL_CALLING,
-        SessionState.PAUSING,
-        SessionState.PAUSED,
-        SessionState.RESUMING,
-        SessionState.RESTARTING,
-    }
-)
 _ADOPTABLE_STATES = frozenset({SessionState.IDLE, SessionState.DISCONNECTED, SessionState.ERROR})
 _ACTIVE_STATES = frozenset(
     {
@@ -250,7 +239,7 @@ class AgentSessionTaskHandler:
             self._resume_gates[key] = gate
         async with gate:
             existing = self._sessions.get(key)
-            if existing is not None and existing.session.state in _EXECUTING_STATES:
+            if existing is not None and existing.session.state in EXECUTING_STATES:
                 await ack("already_running")
                 return
             checkpoints = await agent.execution.list_resumable(request.flow_id, request.session_id)

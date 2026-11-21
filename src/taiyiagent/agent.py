@@ -15,7 +15,14 @@ import httpx
 
 from .browser import BrowserRuntime, BrowserSettings, register_browser_tools
 from .defaults import RequestDefaults
-from .errors import ApiError, ConfigurationError, ProtocolError, ToolExecutionError
+from .errors import (
+    ApiError,
+    ConfigurationError,
+    ProtocolError,
+    SessionConflictError,
+    ToolExecutionError,
+    redact,
+)
 from .hooks import PermissionHook, PermissionPolicy, SessionHook, StreamHook, ToolExecutionHook
 from .instructions import load_client_instructions
 from .models import (
@@ -65,14 +72,20 @@ from .transport import (
     WebSocketStreamClient,
 )
 from .transport.capabilities import (
+    AgentAppClient,
+    AgentPluginClient,
+    ClientDirectoryClient,
     CollaborationTaskClient,
     ConfigClient,
     FileClient,
     FlowMetadataClient,
+    IntentionClient,
     McpServerClient,
     MemoryClient,
     ModelsClient,
     NotificationClient,
+    PlatformProbeClient,
+    QuotaCreditClient,
     ScheduleClient,
     SessionClient,
     SessionGroupClient,
@@ -83,6 +96,8 @@ from .transport.config import FlowMetadata, ServiceConfig
 from .watchdog import StreamIdleWatchdog
 
 log = logging.getLogger(__name__)
+
+SERVICE_CONFIG_NEGATIVE_CACHE_SECONDS = 30.0
 
 
 class TaiyiAgent:
@@ -98,6 +113,7 @@ class TaiyiAgent:
         connect_timeout: float = 10.0,
         event_queue_size: int = 256,
         max_sessions: int = 100,
+        max_session_concurrency: int | None = None,
         stream_protocol: StreamProtocol | str = StreamProtocol.AUTO,
         recovery_policy: RecoveryPolicy | str = RecoveryPolicy.MANUAL,
         recovery_max_attempts: int = 2,
@@ -115,6 +131,7 @@ class TaiyiAgent:
         permission_timeout: float = 300.0,
         workspace: str | Path | None = None,
         allowed_shell_commands: list[str] | tuple[str, ...] = (),
+        shell_command_timeout: float = 30.0,
         enable_builtin_tools: bool = True,
         enable_media_tools: bool | None = None,
         user_interaction_handler: UserInteractionHandler | None = None,
@@ -125,7 +142,7 @@ class TaiyiAgent:
         client_id: str | None = None,
         device_id: str | None = None,
         identity_path: str | Path | None = None,
-        client_type: Literal["web", "device", "cli", "desktop"] = "cli",
+        client_type: Literal["web", "device", "cli", "desktop"] = "device",
         request_defaults: RequestDefaults | None = None,
         instruction_directories: Sequence[str | Path] = (),
         http_client: httpx.AsyncClient | None = None,
@@ -141,6 +158,8 @@ class TaiyiAgent:
             raise ConfigurationError("Unsupported client_type")
         if max_sessions <= 0:
             raise ConfigurationError("max_sessions must be positive")
+        if max_session_concurrency is not None and max_session_concurrency < 0:
+            raise ConfigurationError("max_session_concurrency must be >= 0")
         if recovery_max_attempts <= 0:
             raise ConfigurationError("recovery_max_attempts must be positive")
         if recovery_min_backoff < 0 or recovery_max_backoff < recovery_min_backoff:
@@ -151,6 +170,8 @@ class TaiyiAgent:
             raise ConfigurationError("resume_establish_timeout must be non-negative (0 disables)")
         if tool_execution_timeout is not None and tool_execution_timeout <= 0:
             raise ConfigurationError("tool_execution_timeout must be positive")
+        if shell_command_timeout <= 0:
+            raise ConfigurationError("shell_command_timeout must be positive")
         if state_dir is not None and outbox is not None:
             raise ConfigurationError("state_dir and outbox are mutually exclusive")
         self.base_url = base_url.rstrip("/")
@@ -175,6 +196,7 @@ class TaiyiAgent:
         self.client_id = client_id or _load_or_create_client_id(identity_path)
         self.device_id = device_id or self.client_id
         self.client_type = client_type
+        self.max_session_concurrency = max_session_concurrency
         self.request_defaults = request_defaults or RequestDefaults()
         self.instruction_directories = tuple(Path(item) for item in instruction_directories)
         self._credential_headers = dict(credential_headers or {})
@@ -204,12 +226,20 @@ class TaiyiAgent:
         self.files = FileClient(self.rest)
         self._service_config: ServiceConfig | None = None
         self._service_config_lock = asyncio.Lock()
+        self._service_config_failure: tuple[float, Exception] | None = None
+        self._concurrency_check_lock = asyncio.Lock()
         self._flow_metadata: dict[str, FlowMetadata] = {}
         self._flow_metadata_locks: dict[str, asyncio.Lock] = {}
         self._flow_metadata_guard = asyncio.Lock()
         self.schedules = ScheduleClient(self.rest)
         self.collaboration_tasks = CollaborationTaskClient(self.rest)
         self.mcp_servers = McpServerClient(self.rest)
+        self.intentions = IntentionClient(self.rest)
+        self.client_directory = ClientDirectoryClient(self.rest)
+        self.quota_credits = QuotaCreditClient(self.rest)
+        self.probes = PlatformProbeClient(self.rest)
+        self.agent_apps = AgentAppClient(self.rest)
+        self.agent_plugins = AgentPluginClient(self.rest)
         self.protocol = StreamProtocolResolver(
             self.rest, _enum_value(StreamProtocol, stream_protocol)
         )
@@ -229,6 +259,7 @@ class TaiyiAgent:
                 metadata_provider=self.get_flow_metadata,
                 user_interaction_handler=user_interaction_handler,
                 enable_media=media_tools_enabled,
+                shell_command_timeout=shell_command_timeout,
             )
         elif media_tools_enabled:
             MediaUnderstandingPlugin.register(self.plugins, self.rest)
@@ -367,9 +398,71 @@ class TaiyiAgent:
         if self._service_config is not None and not refresh:
             return self._service_config
         async with self._service_config_lock:
-            if self._service_config is None or refresh:
-                self._service_config = await self.config.get_service_config()
-            return self._service_config
+            if self._service_config is not None and not refresh:
+                return self._service_config
+            now = asyncio.get_running_loop().time()
+            if not refresh and self._service_config_failure is not None:
+                failed_at, failure = self._service_config_failure
+                if now - failed_at < SERVICE_CONFIG_NEGATIVE_CACHE_SECONDS:
+                    raise failure
+            try:
+                config = await self.config.get_service_config()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._service_config_failure = (now, exc)
+                log.warning("Unable to load /api/v1/config: %s", redact(exc))
+                raise
+            self._service_config = config
+            self._service_config_failure = None
+            return config
+
+    def _check_execution_concurrency(self, starting: AgentSession) -> bool:
+        """Sync guard at chat() entry; True means the limit still needs an async re-check."""
+        limit = self.max_session_concurrency
+        if limit is None:
+            limit = (
+                self._service_config.client_max_session_concurrency()
+                if self._service_config is not None
+                else -1
+            )
+        executing = self.sessions.executing_count(excluding=starting)
+        if executing > 0:
+            log.warning(
+                "Workspace %s is concurrently used by %d other executing session(s); "
+                "parallel execution may overwrite files",
+                self.workspace,
+                executing,
+            )
+        if limit >= 0 and executing >= limit:
+            raise SessionConflictError(f"Maximum concurrent executing sessions reached: {limit}")
+        return self.max_session_concurrency is None and self._service_config is None
+
+    async def _recheck_execution_concurrency(self, starting: AgentSession) -> None:
+        # chat() cannot block on /config; cold-start chats re-check here once the
+        # limit resolves. A solitary chat admits without fetching; the quota is
+        # enforced from the second concurrent session onward (cold-start deviation).
+        async with self._concurrency_check_lock:
+            limit = self.max_session_concurrency
+            if limit is None:
+                others = self.sessions.executing_count(excluding=starting, admitted_only=True)
+                if others == 0 and self._service_config is None:
+                    starting._concurrency_pending = False
+                    return
+                try:
+                    limit = (await self.get_service_config()).client_max_session_concurrency()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    limit = -1
+            starting._concurrency_pending = False
+            if (
+                limit >= 0
+                and self.sessions.executing_count(excluding=starting, admitted_only=True) >= limit
+            ):
+                raise SessionConflictError(
+                    f"Maximum concurrent executing sessions reached: {limit}"
+                )
 
     async def get_flow_metadata(
         self, flow_id_or_name: str | None = None, *, refresh: bool = False
@@ -407,6 +500,17 @@ class TaiyiAgent:
             request.requested_skill_names = list(session.run_context.requested_skill_names)
             session.run_context.last_request = request.model_copy(deep=True)
             return
+        if request.agent_auto_loop_enabled is True and request.agent_auto_loop_max_rounds is None:
+            # Server rounds only fill an unset value; /config failure must not block chat.
+            config: ServiceConfig | None
+            try:
+                config = await self.get_service_config()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                config = None
+            if config is not None:
+                request.agent_auto_loop_max_rounds = config.agent_auto_loop_max_rounds()
         metadata = await self.get_flow_metadata(flow_id) if self.plugins.definitions else None
         allowed_tools = _request_tool_names(request)
         if request.available_tools is None:

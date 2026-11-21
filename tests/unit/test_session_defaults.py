@@ -73,7 +73,7 @@ async def test_chat_applies_agent_request_defaults(
     assert wire["image_generation_enabled"] is True
     assert wire["agent_auto_loop_enabled"] is True
     assert wire["agent_auto_loop_max_rounds"] == 2
-    assert wire["client_type"] == "cli"
+    assert wire["client_type"] == "device"
     await agent.aclose()
 
 
@@ -160,7 +160,7 @@ async def test_attach_and_resume_do_not_resend_request_options(
     assert attach_request.model_key is None
     assert attach_request.input_type is None
     assert attach_request.input_value == ""
-    assert attach_request.client_type == "cli"
+    assert attach_request.client_type == "device"
     await agent.aclose()
 
 

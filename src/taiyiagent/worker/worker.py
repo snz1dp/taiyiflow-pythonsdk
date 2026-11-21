@@ -13,7 +13,7 @@ from ..browser import BrowserSettings
 from ..collaboration import CollaborationPlugin, ResumeRequest, TaskCancel, TaskDispatch
 from ..collaboration.client import ROLE_PRIMARY_CLI
 from ..defaults import RequestDefaults
-from ..errors import ConfigurationError
+from ..errors import ConfigurationError, redact
 from ..hooks import PermissionHook, PermissionPolicy, maybe_await
 from ..models import RecoveryPolicy
 from ..security import PermissionGate, PermissionSettings
@@ -36,10 +36,14 @@ from ..tools import (
     reconcile_outbox_dead_letters,
 )
 from ..transport import (
+    ClientDirectoryClient,
+    ConfigClient,
     FileClient,
     JsonObject,
     JsonValue,
     MemoryClient,
+    PlatformProbeClient,
+    QuotaCreditClient,
     RestClient,
     ToolCallRecordClient,
     UploadedFile,
@@ -218,12 +222,16 @@ class DigitalWorker:
         collaboration: CollaborationPlugin | None = None,
         enable_builtin_tools: bool = False,
         allowed_shell_commands: tuple[str, ...] = (),
+        shell_command_timeout: float = 30.0,
         enable_media_tools: bool = False,
+        subtask_max_tasks: int = 16,
+        subtask_max_parallelism: int = 4,
+        subtask_timeout: float = 3600.0,
         skills: WorkerSkillsConfig | None = None,
         browser_settings: BrowserSettings | None = None,
         request_defaults: RequestDefaults | None = None,
         instruction_directories: Sequence[str | Path] = (),
-        client_type: Literal["web", "device", "cli", "desktop"] = "cli",
+        client_type: Literal["web", "device", "cli", "desktop"] = "device",
     ) -> None:
         if identity is None and worker_registrar is None:
             raise ConfigurationError("identity or worker_registrar is required")
@@ -238,7 +246,16 @@ class DigitalWorker:
         self.workspace = Path(workspace)
         self.enable_builtin_tools = enable_builtin_tools
         self.allowed_shell_commands = tuple(allowed_shell_commands)
+        self.shell_command_timeout = shell_command_timeout
         self.enable_media_tools = enable_media_tools
+        self.subtask_max_tasks = subtask_max_tasks
+        self.subtask_max_parallelism = subtask_max_parallelism
+        self.subtask_timeout = subtask_timeout
+        self._subtask_server_parallelism: int | None = None
+        if shell_command_timeout <= 0:
+            raise ConfigurationError("shell_command_timeout must be positive")
+        if subtask_max_tasks <= 0 or subtask_max_parallelism <= 0 or subtask_timeout <= 0:
+            raise ConfigurationError("Subtask limits must be positive")
         self.skills_config = skills
         self.browser_settings = browser_settings
         if client_type not in {"web", "device", "cli", "desktop"}:
@@ -297,6 +314,9 @@ class DigitalWorker:
         )
         self.memories = MemoryClient(self._rest)
         self.files = FileClient(self._rest)
+        self.client_directory = ClientDirectoryClient(self._rest)
+        self.quota_credits = QuotaCreditClient(self._rest)
+        self.probes = PlatformProbeClient(self._rest)
         self._reporter = task_reporter or PlatformTaskReporter(
             self.base_url,
             auth,
@@ -358,6 +378,7 @@ class DigitalWorker:
                 self.instance_id = _load_or_create_instance_id(self.workspace)
             self.client_id = self.client_id or str(uuid.uuid4())
             self.device_id = self.device_id or self.auth.device_id
+            await self._load_subtask_quota()
             self._ready = asyncio.Event()
             if self._collaboration is None:
                 self._collaboration = CollaborationPlugin(
@@ -524,6 +545,18 @@ class DigitalWorker:
     async def _kicked(self, reason: str) -> None:
         await self._runtime.aclose()
 
+    async def _load_subtask_quota(self) -> None:
+        try:
+            config = await ConfigClient(self._rest).get_service_config()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning(
+                "Failed to load /config quotas; keeping local subtask limits: %s", redact(exc)
+            )
+            return
+        self._subtask_server_parallelism = config.max_parallelism_subtask()
+
     def _new_agent(self, flow_id: str) -> TaiyiAgent:
         agent = TaiyiAgent(
             base_url=self.base_url,
@@ -545,6 +578,7 @@ class DigitalWorker:
             ),
             enable_builtin_tools=self.enable_builtin_tools,
             allowed_shell_commands=self.allowed_shell_commands,
+            shell_command_timeout=self.shell_command_timeout,
             enable_media_tools=self.enable_media_tools,
             browser_settings=self.browser_settings,
             request_defaults=self.request_defaults,
@@ -577,14 +611,24 @@ class DigitalWorker:
             SkillTools(agent.skill_supplier, skill_manager, config.default_names).register(
                 agent.plugins
             )
-        SubtaskOrchestrator(
-            agent.rest,
-            agent.plugins,
-            self._execute_subtask,
-            canceller=self._cancel_subtask,
-            local_client_id=self.client_id,
-            local_device_id=self.device_id,
-        )
+        server_parallelism = self._subtask_server_parallelism
+        if server_parallelism == 0:
+            log.info("run_subtask supply disabled by server quota (max_parallelism_subtask=0)")
+        else:
+            parallelism = self.subtask_max_parallelism
+            if server_parallelism is not None:
+                parallelism = min(parallelism, server_parallelism)
+            SubtaskOrchestrator(
+                agent.rest,
+                agent.plugins,
+                self._execute_subtask,
+                canceller=self._cancel_subtask,
+                local_client_id=self.client_id,
+                local_device_id=self.device_id,
+                max_tasks=self.subtask_max_tasks,
+                max_parallelism=parallelism,
+                timeout=self.subtask_timeout,
+            )
         return agent
 
     def _access_token(self) -> str:

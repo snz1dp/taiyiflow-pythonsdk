@@ -104,6 +104,9 @@ class RestClient:
     async def get(self, path: str, *, params: Mapping[str, Any] | None = None) -> Any:
         return await self.request("GET", path, params=params)
 
+    async def get_anonymous(self, path: str, *, params: Mapping[str, Any] | None = None) -> Any:
+        return await self.request("GET", path, params=params, _anonymous=True)
+
     async def get_bytes(self, path: str, *, params: Mapping[str, Any] | None = None) -> bytes:
         response = await self._send("GET", path, params=params)
         return response.content
@@ -209,10 +212,12 @@ class RestClient:
     async def _send(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
         extra_headers = dict(kwargs.pop("headers", {}))
         raise_for_status = bool(kwargs.pop("_raise_for_status", True))
+        anonymous = bool(kwargs.pop("_anonymous", False))
         content_factory = kwargs.pop("_content_factory", None)
         if kwargs.get("timeout") is None:
             kwargs.pop("timeout", None)
         for attempt in range(2):
+            base_headers = {"Accept": "application/json"} if anonymous else self.headers
             attempt_kwargs = dict(kwargs)
             if content_factory is not None:
                 attempt_kwargs["content"] = content_factory()
@@ -220,12 +225,17 @@ class RestClient:
                 response = await self._client.request(
                     method,
                     self._url(path),
-                    headers=self.headers | extra_headers,
+                    headers=base_headers | extra_headers,
                     **attempt_kwargs,
                 )
             except (httpx.HTTPError, OSError) as exc:
                 raise TransportError(f"REST request failed: {method} {path}") from exc
-            if response.status_code == 401 and self._on_unauthorized and attempt == 0:
+            if (
+                response.status_code == 401
+                and self._on_unauthorized
+                and attempt == 0
+                and not anonymous
+            ):
                 await self._on_unauthorized()
                 continue
             if raise_for_status:

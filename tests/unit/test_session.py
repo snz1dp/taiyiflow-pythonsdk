@@ -15,6 +15,7 @@ from taiyiagent import (
 from taiyiagent.errors import SessionConflictError
 from taiyiagent.models import ChatRequest, StreamProtocol
 from taiyiagent.transport import StreamConnectionError
+from taiyiagent.transport.config import ServiceConfig
 
 
 def event(name: str, **data: object) -> StreamEvent:
@@ -125,6 +126,7 @@ async def test_sessions_run_independently(tmp_path: Path, monkeypatch: pytest.Mo
         yield event("close")
 
     patch_stream(monkeypatch, agent, events)
+    agent._service_config = ServiceConfig({})
     first = agent.session("first")
     second = agent.session("second")
     first_events, second_events = await asyncio.gather(

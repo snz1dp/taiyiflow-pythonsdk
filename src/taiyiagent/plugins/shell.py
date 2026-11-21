@@ -189,8 +189,10 @@ class ShellPlugin:
         manager: PluginManager,
         working_directory: str | Path,
         allowed_commands: list[str] | tuple[str, ...],
+        *,
+        timeout: float = 30.0,
     ) -> ShellPlugin:
-        plugin = ShellPlugin(working_directory, allowed_commands)
+        plugin = ShellPlugin(working_directory, allowed_commands, timeout=timeout)
         command_schema = {
             "command": {"type": "string"},
             "cwd": {"type": "string"},

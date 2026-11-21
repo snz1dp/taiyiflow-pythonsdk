@@ -49,6 +49,29 @@ npm --prefix docs run docs:build:gh
 7. 对日志、异常、诊断和监控系统统一脱敏。
 8. 真实 Chromium/CDP、MCP server、第三方身份与 SSO 分别验收。
 
+## Dashserv 服务融合网关
+
+经 Dashserv 网关接入平台时，SDK 的鉴权方式不变：REST 使用 Bearer 令牌，对话 WS 使用 `__TOKEN__` query。网关负责注入 `X-Credential-Username`、`X-Credential-Userid`、`X-User-Scope`、`X-App-Id` 身份头，SDK 与 Worker 不伪造这些头；直连部署需要附加凭证头时使用构造层 `credential_headers`。
+
+`X-App-Id` 是网关注册的**调用身份 code**（Dashserv consumer 的 `username`），不是应用代码。后端按 `GET {gateway_dashserv_api_url}/consumers/{code}` 解析调用身份，服务账号名取解析出的 `app_code`。校验链任一环节失败均返回 401「服务账号或关联应用无效」：
+
+1. consumer 存在、`enabled=true` 且 `app_code` 非空；
+2. 同名内置用户（如存在）必须有 userid、处于激活状态且非超级用户；
+3. XEAI 功能开关存在且启用（XEAI 关闭时即使 consumer 健康也 401）；
+4. 关联应用存在且启用；外部账号（如存在）必须启用。
+
+网关不可达、响应非 JSON 或信封非法属于「服务不可用」，后端抛出异常向上传播，与「身份不存在」严格区分，不表现为 401。调用身份解析结果缓存 60 秒（含不存在等负结果），管理接口请求超时 5 秒。
+
+后端相关配置（`services/settings`，部署侧维护，SDK 不读取）：
+
+| 配置键 | 默认值 | 说明 |
+|--------|--------|------|
+| `gateway_dashserv_api_url` | `http://localhost:9088/gateway/dashboard/api/admin` | 管理接口地址；置空时调用身份直接判无效 |
+| `gateway_dashserv_token` | 空 | 调用方标识；为空时管理请求不带 Authorization |
+| `gateway_dashserv_private_key` | 空 | 签名私钥（PEM/单行 PEM/裸 base64）；非 RS 算法按对称密钥原文使用 |
+| `gateway_dashserv_access_algorithm` | `RS256` | 管理令牌签名算法；配置私钥后以 `iss`/`exp` claims 签发 JWT |
+| `gateway_dashserv_token_expires` | `600` | 管理令牌有效期（秒） |
+
 ## 文档部署边界
 
 本仓库当前提供文档构建脚本，不复制 Java SDK 的 Spring Boot、Dockerfile、Nginx 或单实例容器配置。目标部署拓扑与运维策略应由使用方根据实际平台确定。
