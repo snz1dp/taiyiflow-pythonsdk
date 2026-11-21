@@ -1,6 +1,6 @@
 # TaiyiFlow Python SDK 实施计划
 
-> 状态：待联调（Phase 0–10 离线实现与验证完成；Phase 11 全部批次 11.1–11.5 已完成离线实施，Phase 12 待实施；真实环境验收继续待使用方执行）  
+> 状态：待联调（Phase 0–12 离线实现与验证完成：Phase 11 全部批次 11.1–11.5 与 Phase 12 license 适配已于 2026-11-22 完成离线实施；真实环境验收继续待使用方执行）  
 > 制定日期：2026-11-13（2026-11-21 新增 Phase 11–12 规划）  
 > 参考实现：`../taiyiflow-javasdk`，Phase 11 对齐目标 `9f2ebf35a6c1ac822d06975ffe917701ae1eb71b`（AH–AL）；Phase 10 基线 `1a3fcfa5423649fe22e1f1210ddd321a5f3914ba`；此前基线 `cb9b303a6fadaa4d8869d773931b5242831c37f8`  
 > 协议权威：`../taiyiflow-dev` 后端实现；Java SDK 用于功能与行为对照；Electron 用于语义仲裁  
@@ -322,7 +322,7 @@ async def main() -> None:
 
 ### Phase 11 — Java AH–AL 能力对齐复刻
 
-- 状态：进行中（2026-11-21 完成三方调研与决策定案，见第 10 节；11.1–11.5 已完成离线实施）；依赖 Phase 0–10。
+- 状态：已完成（2026-11-21 完成三方调研与决策定案，见第 10 节；2026-11-22 全部批次 11.1–11.5 完成离线实施与验证）；依赖 Phase 0–10。
 - 对齐目标：Java `1a3fcfa..9f2ebf3` 的 AH–AL 五阶段及其实施缺陷修复（Java 计划 §十二，3 高/11 中/约 12 低）。直接对照 Java 代码，语义争议以 Electron 行为仲裁；Java 刻意严于 Electron 的加固项跟随 Java（决策 P4）。
 - 配置入口：Java 三层（Builder/worker.yml/starter）映射为 Python **两层**——`TaiyiAgent`/`DigitalWorker` 构造参数 + worker YAML；同一配置项两层同时暴露，默认值与安全语义一致，安全相关项默认取更严格一侧（决策 P3）。Python 无 Spring starter 等价物，不虚构第三层。
 - 继承 Java 决策点 10–16（决策 P1）：auto-loop 默认关闭按任务显式开启；watchdog idle 1200s（0=禁用）+ 工具期按注册表自动推导；notification.v1 最小实现 + REST 兜底，禁止"声明而不处理"；input/output_type 会话默认 chat/chat；文档工具按后端完整语义门控；取消契约落地后启用远程 detached、本地恒等待。
@@ -426,13 +426,20 @@ async def main() -> None:
 
 ### Phase 12 — 后端 license 授权硬限制适配
 
-- 状态：待实施（2026-11-21 调研确认；此项为后端 `af3825849a..HEAD` 新增，Java SDK 尚未适配，Python 按后端权威独立补齐）；依赖 Phase 2、6。
+- 状态：已完成（2026-11-22 离线实施与验证；真实授权环境拒绝矩阵验收待使用方执行）。此项为后端 `af3825849a..HEAD` 新增，Java SDK 尚未适配，Python 按后端权威独立补齐；依赖 Phase 2、6。
 - 后端事实（taiyiflow-dev）：`/config` 新增 `license` 摘要（start_time/end_time、user_limit/user_count、terminal_limit=user_limit×3、expired、licensed）；授权到期硬阻断 REST run/SSE 返回 **403**（detail 为中文文案、无结构化 code），对话 WS 先发 `error_type="license_expired"` 错误事件再 **close 4003**；协同 WS 全局终端数超限发 `error_code="license_terminal_limit"` 连接错误事件后关闭；用户数上限仅拦新建用户入口，与 SDK 无关。
 - 实现：
   - Config 模型新增可选 `license` 字段（前向兼容，缺失不报错），提供授权摘要访问器供使用方预检。
   - 错误识别按结构化信号：WS `error_type=license_expired` + 关闭码 4003、协同 `error_code=license_terminal_limit` 映射为明确的授权类错误（公共异常层级内扩展，保留 detail/code）；REST 403 无结构化 code，按状态码映射 ApiError 并文档化"不依赖本地化文案分支"的识别边界，建议使用方以 /config license 摘要预检。
   - 授权拒绝不得触发自动重试、换牌重试或恢复 start；文档说明授权到期/终端超限的运维处置。
 - 退出条件：license 字段解析与缺失容忍测试；三类拒绝信号的错误映射测试；授权拒绝不重试/不恢复回归；文档同步。真实授权环境验收待使用方执行。
+- 验证记录（2026-11-22）：Python 3.13.7 全量 560 个离线测试通过（本阶段新增 11 项：LicenseSummary 解析/缺失/容忍 3、error_type 解析 1、license error 事件 AUTO 不恢复且零 REST 调用 1、通用 error 事件回归 1、REST 403 不重试 1、不可恢复分类 1、WS close 4003 兜底 1、协同终端超限停止重连 1、协同通用 connection.error 1）；Ruff check/format（136 文件）与 70 个源码文件 Mypy strict 通过。docs/execution-control.md（License 授权硬限制 + 预检 + 运维处置）、agent-and-session.md（license() 访问器）、collaboration.md（on_connection_error）、digital-worker.md（授权拒绝不重连）已同步。
+- 偏差与补充记录：
+  1. **线上字段核实**：对话 WS 权威入口（endpoints.py）发 v2 error 事件 `data.type="license_expired"`（非 error_type 字段）后 close 4003；旧 dialogue/service.py 路径（顶层 error_code + 普通 close）不是 SDK 路由，不单独适配。StreamEvent 新增 `error_type` 属性读取 `data.type`。
+  2. **4003 兜底不可恢复**：新增 `StreamClosedError(close_code)`；close 4003 在 `_nonrecoverable` 中判不可恢复。4003 同时覆盖权限/配额/模型 key 入口拒绝，一律不自动重试——相对此前 TransportError 可恢复的行为修正，不仅限 license。
+  3. **协同分级处置**：`license_terminal_limit` 停止重连（置 closed，同 kicked 语义）并经 `on_connection_error` 回调 `LicenseTerminalLimitError`；其他 `connection.error`（如每用户终端上限，无 error_code）回调 `TransportError` 但保留既有重连行为，不扩大范围。
+  4. **异常层级**：`LicenseError(TransportError)` 携带 code/detail，子类 `LicenseExpiredError`/`LicenseTerminalLimitError`；REST 403 保持 `ApiError`（无结构化 code，不做本地化文案分支），文档建议 /config license 预检。
+  5. **websockets 13.1 弃用修正**：`ConnectionClosed.reason` 改读 `exc.rcvd.reason`（测试暴露的 DeprecationWarning）。
 
 ## 6. 里程碑与优先级
 
@@ -507,8 +514,9 @@ async def main() -> None:
 - 2026-11-21 完成 Phase 11–12 三方调研：Java `1a3fcfa..9f2ebf3`（AH–AL 五阶段 + 实施缺陷修复 §十二）、后端 `af3825849a..HEAD`（license 硬限制、包格式扩展，Agent 协议面稳定）、Electron 语义参照；逐项盘点 Python 差距并定案决策 P1–P4（第 10 节）。关键查实：Python capabilities 声明 notification.v1 但不处理入站事件（与 Java 修复前同源虚标）、client_type 硬编码 "cli"、审批超时返回 DENY 而非 timeout、无 watchdog/高危守卫/平台死信对账/租约恢复。
 - 2026-11-21 按用户指令完成 11.1（AH）与 11.2（AI，A–E 五子批）离线实施：全量 297 个离线测试通过，Ruff/Mypy strict 门禁绿；11.2 验证记录与 Java 刻意偏差见对应小节。
 - 2026-11-21–22 按用户指令完成 11.3（AJ）、11.4（AK）、11.5（AL）离线实施：全量 549 个离线测试通过，Ruff check/format（135 文件）与 70 个源码文件 Mypy strict 门禁绿；各批验证记录与文档化偏差见对应小节。
+- 2026-11-22 按用户指令完成 Phase 12（license 授权硬限制适配）离线实施：全量 560 个离线测试通过，Ruff check/format（136 文件）与 70 个源码文件 Mypy strict 门禁绿；wheel 与 sdist 构建成功并在 Python 3.11 干净虚拟环境安装冒烟通过（包导入、license 新导出、Worker CLI）。验证记录与偏差见 Phase 12 小节。
 
-下一步：实施 Phase 12（license 授权硬限制适配），完成后更新本文档状态并运行受影响测试与静态检查；真实环境联调（第 7.2 节及 AH–AL 新增验收项：通知投递、跨实例 resume、长时长工具、高危命令矩阵、detached 续跑、配额预检、网关 401、授权拒绝）仍由使用方执行，联调通过前保持“待联调”，不宣称完整发布验收完成。
+下一步：全部计划阶段（Phase 0–12）离线实施已完成，剩余为使用方真实环境联调（第 7.2 节及 AH–AL 新增验收项：通知投递、跨实例 resume、长时长工具、高危命令矩阵、detached 续跑、配额预检、网关 401、授权拒绝）与目标部署平台验收；联调通过前保持“待联调”，不宣称完整发布验收完成。联调发现问题时按批次修复并同步本文档状态。
 
 ## 10. Phase 11–12 审查决策点（2026-11-21 定案）
 

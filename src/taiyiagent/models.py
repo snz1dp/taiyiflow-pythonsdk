@@ -55,7 +55,7 @@ CLOSE_DESCRIPTIONS = {
     4000: "Invalid WebSocket endpoint path",
     4001: "Authentication failed",
     4002: "First frame timeout or invalid request",
-    4003: "Permission, quota, or model key denied",
+    4003: "Permission, quota, license, or model key denied",
     4004: "Flow not found or unavailable",
     4009: "Session execution conflict",
 }
@@ -141,6 +141,13 @@ class StreamEvent(WireModel):
         if error is None:
             return None
         return error if isinstance(error, str) else str(error)
+
+    @property
+    def error_type(self) -> str | None:
+        if not isinstance(self.data, dict):
+            return None
+        value = self.data.get("type")
+        return value if isinstance(value, str) else None
 
 
 class ChatRequest(WireModel):

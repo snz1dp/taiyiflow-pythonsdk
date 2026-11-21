@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from .errors import (
     ApiError,
+    LicenseError,
+    LicenseExpiredError,
     ProtocolError,
     RecoveryError,
     ReportConflictError,
@@ -39,6 +41,7 @@ from .tools import (
     ReconcileVerdict,
 )
 from .tools.outbox import PreparedToolResults, entry_id
+from .transport.websocket import StreamClosedError
 
 if TYPE_CHECKING:
     from .agent import TaiyiAgent
@@ -617,9 +620,15 @@ class AgentSession:
                                 await self._notify_stream_event(event)
                                 server_closed = server_closed or event.is_close
                                 if event.is_error:
-                                    self._terminal_stream_error = ProtocolError(
-                                        f"Agent error: {event.error_message or 'Unknown error'}"
-                                    )
+                                    if event.error_type == "license_expired":
+                                        self._terminal_stream_error = LicenseExpiredError(
+                                            event.error_message or "License expired",
+                                            detail=event.data,
+                                        )
+                                    else:
+                                        self._terminal_stream_error = ProtocolError(
+                                            f"Agent error: {event.error_message or 'Unknown error'}"
+                                        )
                                 await self._events.put_event(event)
                                 is_tool = event.event in {
                                     EventType.CLIENT_TOOL,
@@ -959,7 +968,12 @@ class AgentSession:
 
     @staticmethod
     def _nonrecoverable(error: Exception) -> bool:
-        if isinstance(error, (ProtocolError, ReportConflictError, SessionConflictError)):
+        if isinstance(
+            error, (ProtocolError, ReportConflictError, SessionConflictError, LicenseError)
+        ):
+            return True
+        # 4003 covers permission/quota/license/model-key entry refusal; none is safe to auto-retry.
+        if isinstance(error, StreamClosedError) and error.close_code == 4003:
             return True
         return isinstance(error, ApiError) and error.status_code in {400, 401, 402, 403, 404, 422}
 

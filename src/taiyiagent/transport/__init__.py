@@ -25,7 +25,7 @@ from .capabilities import (
     ToolCallRecordClient,
     UploadedFile,
 )
-from .config import FlowMetadata, ServiceConfig
+from .config import FlowMetadata, LicenseSummary, ServiceConfig
 from .flow_run import (
     FlowRunClient,
     FlowRunError,
@@ -38,7 +38,7 @@ from .flow_run import (
 from .protocol import StreamProtocolResolver
 from .rest import ExecutionController, RestClient, append_query, path_segment
 from .sse import SseStreamClient, parse_sse_event
-from .websocket import StreamConnectionError, WebSocketStreamClient
+from .websocket import StreamClosedError, StreamConnectionError, WebSocketStreamClient
 
 __all__ = [
     "AgentAppClient",
@@ -60,6 +60,7 @@ __all__ = [
     "IntentionClient",
     "JsonObject",
     "JsonValue",
+    "LicenseSummary",
     "McpServerClient",
     "MemoryClient",
     "ModelsClient",
@@ -74,6 +75,7 @@ __all__ = [
     "SessionGroupClient",
     "SkillClient",
     "SseStreamClient",
+    "StreamClosedError",
     "StreamConnectionError",
     "StreamProtocolResolver",
     "SubmissionUnknownError",

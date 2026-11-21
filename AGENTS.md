@@ -2,7 +2,7 @@
 
 ## 当前状态
 
-本仓库已完成 Phase 0–10 的离线代码、自动化测试与 Python 3.11.18/3.13.7 实机验证，并按 Java SDK `cb9b303..1a3fcfa` 新变更复刻默认 Flow、媒体理解、SKILL 与可选浏览器能力；Phase 11（Java `1a3fcfa..9f2ebf3` AH–AL 对齐复刻）已于 2026-11-21 完成调研与决策定案，11.1–11.5 已完成离线实施与验证，Phase 12（后端 license 授权硬限制适配）待实施。目标部署平台、真实平台、媒体 Flow、平台技能、Chromium/CDP、MCP 服务端、协同 Worker、第三方身份与 SSO 行为仍待使用方验收。实施以 [plans/001-python-sdk-implementation.md](plans/001-python-sdk-implementation.md) 为唯一权威总计划，应随实际进度更新计划状态，不得仅修改 README 宣称功能已完成或通过真实验收。
+本仓库已完成 Phase 0–10 的离线代码、自动化测试与 Python 3.11.18/3.13.7 实机验证，并按 Java SDK `cb9b303..1a3fcfa` 新变更复刻默认 Flow、媒体理解、SKILL 与可选浏览器能力；Phase 11（Java `1a3fcfa..9f2ebf3` AH–AL 对齐复刻）已于 2026-11-21 完成调研与决策定案，11.1–11.5 与 Phase 12（后端 license 授权硬限制适配）已于 2026-11-22 完成离线实施与验证。目标部署平台、真实平台、媒体 Flow、平台技能、Chromium/CDP、MCP 服务端、协同 Worker、第三方身份与 SSO 行为仍待使用方验收。实施以 [plans/001-python-sdk-implementation.md](plans/001-python-sdk-implementation.md) 为唯一权威总计划，应随实际进度更新计划状态，不得仅修改 README 宣称功能已完成或通过真实验收。
 
 ## 项目定位
 

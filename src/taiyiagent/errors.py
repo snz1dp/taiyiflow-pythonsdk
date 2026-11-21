@@ -33,6 +33,25 @@ class AuthenticationError(TransportError):
     pass
 
 
+class LicenseError(TransportError):
+    """Platform authorization refusal; never retried or recovered automatically."""
+
+    def __init__(self, message: str = "", *, code: str, detail: Any = None) -> None:
+        self.code = code
+        self.detail = detail
+        super().__init__(message)
+
+
+class LicenseExpiredError(LicenseError):
+    def __init__(self, message: str = "", *, detail: Any = None) -> None:
+        super().__init__(message, code="license_expired", detail=detail)
+
+
+class LicenseTerminalLimitError(LicenseError):
+    def __init__(self, message: str = "", *, detail: Any = None) -> None:
+        super().__init__(message, code="license_terminal_limit", detail=detail)
+
+
 class ApiError(TransportError):
     def __init__(
         self,

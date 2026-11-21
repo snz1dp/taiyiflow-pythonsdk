@@ -2,10 +2,40 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from copy import deepcopy
+from dataclasses import dataclass
+from datetime import datetime
 from types import MappingProxyType
 from typing import Any
 
 from ..errors import ProtocolError
+
+
+@dataclass(frozen=True)
+class LicenseSummary:
+    """Server license snapshot from /api/v1/config; None end_time means perpetual."""
+
+    start_time: datetime | None = None
+    end_time: datetime | None = None
+    user_limit: int = -1
+    user_count: int = 0
+    terminal_limit: int = -1
+    expired: bool = False
+    licensed: bool = True
+
+
+def _license_time(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _license_int(value: Any, fallback: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return fallback
+    return value
 
 
 class ServiceConfig:
@@ -82,6 +112,21 @@ class ServiceConfig:
 
     def ontology(self) -> bool:
         return self._raw.get("ontology") is True
+
+    def license(self) -> LicenseSummary | None:
+        """License summary for caller prechecks; None when the server omits it."""
+        value = self._raw.get("license")
+        if not isinstance(value, Mapping):
+            return None
+        return LicenseSummary(
+            start_time=_license_time(value.get("start_time")),
+            end_time=_license_time(value.get("end_time")),
+            user_limit=_license_int(value.get("user_limit"), -1),
+            user_count=_license_int(value.get("user_count"), 0),
+            terminal_limit=_license_int(value.get("terminal_limit"), -1),
+            expired=value.get("expired") is True,
+            licensed=value.get("licensed") is not False,
+        )
 
     def _non_negative_int(self, name: str) -> int | None:
         value = self._raw.get(name)

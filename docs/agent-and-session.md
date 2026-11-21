@@ -51,7 +51,7 @@ AUTO 读取服务端 `stream_protocol`。WebSocket 建连失败可以回退 SSE�
 
 **会话并发守卫**：只在 `chat()` 新执行入口计数处于执行态的会话（`CONNECTING`/`STREAMING`/`TOOL_CALLING`/`PAUSING`/`PAUSED`/`RESUMING`/`RESTARTING`；`DISCONNECTED`/`IDLE`/`DONE` 等不计），达到上限抛 `SessionConflictError`（`Maximum concurrent executing sessions reached: N`）。`resume()`/`attach()`/`retry()`/`repeat()` 与自动恢复豁免。上限取显式 `max_session_concurrency`，否则取已缓存的 `/api/v1/config` 配额；`chat()` 是同步入口不能阻塞拉取配置，因此冷启动（配置尚未解析）的首个会话先放行，待配置解析后从第二个并发会话起在流建立前复核（拉取失败回落不限）。这是相对 Java 阻塞式入口的文档化偏差。同一工作区被多个执行态会话占用时打印非阻断 WARN（并行执行可能覆盖文件）。
 
-**`/api/v1/config` 缓存**：成功结果永久缓存；失败进入约 30 秒负缓存后重试，不再一次失败永久缓存。`get_service_config(refresh=True)` 强制刷新。配额访问器：`max_parallelism_subtask()`（缺失/非法→`None`，`0` 保留表示禁用 `run_subtask`，其余上限 32）、`client_max_session_concurrency()`（缺失/非法→3，显式 `0` 与负值原样返回）、`agent_auto_loop_max_rounds()`（非负整数，`0` 有效）、`max_input_tokens()`（正整数，服务端权威仅访问器不下发）、`ontology()`（严格布尔 `true`）。
+**`/api/v1/config` 缓存**：成功结果永久缓存；失败进入约 30 秒负缓存后重试，不再一次失败永久缓存。`get_service_config(refresh=True)` 强制刷新。配额访问器：`max_parallelism_subtask()`（缺失/非法→`None`，`0` 保留表示禁用 `run_subtask`，其余上限 32）、`client_max_session_concurrency()`（缺失/非法→3，显式 `0` 与负值原样返回）、`agent_auto_loop_max_rounds()`（非负整数，`0` 有效）、`max_input_tokens()`（正整数，服务端权威仅访问器不下发）、`ontology()`（严格布尔 `true`）、`license()`（`LicenseSummary | None`，授权摘要预检，见 [执行控制与恢复](execution-control.md#license-授权硬限制)）。
 
 ### 权限与工具
 

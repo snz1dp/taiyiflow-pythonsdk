@@ -12,7 +12,7 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from websockets.asyncio.client import ClientConnection, connect
 
-from ..errors import ConfigurationError, redact
+from ..errors import ConfigurationError, LicenseTerminalLimitError, TransportError, redact
 from ..hooks import maybe_await
 from ..transport.capabilities import JsonObject, JsonValue
 from .models import ReleasePush, ResumeRequest, TaskCancel, TaskDispatch
@@ -36,6 +36,7 @@ CheckpointStateHandler: TypeAlias = Callable[[JsonObject], Awaitable[None] | Non
 OriginAvailableHandler: TypeAlias = Callable[[JsonObject], Awaitable[None] | None]
 ConnectionReadyHandler: TypeAlias = Callable[[JsonObject], Awaitable[None] | None]
 KickedHandler: TypeAlias = Callable[[str], Awaitable[None] | None]
+ConnectionErrorHandler: TypeAlias = Callable[[TransportError], Awaitable[None] | None]
 
 
 class CollaborationPlugin:
@@ -112,6 +113,7 @@ class CollaborationPlugin:
         self._origin_available_handler: OriginAvailableHandler | None = None
         self._connection_ready_handler: ConnectionReadyHandler | None = None
         self._kicked_handler: KickedHandler | None = None
+        self._connection_error_handler: ConnectionErrorHandler | None = None
 
     @property
     def is_connected(self) -> bool:
@@ -170,6 +172,11 @@ class CollaborationPlugin:
 
     def on_kicked(self, handler: KickedHandler) -> CollaborationPlugin:
         self._kicked_handler = handler
+        return self
+
+    def on_connection_error(self, handler: ConnectionErrorHandler) -> CollaborationPlugin:
+        """Handle connection.error refusals; license_terminal_limit also stops reconnecting."""
+        self._connection_error_handler = handler
         return self
 
     async def start(self) -> None:
@@ -455,6 +462,8 @@ class CollaborationPlugin:
                 self._connected = False
                 if self._kicked_handler is not None:
                     await maybe_await(self._kicked_handler(str(reason)))
+            elif event == "connection.error":
+                await self._connection_error(body)
             elif event == "release.push":
                 if self._release_handler is not None:
                     version = body.get("version", "")
@@ -484,6 +493,25 @@ class CollaborationPlugin:
             log.warning("Invalid collaboration message: %s", redact(exc))
         except Exception:
             log.warning("Failed to handle collaboration event", exc_info=True)
+
+    async def _connection_error(self, payload: JsonObject) -> None:
+        code = payload.get("error_code")
+        error_code = code if isinstance(code, str) else None
+        message = str(payload.get("message", "Collaboration connection error"))
+        error: TransportError
+        if error_code == "license_terminal_limit":
+            error = LicenseTerminalLimitError(message, detail=payload)
+            log.warning(
+                "Collaboration connection refused by license terminal limit: %s", redact(message)
+            )
+            self._closed = True
+            self._running = False
+            self._connected = False
+        else:
+            error = TransportError(message)
+            log.warning("Collaboration connection error: %s", redact(message))
+        if self._connection_error_handler is not None:
+            await maybe_await(self._connection_error_handler(error))
 
     async def _connection_ready(self, payload: JsonObject) -> None:
         if self._closed:

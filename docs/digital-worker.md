@@ -34,6 +34,7 @@ sequenceDiagram
 - 连接 ready 后先补传 Outbox 与死信对账，再执行单飞并行恢复轮（每会话独立任务，单会话失败计入 pending 不中断整轮，MANUAL 策略下同样生效），最后上线接任务。恢复受 checkpoint 租约保护，见 [执行控制与恢复](execution-control.md)。
 - 重连只自动执行平台明确 pending 且未取消的任务；其他状态只对账，不重放。
 - 终态回报失败进入不确定状态，不通过重跑任务修复。
+- 授权拒绝（对话 `license_expired`、协同 `license_terminal_limit`、REST 403）不触发重连、重试或恢复 start，见 [执行控制与恢复](execution-control.md#license-授权硬限制)。
 - 任务、结果、产物、checkpoint 和记忆以平台为权威。
 
 ## 安装与启动

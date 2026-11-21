@@ -70,6 +70,40 @@ AUTO 对账、`resume(checkpoint)` 与 `resume()` 发现三条恢复路径统一
 
 RESUMING 建流后 `resume_establish_timeout`（默认 60 秒，0 禁用）内未收到首个流事件，按可恢复错误退避重试；不创建新执行。
 
+## License 授权硬限制
+
+平台授权到期（含宽限期耗尽与授权尚未生效）会硬阻断核心业务入口。SDK 按结构化信号识别三类拒绝，映射为公共异常并保留 detail/code：
+
+| 信号 | 映射 | 行为 |
+|------|------|------|
+| REST run/SSE 入口 HTTP 403（detail 为中文文案、无结构化 code） | `ApiError(status_code=403)` | 不重试、不换牌（仅 401 触发一次换牌）、不恢复 |
+| 对话流 error 事件 `data.type="license_expired"`（随后 close 4003） | `LicenseExpiredError`（`code="license_expired"`） | 会话置 ERROR，不触发 AUTO 恢复 |
+| 协同 WS `connection.error` 且 `error_code="license_terminal_limit"` | `LicenseTerminalLimitError`（`code="license_terminal_limit"`） | 协同插件停止重连，经 `on_connection_error` 回调通知调用方 |
+
+- 4003 关闭码兜底（error 事件推送失败时）映射为 `StreamClosedError(close_code=4003)`，同样不可恢复。4003 同时覆盖权限、配额与模型 key 拒绝，这些入口拒绝一律不自动重试。
+- REST 403 无法与其他 403 结构化区分，SDK **不依赖本地化文案分支**；建议使用方以 `/api/v1/config` 的 license 摘要预检。
+- `LicenseError`（`LicenseExpiredError`/`LicenseTerminalLimitError` 的基类）属于不可恢复错误：不触发自动重试、换牌重试或恢复 start。
+
+### 授权摘要预检
+
+`ServiceConfig.license()` 返回 `LicenseSummary | None`（服务端未提供时为 `None`，前向兼容）：
+
+```python
+config = await agent.get_service_config()
+summary = config.license()
+if summary is not None and summary.expired:
+    ...  # 授权已到期或尚未生效，提示运维处置
+```
+
+字段：`start_time`/`end_time`（`None` 表示永久）、`user_limit`（-1 不限）、`user_count`、`terminal_limit`（= `user_limit × 3`，-1 不启用）、`expired`、`licensed`（`False` 表示无授权码或校验降级宽限试用）。
+
+### 运维处置
+
+- **到期/尚未生效**：联系厂商续购或核对授权开始时间；`/version`、`/config` 等自救入口不受阻断，可用于诊断。
+- **终端数超限**：减少在线终端连接，或扩容授权用户数（全局终端上限 = 用户数上限 × 3）；协同插件不会反复重连冲击平台。
+- **用户数上限**：仅拦截平台新建用户入口，与 SDK 运行无关。
+- 真实授权环境的拒绝矩阵验收待使用方执行。
+
 ## 工具结果 Outbox
 
 工具结果采用先持久化、后 REST 回报：

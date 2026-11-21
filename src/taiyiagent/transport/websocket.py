@@ -17,6 +17,12 @@ class StreamConnectionError(TransportError):
     pass
 
 
+class StreamClosedError(TransportError):
+    def __init__(self, message: str, close_code: int) -> None:
+        super().__init__(message)
+        self.close_code = close_code
+
+
 class WebSocketStreamClient:
     def __init__(
         self,
@@ -52,8 +58,9 @@ class WebSocketStreamClient:
                     continue
                 yield _parse_event(message)
         except ConnectionClosedError as exc:
-            reason = describe_close(exc.rcvd.code if exc.rcvd else exc.code, exc.reason)
-            raise TransportError(reason) from exc
+            code = exc.rcvd.code if exc.rcvd else exc.code
+            reason = exc.rcvd.reason if exc.rcvd else None
+            raise StreamClosedError(describe_close(code, reason), code) from exc
         finally:
             await websocket.close()
 

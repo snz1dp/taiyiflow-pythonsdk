@@ -37,6 +37,7 @@ finally:
 | `on_release` | release push |
 | `on_connection_ready` | 连接 ready |
 | `on_kicked` | 被平台踢出 |
+| `on_connection_error` | `connection.error` 拒绝（收到 `TransportError`；`license_terminal_limit` 为 `LicenseTerminalLimitError` 并停止重连） |
 | `on_notification` | 平台通知投递（`notification.deliver` / `notification.recent`） |
 | `on_resume_requested` | 平台驱动的 checkpoint 恢复请求（`agent_loop.resume_requested`） |
 | `on_checkpoint_state` | checkpoint 版本状态观察 |
