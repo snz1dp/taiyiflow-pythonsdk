@@ -8,7 +8,7 @@ import signal
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from ..errors import ConfigurationError, redact
 from ..hooks import PermissionHook
@@ -80,6 +80,11 @@ def build_worker(config: WorkerConfig, secrets: Mapping[str, str]) -> DigitalWor
         enable_media_tools=config.tools.media,
         skills=config.tools.skills,
         browser_settings=config.tools.browser.create_settings(secrets),
+        request_defaults=config.request.create_defaults(),
+        instruction_directories=config.request.instruction_directories,
+        client_type=cast(
+            Literal["web", "device", "cli", "desktop"], config.request.client_type or "cli"
+        ),
     )
 
 

@@ -28,6 +28,7 @@ sequenceDiagram
 - 自定义 task handler 优先；默认任务路由到 Flow 会话，同 flow + session 串行。
 - `concurrency` 限制同时执行的操作数，超出并发的已接任务进入有界队列。
 - 任务必须先成功回报 running 才执行。
+- 连接 ready 后先补传 Outbox 与死信对账，再上线接任务。
 - 重连只自动执行平台明确 pending 且未取消的任务；其他状态只对账，不重放。
 - 终态回报失败进入不确定状态，不通过重跑任务修复。
 - 任务、结果、产物、checkpoint 和记忆以平台为权威。
@@ -75,6 +76,16 @@ recovery-policy: auto
 permission-policy: confirm
 approval:
   channel: platform
+request:
+  input-type: chat
+  output-type: chat
+  auto-loop-enabled: false
+  image-generation: auto
+  # model: my-model
+  # reasoning: true
+  # relation-sessions: [session-a]
+  # instruction-directories: [./project]
+  # client-type: cli
 tools:
   builtin-tools: false
   allowed-shell-commands: []
@@ -127,6 +138,16 @@ SDK 不提供绕过身份治理的默认 validator。workerId、角色、能力�
 默认 `approval.channel: platform`。平台通道的写工具需要平台-backed approval handler；本地通道还需要 approval audit。缺少必要适配器时失败关闭。
 
 Worker 将审批接入 Agent 的策略级 `permission_hook`，因此不会在平台裁决前先进入本地 ApprovalBroker 等待。
+
+## 请求默认值与项目指令
+
+`request:` 段与构造层 `RequestDefaults` 是同一能力的两层入口（见 [智能体与会话](agent-and-session.md)），Worker 派单的每次 Flow 对话都会应用这些默认值。键使用 kebab-case：`request-type`、`input-type`、`output-type`、`model`、`reasoning`、`internet-search`、`knowledge-scopes`、`knowledge-docs`、`auto-loop-enabled`、`auto-loop-max-rounds`、`image-generation`、`group-id`、`relation-sessions`、`agent-app-id`、`agent-app-owner-id`、`client-context-dir`、`long-term-memory-enabled`、`cross-session-memory-enabled`、`instruction-directories`、`client-type`。
+
+- 默认值只填充请求中为空的字段；`input-type`/`output-type` 默认 `chat`，`auto-loop-enabled` 默认 `false`。
+- `image-generation` 取 `auto`/`on`/`off`；`on`、`off` 必须加引号（`"on"`），否则 YAML 会解析为布尔值导致配置报错。
+- `relation-sessions` 空白条目或去重后超过 5 个在加载配置时直接报错。
+- `instruction-directories` 默认关闭；启用后从显式目录加载项目指令文件，规则与构造层一致。
+- `client-type` 留空时使用 Agent 默认值 `cli`。
 
 ## 工具、技能与浏览器
 

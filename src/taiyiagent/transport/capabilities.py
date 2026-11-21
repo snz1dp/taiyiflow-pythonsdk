@@ -88,6 +88,70 @@ class SessionClient:
         )
 
 
+class ModelsClient:
+    def __init__(self, rest: RestClient) -> None:
+        self._rest = rest
+
+    async def list(self, flow_id: str, *, client_type: str | None = None) -> JsonValue:
+        params: dict[str, object] = {}
+        if client_type is not None:
+            params["client_type"] = client_type
+        return _json(
+            await self._rest.get(
+                f"/api/v1/agents/flows/{path_segment(flow_id)}/models", params=params
+            )
+        )
+
+
+class SessionGroupClient:
+    _BASE = "/api/v1/agents/session-groups"
+
+    def __init__(self, rest: RestClient) -> None:
+        self._rest = rest
+
+    async def list(
+        self,
+        flow_id: str,
+        *,
+        client_id: str | None = None,
+        keyword: str | None = None,
+        order_by: str | None = None,
+        offset: int = 0,
+        limit: int = 100,
+    ) -> JsonValue:
+        params: dict[str, object] = {"flow_id": flow_id, "offset": offset, "limit": limit}
+        if client_id is not None:
+            params["client_id"] = client_id
+        if keyword is not None:
+            params["keyword"] = keyword
+        if order_by is not None:
+            params["order_by"] = order_by
+        return _json(await self._rest.get(self._BASE, params=params))
+
+    async def create(self, group: JsonMapping) -> JsonValue:
+        return _json(await self._rest.post(self._BASE, dict(group)))
+
+    async def get(self, group_id: str) -> JsonValue:
+        return _json(await self._rest.get(self._path(group_id)))
+
+    async def update(self, group_id: str, group: JsonMapping) -> JsonValue:
+        return _json(await self._rest.post(self._path(group_id) + "/update", dict(group)))
+
+    async def delete(self, group_id: str) -> None:
+        await self._rest.delete(self._path(group_id))
+
+    async def move_sessions(self, session_ids: Collection[str], group_id: str | None) -> JsonValue:
+        return _json(
+            await self._rest.post(
+                self._BASE + "/sessions",
+                {"session_ids": list(session_ids), "group_id": group_id},
+            )
+        )
+
+    def _path(self, group_id: str) -> str:
+        return f"{self._BASE}/{path_segment(group_id)}"
+
+
 class SkillClient:
     _BASE = "/api/v1/agents/skills"
 

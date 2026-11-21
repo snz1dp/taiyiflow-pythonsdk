@@ -3,14 +3,16 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from enum import StrEnum
 from pathlib import Path
+from typing import Literal
 
 from ..agent import TaiyiAgent
 from ..browser import BrowserSettings
 from ..collaboration import CollaborationPlugin, TaskCancel, TaskDispatch
 from ..collaboration.client import ROLE_PRIMARY_CLI
+from ..defaults import RequestDefaults
 from ..errors import ConfigurationError
 from ..hooks import PermissionHook, PermissionPolicy, maybe_await
 from ..models import RecoveryPolicy
@@ -202,6 +204,9 @@ class DigitalWorker:
         enable_media_tools: bool = False,
         skills: WorkerSkillsConfig | None = None,
         browser_settings: BrowserSettings | None = None,
+        request_defaults: RequestDefaults | None = None,
+        instruction_directories: Sequence[str | Path] = (),
+        client_type: Literal["web", "device", "cli", "desktop"] = "cli",
     ) -> None:
         if identity is None and worker_registrar is None:
             raise ConfigurationError("identity or worker_registrar is required")
@@ -219,6 +224,11 @@ class DigitalWorker:
         self.enable_media_tools = enable_media_tools
         self.skills_config = skills
         self.browser_settings = browser_settings
+        if client_type not in {"web", "device", "cli", "desktop"}:
+            raise ConfigurationError("Unsupported client_type")
+        self.request_defaults = request_defaults or RequestDefaults()
+        self.instruction_directories = tuple(Path(item) for item in instruction_directories)
+        self.client_type = client_type
         self.state_dir = Path(state_dir) if state_dir is not None else None
         self.outbox_limits = outbox_limits
         self._outbox = (
@@ -473,6 +483,9 @@ class DigitalWorker:
             allowed_shell_commands=self.allowed_shell_commands,
             enable_media_tools=self.enable_media_tools,
             browser_settings=self.browser_settings,
+            request_defaults=self.request_defaults,
+            instruction_directories=self.instruction_directories,
+            client_type=self.client_type,
         )
         if self.skills_config is not None and self.skills_config.enabled:
             config = self.skills_config

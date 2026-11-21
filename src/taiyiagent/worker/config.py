@@ -5,9 +5,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import TypeVar
+from typing import Literal, TypeVar, cast
 
 from ..browser import BrowserMode, BrowserSettings
+from ..defaults import MAX_RELATION_SESSIONS, ImageGeneration, RequestDefaults
 from ..errors import ConfigurationError
 from ..hooks import PermissionPolicy
 from ..models import RecoveryPolicy
@@ -48,6 +49,81 @@ class WorkerIdentityConfig:
 @dataclass(frozen=True)
 class WorkerApprovalConfig:
     channel: ApprovalChannel = ApprovalChannel.PLATFORM
+
+
+@dataclass(frozen=True)
+class WorkerRequestConfig:
+    """First-frame request defaults and opt-in instruction directories (worker.yml
+    ``request:``); mirrors the constructor-level RequestDefaults entry."""
+
+    request_type: str = ""
+    input_type: str = "chat"
+    output_type: str = "chat"
+    model: str = ""
+    reasoning: bool | None = None
+    internet_search: bool | None = None
+    knowledge_scopes: tuple[str, ...] = ()
+    knowledge_docs: tuple[str, ...] = ()
+    auto_loop_enabled: bool = False
+    auto_loop_max_rounds: int | None = None
+    image_generation: ImageGeneration = ImageGeneration.AUTO
+    group_id: str = ""
+    relation_sessions: tuple[str, ...] = ()
+    agent_app_id: str = ""
+    agent_app_owner_id: str = ""
+    client_context_dir: str = ""
+    long_term_memory_enabled: bool | None = None
+    cross_session_memory_enabled: bool | None = None
+    instruction_directories: tuple[Path, ...] = ()
+    client_type: str = ""
+
+    def __post_init__(self) -> None:
+        if self.request_type and self.request_type not in {"ask", "agent", "plan"}:
+            raise ConfigurationError("Unsupported request.request-type")
+        if self.client_type and self.client_type not in {"web", "device", "cli", "desktop"}:
+            raise ConfigurationError("Unsupported request.client-type")
+        if not self.input_type.strip() or not self.output_type.strip():
+            raise ConfigurationError("request.input-type and request.output-type must not be blank")
+        if self.auto_loop_max_rounds is not None and self.auto_loop_max_rounds < 0:
+            raise ConfigurationError("request.auto-loop-max-rounds must be >= 0")
+        normalized: list[str] = []
+        for session_id in self.relation_sessions:
+            if not session_id.strip():
+                raise ConfigurationError("request.relation-sessions entries must not be blank")
+            trimmed = session_id.strip()
+            if trimmed not in normalized:
+                normalized.append(trimmed)
+        if len(normalized) > MAX_RELATION_SESSIONS:
+            raise ConfigurationError(
+                f"request.relation-sessions supports at most {MAX_RELATION_SESSIONS} sessions"
+            )
+        object.__setattr__(self, "relation_sessions", tuple(normalized))
+
+    def create_defaults(self) -> RequestDefaults:
+        return RequestDefaults(
+            request_type=(
+                cast(Literal["ask", "agent", "plan"], self.request_type)
+                if self.request_type
+                else None
+            ),
+            input_type=self.input_type,
+            output_type=self.output_type,
+            model=self.model or None,
+            reasoning=self.reasoning,
+            internet_search=self.internet_search,
+            knowledge_scopes=list(self.knowledge_scopes) or None,
+            knowledge_docs=list(self.knowledge_docs) or None,
+            auto_loop_enabled=self.auto_loop_enabled,
+            auto_loop_max_rounds=self.auto_loop_max_rounds,
+            image_generation=self.image_generation,
+            group_id=self.group_id or None,
+            relation_sessions=self.relation_sessions,
+            agent_app_id=self.agent_app_id or None,
+            agent_app_owner_id=self.agent_app_owner_id or None,
+            client_context_dir=self.client_context_dir or None,
+            long_term_memory_enabled=self.long_term_memory_enabled,
+            cross_session_memory_enabled=self.cross_session_memory_enabled,
+        )
 
 
 @dataclass(frozen=True)
@@ -169,6 +245,7 @@ class WorkerConfig:
     recovery_policy: RecoveryPolicy = RecoveryPolicy.AUTO
     permission_policy: PermissionPolicy = PermissionPolicy.CONFIRM
     approval: WorkerApprovalConfig = field(default_factory=WorkerApprovalConfig)
+    request: WorkerRequestConfig = field(default_factory=WorkerRequestConfig)
     execution: WorkerExecutionConfig = field(default_factory=WorkerExecutionConfig)
     extensions: WorkerExtensionsConfig = field(default_factory=WorkerExtensionsConfig)
     state_dir: Path | None = None
@@ -237,6 +314,7 @@ class WorkerConfig:
                         "approval.channel",
                     )
                 ),
+                request=_request(values),
                 execution=_execution(values),
                 extensions=_extensions(values),
                 state_dir=_path(values.get("state_dir")),
@@ -291,8 +369,8 @@ def _kebab_mapping(values: dict[object, object]) -> dict[str, object]:
     return {str(key).replace("-", "_"): value for key, value in values.items()}
 
 
-def _text(values: Mapping[str, object], name: str) -> str:
-    value = values.get(name, "")
+def _text(values: Mapping[str, object], name: str, default: str = "") -> str:
+    value = values.get(name, default)
     return value if isinstance(value, str) else str(value)
 
 
@@ -358,6 +436,41 @@ def _duration(value: str) -> float:
         float(match.group("hours") or 0) * 3600
         + float(match.group("minutes") or 0) * 60
         + float(match.group("seconds") or 0)
+    )
+
+
+def _request(values: dict[str, object]) -> WorkerRequestConfig:
+    section = {
+        key: value for key, value in _section(values, "request").items() if value is not None
+    }
+    rounds = section.get("auto_loop_max_rounds")
+    return WorkerRequestConfig(
+        request_type=_text(section, "request_type"),
+        input_type=_text(section, "input_type", "chat"),
+        output_type=_text(section, "output_type", "chat"),
+        model=_text(section, "model"),
+        reasoning=_optional_boolean(section.get("reasoning")),
+        internet_search=_optional_boolean(section.get("internet_search")),
+        knowledge_scopes=_strings(section.get("knowledge_scopes")),
+        knowledge_docs=_strings(section.get("knowledge_docs")),
+        auto_loop_enabled=_boolean_value(section.get("auto_loop_enabled"), False),
+        auto_loop_max_rounds=None if rounds is None else _integer(rounds, 0),
+        image_generation=_enum(
+            ImageGeneration,
+            section.get("image_generation", ImageGeneration.AUTO.value),
+            "request.image-generation",
+        ),
+        group_id=_text(section, "group_id"),
+        relation_sessions=_strings(section.get("relation_sessions")),
+        agent_app_id=_text(section, "agent_app_id"),
+        agent_app_owner_id=_text(section, "agent_app_owner_id"),
+        client_context_dir=_text(section, "client_context_dir"),
+        long_term_memory_enabled=_optional_boolean(section.get("long_term_memory_enabled")),
+        cross_session_memory_enabled=_optional_boolean(section.get("cross_session_memory_enabled")),
+        instruction_directories=tuple(
+            Path(item) for item in _strings(section.get("instruction_directories"))
+        ),
+        client_type=_text(section, "client_type"),
     )
 
 
@@ -443,6 +556,14 @@ def _tools(values: dict[str, object]) -> WorkerToolsConfig:
 def _boolean_value(value: object, default: bool) -> bool:
     if value is None:
         return default
+    if not isinstance(value, bool):
+        raise ConfigurationError("Expected a boolean")
+    return value
+
+
+def _optional_boolean(value: object) -> bool | None:
+    if value is None:
+        return None
     if not isinstance(value, bool):
         raise ConfigurationError("Expected a boolean")
     return value

@@ -10,6 +10,7 @@ from .config import (
     WorkerExtensionsConfig,
     WorkerIdentityConfig,
     WorkerOutboxConfig,
+    WorkerRequestConfig,
 )
 from .credentials import EncryptedFileCredentialStore, PersistentCredentials
 from .identity import (
@@ -71,6 +72,7 @@ __all__ = [
     "WorkerRegistrar",
     "WorkerRegistrationRequest",
     "WorkerRegistrationResult",
+    "WorkerRequestConfig",
     "WorkerRole",
     "WorkerRuntime",
     "WorkerState",

@@ -4,7 +4,7 @@ from copy import deepcopy
 from enum import IntEnum, StrEnum
 from typing import Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class WireModel(BaseModel):
@@ -199,6 +199,66 @@ class ChatRequest(WireModel):
     client_instructions: dict[str, Any] | str | None = None
     model_key: str | None = Field(default=None, alias="model")
 
+    @field_validator("relation_sessions", mode="before")
+    @classmethod
+    def _normalize_relation_sessions(cls, value: Any) -> list[str] | None:
+        return normalize_relation_sessions(value)
+
+    def copy_options_from(self, source: ChatRequest) -> None:
+        """Copy request-option fields from a finalized first-frame snapshot
+        (retry/repeat/restart); identity and run-correlation fields are excluded."""
+        for name in _REQUEST_OPTION_FIELDS:
+            setattr(self, name, deepcopy(getattr(source, name)))
+
+
+_REQUEST_OPTION_FIELDS = (
+    "request_type",
+    "input_type",
+    "output_type",
+    "model_key",
+    "reasoning_enabled",
+    "internet_search",
+    "knowledge_scopes",
+    "knowledge_docs",
+    "agent_auto_loop_enabled",
+    "agent_auto_loop_max_rounds",
+    "image_generation_enabled",
+    "group_id",
+    "relation_sessions",
+    "client_instructions",
+    "agent_app_id",
+    "agent_app_owner_id",
+    "client_context_dir",
+    "long_term_memory_enabled",
+    "cross_session_memory_enabled",
+    "runtime_strategy",
+    "command_execution_target",
+    "max_iterations",
+    "agent_continue_windows",
+    "agent_inputs",
+    "master_flow_id",
+    "output_component",
+    "client_type",
+)
+
+
+def normalize_relation_sessions(value: Any) -> list[str] | None:
+    """Session-level API semantics: strip blanks, dedupe in order, cap at 5,
+    and collapse an empty result to None so the wire omits the field."""
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise ValueError("relation_sessions must be a list of session IDs")
+    normalized: list[str] = []
+    for item in value:
+        trimmed = item.strip() if isinstance(item, str) else ""
+        if not trimmed or trimmed in normalized:
+            continue
+        normalized.append(trimmed)
+        if len(normalized) >= 5:
+            break
+    return normalized or None
+
 
 class ToolCall(WireModel):
     id: str = ""
@@ -311,6 +371,7 @@ class RunContext(WireModel):
     recovery_generation: int = 0
     persisted: bool = False
     last_request: ChatRequest | None = None
+    options_snapshot: ChatRequest | None = None
     available_tools: list[Any] | None = None
     client_skill_packages: list[dict[str, Any]] = Field(default_factory=list)
     requested_skill_names: list[str] = Field(default_factory=list)
@@ -332,6 +393,9 @@ class RunContext(WireModel):
         self.requested_skill_names = list(request.requested_skill_names or [])
         self.skill_diagnostics = []
         self.last_request = request.model_copy(deep=True)
+        snapshot = ChatRequest()
+        snapshot.copy_options_from(request)
+        self.options_snapshot = snapshot
         self.persisted = False
 
     def next_recovery_generation(self) -> int:

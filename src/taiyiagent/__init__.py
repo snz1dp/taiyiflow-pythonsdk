@@ -7,6 +7,7 @@ from .collaboration import (
     TaskCancel,
     TaskDispatch,
 )
+from .defaults import ImageGeneration, RequestDefaults
 from .errors import (
     ApiError,
     ApprovalTimeoutError,
@@ -30,6 +31,7 @@ from .hooks import (
     StreamHook,
     ToolExecutionHook,
 )
+from .instructions import load_client_instructions
 from .mcp import (
     McpError,
     McpTool,
@@ -124,9 +126,11 @@ from .transport import (
     JsonValue,
     McpServerClient,
     MemoryClient,
+    ModelsClient,
     ScheduleClient,
     ServiceConfig,
     SessionClient,
+    SessionGroupClient,
     SkillClient,
     SubmissionUnknownError,
     UploadedFile,
@@ -170,6 +174,7 @@ __all__ = [
     "FlowRunResult",
     "FlowRunTask",
     "FlowRunTimeoutError",
+    "ImageGeneration",
     "ImageUnderstandingService",
     "InMemoryReportOutbox",
     "InteractionImage",
@@ -181,6 +186,7 @@ __all__ = [
     "McpTool",
     "MediaUnderstandingPlugin",
     "MemoryClient",
+    "ModelsClient",
     "OutboxEntry",
     "OutboxError",
     "OutboxLimits",
@@ -198,6 +204,7 @@ __all__ = [
     "ReportOutcome",
     "ReportStatus",
     "ReleasePush",
+    "RequestDefaults",
     "ResumableCheckpoint",
     "RunContext",
     "ScheduleClient",
@@ -208,6 +215,7 @@ __all__ = [
     "SessionClient",
     "SessionClosedError",
     "SessionConflictError",
+    "SessionGroupClient",
     "SessionHook",
     "SessionState",
     "SessionStream",
@@ -255,4 +263,5 @@ __all__ = [
     "UserInteractionRequest",
     "UserInteractionResponse",
     "__version__",
+    "load_client_instructions",
 ]

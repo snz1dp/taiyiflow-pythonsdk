@@ -25,6 +25,7 @@ from .models import (
     RunContext,
     SessionState,
     StreamEvent,
+    normalize_relation_sessions,
 )
 from .tools import CheckpointToolResultsAdapter, OutboxEntry, OutboxStatus, OutboxType
 from .tools.outbox import entry_id
@@ -223,6 +224,8 @@ class AgentSession:
             request = ChatRequest(input_value=message, tweaks=tweaks, request_type=request_type)
             request.input_files = input_files
         request.session_id = self._session_id
+        self._agent.request_defaults.apply_to(request)
+        request.relation_sessions = normalize_relation_sessions(request.relation_sessions)
         self._apply_identity(request)
         request.execution_mode = "start"
         request.message_id = request.message_id or str(uuid.uuid4())
@@ -407,6 +410,12 @@ class AgentSession:
         await self._notify_close()
 
     def _start_from_template(self, input_value: str) -> SessionStream:
+        request = self._template_request(input_value)
+        self._context.begin(request)
+        self._reset_execution_tracking()
+        return self._start_stream(request, SessionState.CONNECTING, notify_start=True)
+
+    def _template_request(self, input_value: str) -> ChatRequest:
         request = ChatRequest(
             input_value=input_value,
             session_id=self.session_id,
@@ -420,10 +429,11 @@ class AgentSession:
             subscription_id=str(uuid.uuid4()),
         )
         request.input_files = list(self._context.last_input_files)
+        if self._context.options_snapshot is not None:
+            request.copy_options_from(self._context.options_snapshot)
+        self._agent.request_defaults.apply_to(request)
         self._apply_identity(request)
-        self._context.begin(request)
-        self._reset_execution_tracking()
-        return self._start_stream(request, SessionState.CONNECTING, notify_start=True)
+        return request
 
     def _start_stream(
         self,
@@ -474,7 +484,8 @@ class AgentSession:
     def _apply_identity(self, request: ChatRequest) -> None:
         request.client_id = self._agent.client_id
         request.device_id = self._agent.device_id
-        request.client_type = "cli"
+        if request.client_type is None or not request.client_type.strip():
+            request.client_type = self._agent.client_type
 
     async def _produce(self, stream: SessionStream) -> None:
         request = self._context.last_request
@@ -505,6 +516,7 @@ class AgentSession:
                             )
                         await self._events.put_event(event)
                         await self._agent._dispatch_tool_event(self, event)
+
                     if self._stream is not stream or self._terminal_notified:
                         return
                     if self._terminal_stream_error is not None:
@@ -638,20 +650,7 @@ class AgentSession:
         input_value = self._context.last_input_value
         if input_value is None:
             raise RecoveryError("No previous input is available for safe restart")
-        request = ChatRequest(
-            input_value=input_value,
-            session_id=self.session_id,
-            tweaks=dict(self._context.last_tweaks),
-            request_type=self._context.request_type,
-            requested_skill_names=list(self._context.requested_skill_names),
-            client_skill_packages=deepcopy(self._context.client_skill_packages),
-            run_id=str(uuid.uuid4()),
-            execution_mode="start",
-            message_id=str(uuid.uuid4()),
-            subscription_id=str(uuid.uuid4()),
-        )
-        request.input_files = list(self._context.last_input_files)
-        self._apply_identity(request)
+        request = self._template_request(input_value)
         self._context.begin(request)
         self._pending_tool_results.clear()
         self._active_resume_entry = None

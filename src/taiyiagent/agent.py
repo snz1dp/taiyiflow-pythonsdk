@@ -5,16 +5,18 @@ import hashlib
 import os
 import threading
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 import httpx
 
 from .browser import BrowserRuntime, BrowserSettings, register_browser_tools
+from .defaults import RequestDefaults
 from .errors import ApiError, ConfigurationError, ProtocolError, ToolExecutionError
 from .hooks import PermissionHook, PermissionPolicy, SessionHook, StreamHook, ToolExecutionHook
+from .instructions import load_client_instructions
 from .models import (
     ChatRequest,
     EventType,
@@ -64,8 +66,10 @@ from .transport.capabilities import (
     FlowMetadataClient,
     McpServerClient,
     MemoryClient,
+    ModelsClient,
     ScheduleClient,
     SessionClient,
+    SessionGroupClient,
     SkillClient,
 )
 from .transport.config import FlowMetadata, ServiceConfig
@@ -107,6 +111,9 @@ class TaiyiAgent:
         client_id: str | None = None,
         device_id: str | None = None,
         identity_path: str | Path | None = None,
+        client_type: Literal["web", "device", "cli", "desktop"] = "cli",
+        request_defaults: RequestDefaults | None = None,
+        instruction_directories: Sequence[str | Path] = (),
         http_client: httpx.AsyncClient | None = None,
         on_unauthorized: Callable[[], Awaitable[None]] | None = None,
         stream_hooks: list[StreamHook] | None = None,
@@ -116,6 +123,8 @@ class TaiyiAgent:
     ) -> None:
         if flow_id is not None and not flow_id.strip():
             raise ConfigurationError("flow_id must not be blank")
+        if client_type not in {"web", "device", "cli", "desktop"}:
+            raise ConfigurationError("Unsupported client_type")
         if max_sessions <= 0:
             raise ConfigurationError("max_sessions must be positive")
         if recovery_max_attempts <= 0:
@@ -137,6 +146,9 @@ class TaiyiAgent:
         self.permission_policy = _enum_value(PermissionPolicy, permission_policy)
         self.client_id = client_id or _load_or_create_client_id(identity_path)
         self.device_id = device_id or self.client_id
+        self.client_type = client_type
+        self.request_defaults = request_defaults or RequestDefaults()
+        self.instruction_directories = tuple(Path(item) for item in instruction_directories)
         self._credential_headers = dict(credential_headers or {})
         self._access_token = access_token or (lambda: api_key or "")
         self._stream_hooks = list(stream_hooks or [])
@@ -155,6 +167,8 @@ class TaiyiAgent:
         )
         self.execution = ExecutionController(self.rest, self.client_id, self.device_id)
         self.session_api = SessionClient(self.rest)
+        self.session_groups = SessionGroupClient(self.rest)
+        self.models = ModelsClient(self.rest)
         self.skills = SkillClient(self.rest)
         self.memories = MemoryClient(self.rest)
         self.config = ConfigClient(self.rest)
@@ -337,6 +351,8 @@ class TaiyiAgent:
             request.client_skill_packages = snapshot.as_wire()
             request.requested_skill_names = list(snapshot.requested_skill_names)
             session.run_context.skill_diagnostics = list(snapshot.diagnostics)
+        if request.client_instructions is None and self.instruction_directories:
+            request.client_instructions = load_client_instructions(self.instruction_directories)
         if request.client_skill_packages is not None:
             if not isinstance(request.client_skill_packages, list):
                 raise ValueError("client_skill_packages must be an array")

@@ -27,6 +27,7 @@ agent = TaiyiAgent(
 | `client_id` | 本地持久化标识 | 客户端标识 |
 | `device_id` | 回退 `client_id` | 设备标识 |
 | `identity_path` | 默认身份文件位置 | 自定义客户端标识文件 |
+| `client_type` | `cli` | 首帧客户端类型：`web`、`device`、`cli` 或 `desktop`；显式请求值优先 |
 | `timeout` | 30 秒 | REST 请求超时 |
 | `connect_timeout` | 10 秒 | 流连接超时 |
 | `credential_headers` | 空 | 附加凭证头 |
@@ -75,6 +76,43 @@ AUTO 读取服务端 `stream_protocol`。WebSocket 建连失败可以回退 SSE�
 | `outbox` | 内存 Outbox | 注入自定义有界结果 Outbox |
 
 恢复细节见 [执行控制与恢复](execution-control.md)。
+
+### 请求默认值与项目指令
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `request_defaults` | `RequestDefaults()` | Agent 级首帧请求默认值，只填充请求中为空的字段 |
+| `instruction_directories` | 空（关闭） | 显式目录列表，启用后从目录加载项目指令文件 |
+
+`RequestDefaults` 覆盖 `request_type`、`input_type`/`output_type`（默认 `chat`）、`model`、`reasoning`、`internet_search`、`knowledge_scopes`/`knowledge_docs`、`auto_loop_enabled`（默认 `False`）、`auto_loop_max_rounds`、`image_generation`、`group_id`、`relation_sessions`、`agent_app_id`/`agent_app_owner_id`、`client_context_dir`、`long_term_memory_enabled`、`cross_session_memory_enabled`：
+
+```python
+from taiyiagent import ImageGeneration, RequestDefaults, TaiyiAgent
+
+agent = TaiyiAgent(
+    base_url="https://your-platform.example.com",
+    api_key="your-api-key",
+    flow_id="my-agent-flow",
+    request_defaults=RequestDefaults(
+        model="my-model",
+        reasoning=True,
+        image_generation=ImageGeneration.OFF,
+        relation_sessions=["session-a", "session-b"],
+    ),
+    instruction_directories=["./project"],
+)
+```
+
+- 默认值只填充 `None` 字段，调用方显式传入的值始终优先。
+- `image_generation` 为 `AUTO` 时不发送字段（由服务端决定）；`ON`/`OFF` 发送显式布尔值。
+- `relation_sessions` 在配置层校验：空白条目或去重后超过 5 个直接报错；会话层再做去空白、按序去重并截断到 5 个。
+- `retry()`、`repeat()` 与执行丢失后的安全 restart 复用首轮请求的选项快照，默认值变化不会导致重发漂移；`attach()`/`resume()` 不重发请求选项。
+
+`instruction_directories` 默认关闭，不扫描用户主目录。启用后按目录加载 `CLAUDE.md`、`AGENTS.md`、`.github/copilot-instructions.md` 及对应 `.local.md` 变体，以 `client_instructions` 随首帧发送。项目文件优先级 20 排在 local 变体（优先级 25）之前，同级按目录与文件发现顺序排列：
+
+- 单文件超过 256KB 跳过；合并内容预算 1MB（按字符计，不含合并头），超预算即停止加载剩余文件。
+- 披露的 `filePath` 是相对配置目录的路径，不包含本机绝对路径。
+- 调用方显式传入 `client_instructions` 时不覆盖；`attach()`/`resume()` 不加载。
 
 ## AgentSession API
 
@@ -161,6 +199,8 @@ async with TaiyiAgent(...) as agent:
 | 属性 | 用途 |
 |------|------|
 | `session_api` | 平台会话与消息查询；`sessions` 是本地会话管理器 |
+| `session_groups` | 会话分组查询、创建、更新、删除与移动会话 |
+| `models` | Flow 可用模型列表 |
 | `skills` / `memories` / `config` | 技能、记忆与服务端配置 |
 | `files` | 文件上传与下载 |
 | `flow_metadata_api` | Flow Metadata；也可使用 `get_flow_metadata()` 缓存接口 |
