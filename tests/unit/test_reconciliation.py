@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -21,6 +22,7 @@ from taiyiagent import (
 )
 from taiyiagent.errors import ReportConflictError
 from taiyiagent.tools import (
+    FileReportOutbox,
     InMemoryReportOutbox,
     OutboxStatus,
     reconcile_outbox_dead_letters,
@@ -31,6 +33,7 @@ from taiyiagent.tools.outbox import (
     client_result_entry,
 )
 from taiyiagent.transport import RestClient
+from taiyiagent.worker import DigitalWorker, WorkerAuth, WorkerIdentity
 
 BASE = "https://example.test"
 RECORDS_PATH = f"{BASE}/api/v1/agents/flows/flow-1/sessions/session-1/messages/message-1/tool-calls"
@@ -427,3 +430,23 @@ async def test_agent_reconcile_dead_letters(tmp_path: Path) -> None:
     assert await agent.reconcile_dead_letters() == 1
     assert agent.outbox.find(entry.id) is None
     await agent.aclose()
+
+
+@respx.mock
+async def test_worker_connection_ready_reconciles_shared_outbox(tmp_path: Path) -> None:
+    respx.get(RECORDS_PATH).mock(return_value=page([record("call-1", "success")], total=1))
+    outbox = FileReportOutbox(tmp_path / "state")
+    entry = outbox.put(client_result_entry(client_payload()))
+    outbox.mark_dead_letter(entry.id, "http-404")
+    worker = DigitalWorker(
+        base_url=BASE,
+        auth=WorkerAuth.api_key("secret"),
+        workspace=tmp_path / "workspace",
+        identity=WorkerIdentity("worker-1", "Worker"),
+        identity_validator=SimpleNamespace(validate=lambda *args: None),
+        state_dir=tmp_path / "state",
+    )
+    await worker._connection_ready({})
+    assert worker.state.value == "online"
+    assert FileReportOutbox(tmp_path / "state").find(entry.id) is None
+    await worker.aclose()

@@ -13,6 +13,7 @@ from ..errors import ConfigurationError, SessionConflictError, ToolExecutionErro
 from ..hooks import StreamHook, maybe_await
 from ..models import ChatRequest, ResumableCheckpoint, SessionState, StreamEvent
 from ..session import AgentSession, SessionStream
+from ..tools import InMemoryReportOutbox, OutboxType
 from ..transport import JsonValue
 from .subtasks import SubtaskCapabilitySnapshot, SubtaskMcpResolver
 from .tasks import ProgressReporter, TaskCancelledError
@@ -123,6 +124,7 @@ class AgentSessionTaskHandler:
         self._agents: dict[str, TaiyiAgent] = {}
         self._sessions: dict[str, _SessionExecution] = {}
         self._resume_gates: dict[str, asyncio.Lock] = {}
+        self._recovery_in_flight = False
         self._on_control = on_control
         self._mcp_resolver = mcp_resolver
 
@@ -302,6 +304,54 @@ class AgentSessionTaskHandler:
             log.warning("Platform-driven agent loop resume failed", exc_info=True)
         finally:
             await stream.aclose()
+
+    async def flush_tool_reports(self) -> None:
+        for agent in list(self._agents.values()):
+            await agent.tool_reporter.flush()
+            await agent.reconcile_dead_letters()
+
+    async def flush_resume_reports(self, outbox: InMemoryReportOutbox | None) -> None:
+        if outbox is None:
+            for agent in list(self._agents.values()):
+                await agent.flush_resume_reports()
+            return
+        flow_ids: set[str] = set()
+        for entry in outbox.list(OutboxType.CHECKPOINT_TOOL_RESULTS):
+            if entry.is_due and entry.flow_id:
+                flow_ids.add(entry.flow_id)
+        for flow_id in sorted(flow_ids):
+            await self.agent_for(flow_id).flush_resume_reports()
+
+    async def recover_disconnected_sessions(self) -> None:
+        """Reconnect recovery round: single-flight, every disconnected session resumes in
+        parallel. An explicit external trigger, so it also applies under MANUAL policy; a
+        session-level failure leaves that session pending and never aborts the round.
+        """
+        if self._recovery_in_flight:
+            return
+        self._recovery_in_flight = True
+        try:
+            await asyncio.gather(
+                *(
+                    self._recover_one(execution)
+                    for execution in list(self._sessions.values())
+                    if execution.session.state is SessionState.DISCONNECTED
+                )
+            )
+        finally:
+            self._recovery_in_flight = False
+
+    async def _recover_one(self, execution: _SessionExecution) -> None:
+        session = execution.session
+        try:
+            stream = await session.resume()
+        except Exception:
+            log.warning("Recovery stays pending for session %s", session.session_id, exc_info=True)
+            return
+        previous = execution.resume_task
+        if previous is not None and not previous.done():
+            previous.cancel()
+        execution.resume_task = asyncio.create_task(self._drain_resumed(stream))
 
     async def aclose(self) -> None:
         agents = list(self._agents.values())

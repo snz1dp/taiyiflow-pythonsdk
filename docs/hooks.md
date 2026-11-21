@@ -75,6 +75,47 @@ agent.on_tool(ToolHook())
 
 默认是 `CONFIRM`。写工具包括 Shell、写文件、文件编辑、技能管理与浏览器变更操作等；浏览器读取工具按只读处理。
 
+### 细粒度权限设置
+
+`PermissionSettings` 在三档策略之上提供规则级配置，由内置 `PermissionGate` 执行：
+
+```python
+from taiyiagent import (
+    PermissionPolicy,
+    PermissionRule,
+    PermissionRuleAction,
+    PermissionSettings,
+    TaiyiAgent,
+    ToolCategory,
+)
+
+agent = TaiyiAgent(
+    ...,
+    permission_settings=PermissionSettings(
+        policy=PermissionPolicy.CONFIRM,
+        rules=[
+            PermissionRule(PermissionRuleAction.DENY, tool_name="shell", command_prefix="rm "),
+            PermissionRule(PermissionRuleAction.ALLOW, tool_name="shell", command_prefix="git "),
+        ],
+        category_policies={ToolCategory.SHELL: PermissionPolicy.CONFIRM},
+    ),
+)
+```
+
+| 字段 | 默认值 | 说明 |
+|------|--------|------|
+| `policy` | `READONLY` | 基础档位；`TaiyiAgent` 未传 settings 时按 `permission_policy`（默认 `CONFIRM`）生成 |
+| `rules` | 空 | `PermissionRule(action, tool_name, command_prefix)`；原始字符串配置经 `PermissionRule.of()` 归一（非法 action→`ask`，空选择器丢弃） |
+| `write_confirmation` | `CONFIRM` | `file_edit`/`write_file` 写确认：`direct` 直接放行，`confirm` 进入 ASK |
+| `browser_permission_mode` | `ASK` | 浏览器工具：`ask`、`follow_a_plan`、`skip_all_permission_checks` |
+| `category_policies` | 空 | 按工具类别（`shell`/`file`/`browser`/`skill`/`schedule`）覆盖基础档位 |
+
+决策顺序：浏览器分支 → READONLY 拒写 → 写确认（deny 规则 → direct 放行 → ask）→ 显式 deny/ask 规则 → 不可解析命令 → 显式 allow 规则 → AUTO 高危守卫 → 非写操作放行 → ASK。显式 deny/ask 规则先于 AUTO 豁免；规则命中 deny 时其 reason 作为工具错误文本回传模型。
+
+AUTO 档的 Shell 命令经过静态分析与高危命令守卫（shutdown/reboot/sudo/dd 写设备文件/rm 系统目录/fork bomb/反向 shell 等，含六类绕过加固，刻意严于 Electron）。静态不可解析的命令（未闭合引号、命令替换、变量展开、超尺寸等）在 AUTO 档仍过守卫，其余档位 ASK 并附原因。
+
+设置不可变：规则只能在配置层修改，技能正文与模型参数不能反向修改权限设置。工作目录限制不是操作系统沙盒，SDK 不伪装沙盒隔离。
+
 ```python
 from taiyiagent import PermissionDecision, PermissionHook
 
@@ -98,7 +139,7 @@ session.approve(call_id)
 session.deny(call_id, "not allowed")
 ```
 
-批准后才执行；拒绝或超时形成失败工具结果并回报平台。未知或重复回执返回 `False`。
+批准后才执行；拒绝或超时形成失败工具结果并回报平台。超时不是 DENY：失败结果携带显式超时文案（工具名、等待时长与换方案提示）；`permission_timeout=0` 表示永不超时。排队期间失效的审批项会被清队，未知或重复回执返回 `False`。
 
 ### 策略级 permission_hook
 
@@ -112,7 +153,7 @@ agent = TaiyiAgent(
 )
 ```
 
-这与 `on_permission()` / `permission_hooks` 不同，后者是在默认策略之后追加 Hook。DigitalWorker 使用策略级入口接入平台审批，避免平台裁决之前被本地 ASK 等待阻断。
+这与 `on_permission()` / `permission_hooks` 不同，后者是在默认策略之后追加 Hook。显式 `permission_hook` 完全替换内置 `PermissionGate`。DigitalWorker 使用策略级入口接入平台审批，避免平台裁决之前被本地 ASK 等待阻断。
 
 ## 注册自定义工具
 

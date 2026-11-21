@@ -8,6 +8,7 @@ from ..hooks import (
     PermissionDecision,
     PermissionHook,
     PermissionPolicy,
+    PermissionResult,
     ToolExecutionHook,
     maybe_await,
 )
@@ -95,20 +96,23 @@ class ToolDispatcher:
     ) -> Approval:
         if self.permission_hook is None:
             approval = await self._apply_decision(
-                session_id, call, self.permission_policy.decide(call)
+                session_id, call, PermissionResult(self.permission_policy.decide(call))
             )
             if approval.decision is PermissionDecision.DENY:
                 return approval
         hooks = ([self.permission_hook] if self.permission_hook is not None else []) + hooks
         for hook in hooks:
             try:
-                raw_decision = maybe_await(hook.on_permission(session_id, call))
+                raw_decision = maybe_await(hook.evaluate(session_id, call))
                 if self.permission_timeout > 0:
                     decision = await asyncio.wait_for(raw_decision, self.permission_timeout)
                 else:
                     decision = await raw_decision
             except TimeoutError:
-                return Approval(PermissionDecision.DENY, "Permission check timed out")
+                return Approval(
+                    PermissionDecision.DENY,
+                    _confirmation_timeout_message(call.name, self.permission_timeout),
+                )
             except Exception as exc:
                 return Approval(PermissionDecision.DENY, f"Permission check failed: {redact(exc)}")
             approval = await self._apply_decision(session_id, call, decision)
@@ -117,15 +121,27 @@ class ToolDispatcher:
         return Approval(PermissionDecision.ALLOW)
 
     async def _apply_decision(
-        self, session_id: str, call: ToolCall, decision: PermissionDecision
+        self, session_id: str, call: ToolCall, decision: PermissionResult
     ) -> Approval:
-        if decision is PermissionDecision.DENY:
-            return Approval(PermissionDecision.DENY, "Permission denied by hook")
-        if decision is PermissionDecision.ALLOW:
+        if decision.decision is PermissionDecision.DENY:
+            return Approval(PermissionDecision.DENY, decision.reason or "Permission denied by hook")
+        if decision.decision is PermissionDecision.ALLOW:
             return Approval(PermissionDecision.ALLOW)
         try:
             return await self.approvals.wait_for(session_id, call.id, self.permission_timeout)
         except TimeoutError:
-            return Approval(PermissionDecision.DENY, "Permission check timed out")
+            return Approval(
+                PermissionDecision.DENY,
+                _confirmation_timeout_message(call.name, self.permission_timeout),
+            )
         except Exception as exc:
             return Approval(PermissionDecision.DENY, redact(exc))
+
+
+def _confirmation_timeout_message(tool_name: str, timeout: float) -> str:
+    seconds = int(timeout)
+    waited = f"{seconds} 秒" if seconds > 0 else f"{int(timeout * 1000)} 毫秒"
+    return (
+        f"工具 {tool_name} 的执行确认已超时（等待用户确认超过 {waited}），用户未及时响应。"
+        "请尝试其他不需要用户确认的方案，或在用户在线时重新尝试。"
+    )

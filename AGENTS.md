@@ -2,7 +2,7 @@
 
 ## 当前状态
 
-本仓库已完成 Phase 0–10 的离线代码、自动化测试与 Python 3.11.18/3.13.7 实机验证，并按 Java SDK `cb9b303..1a3fcfa` 新变更复刻默认 Flow、媒体理解、SKILL 与可选浏览器能力；目标部署平台、真实平台、媒体 Flow、平台技能、Chromium/CDP、MCP 服务端、协同 Worker、第三方身份与 SSO 行为仍待使用方验收。实施以 [plans/001-python-sdk-implementation.md](plans/001-python-sdk-implementation.md) 为唯一权威总计划，应随实际进度更新计划状态，不得仅修改 README 宣称功能已完成或通过真实验收。
+本仓库已完成 Phase 0–10 的离线代码、自动化测试与 Python 3.11.18/3.13.7 实机验证，并按 Java SDK `cb9b303..1a3fcfa` 新变更复刻默认 Flow、媒体理解、SKILL 与可选浏览器能力；Phase 11（Java `1a3fcfa..9f2ebf3` AH–AL 对齐复刻）与 Phase 12（后端 license 授权硬限制适配）已于 2026-11-21 完成调研与决策定案，待实施。目标部署平台、真实平台、媒体 Flow、平台技能、Chromium/CDP、MCP 服务端、协同 Worker、第三方身份与 SSO 行为仍待使用方验收。实施以 [plans/001-python-sdk-implementation.md](plans/001-python-sdk-implementation.md) 为唯一权威总计划，应随实际进度更新计划状态，不得仅修改 README 宣称功能已完成或通过真实验收。
 
 ## 项目定位
 
@@ -17,7 +17,7 @@
 ## 权威来源与参考顺序
 
 1. **协议事实以 `../taiyiflow-dev` 后端代码为准**，包括路由、schema、事件、关闭码、执行控制与协同封套。
-2. **功能与可靠性语义参考 `../taiyiflow-javasdk`**；Phase 10 当前对齐目标为提交 `1a3fcfa5423649fe22e1f1210ddd321a5f3914ba`，此前基线为 `cb9b303a6fadaa4d8869d773931b5242831c37f8`。
+2. **功能与可靠性语义参考 `../taiyiflow-javasdk`**；Phase 11 当前对齐目标为提交 `9f2ebf35a6c1ac822d06975ffe917701ae1eb71b`（AH–AL），Phase 10 基线为 `1a3fcfa5423649fe22e1f1210ddd321a5f3914ba`，此前基线为 `cb9b303a6fadaa4d8869d773931b5242831c37f8`。Java 权威计划位于其 `.github/prompts/plan-taiyiflowJavaSdk-capability-alignment.prompt.md`，差距审查位于 `review-taiyiflowJavaSdk-capability-gap.prompt.md`。
 3. 桌面端执行控制与工具运行时可参考 `../taiyiflow-electron`，但不能越过后端协议。
 4. 文档或注释与代码冲突时，先核查并记录差异，不得选择更方便实现的一种静默通过。
 

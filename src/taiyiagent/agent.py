@@ -36,6 +36,7 @@ from .plugins import (
     UserInteractionHandler,
     register_builtin_plugins,
 )
+from .security import PermissionGate, PermissionSettings
 from .session import AgentSession, SessionManager, SessionStream
 from .skills import (
     SkillManager,
@@ -103,12 +104,14 @@ class TaiyiAgent:
         recovery_min_backoff: float = 0.5,
         recovery_max_backoff: float = 5.0,
         auto_restart_on_execution_loss: bool = True,
+        resume_establish_timeout: float = 60.0,
         stream_idle_timeout: float = 1200.0,
         tool_execution_timeout: float | None = None,
         state_dir: str | Path | None = None,
         outbox: InMemoryReportOutbox | None = None,
         permission_policy: PermissionPolicy | str = PermissionPolicy.CONFIRM,
         permission_hook: PermissionHook | None = None,
+        permission_settings: PermissionSettings | None = None,
         permission_timeout: float = 300.0,
         workspace: str | Path | None = None,
         allowed_shell_commands: list[str] | tuple[str, ...] = (),
@@ -144,6 +147,8 @@ class TaiyiAgent:
             raise ConfigurationError("Recovery backoff bounds are invalid")
         if stream_idle_timeout < 0:
             raise ConfigurationError("stream_idle_timeout must be non-negative (0 disables)")
+        if resume_establish_timeout < 0:
+            raise ConfigurationError("resume_establish_timeout must be non-negative (0 disables)")
         if tool_execution_timeout is not None and tool_execution_timeout <= 0:
             raise ConfigurationError("tool_execution_timeout must be positive")
         if state_dir is not None and outbox is not None:
@@ -158,9 +163,15 @@ class TaiyiAgent:
         self.recovery_min_backoff = recovery_min_backoff
         self.recovery_max_backoff = recovery_max_backoff
         self.auto_restart_on_execution_loss = auto_restart_on_execution_loss
+        self.resume_establish_timeout = resume_establish_timeout
         self.stream_idle_timeout = stream_idle_timeout
         self.tool_execution_timeout = tool_execution_timeout
         self.permission_policy = _enum_value(PermissionPolicy, permission_policy)
+        self.permission_gate = PermissionGate(
+            permission_settings
+            if permission_settings is not None
+            else PermissionSettings(policy=self.permission_policy)
+        )
         self.client_id = client_id or _load_or_create_client_id(identity_path)
         self.device_id = device_id or self.client_id
         self.client_type = client_type
@@ -231,7 +242,7 @@ class TaiyiAgent:
         self.tools = ToolDispatcher(
             self.plugins,
             permission_policy=self.permission_policy,
-            permission_hook=permission_hook,
+            permission_hook=permission_hook or self.permission_gate,
             permission_timeout=permission_timeout,
         )
         self.outbox = outbox or (

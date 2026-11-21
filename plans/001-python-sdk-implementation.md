@@ -1,9 +1,9 @@
 # TaiyiFlow Python SDK 实施计划
 
-> 状态：待联调（Phase 0–10 离线实现与验证完成；真实环境验收继续待使用方执行）  
-> 制定日期：2026-11-13  
-> 参考实现：`../taiyiflow-javasdk`，Phase 10 对齐目标 `1a3fcfa5423649fe22e1f1210ddd321a5f3914ba`；此前基线 `cb9b303a6fadaa4d8869d773931b5242831c37f8`  
-> 协议权威：`../taiyiflow-dev` 后端实现；Java SDK 用于功能与行为对照  
+> 状态：待联调（Phase 0–10 离线实现与验证完成；Phase 11 进行中，11.1–11.3 已完成离线实施，11.4–11.5 与 Phase 12 待实施；真实环境验收继续待使用方执行）  
+> 制定日期：2026-11-13（2026-11-21 新增 Phase 11–12 规划）  
+> 参考实现：`../taiyiflow-javasdk`，Phase 11 对齐目标 `9f2ebf35a6c1ac822d06975ffe917701ae1eb71b`（AH–AL）；Phase 10 基线 `1a3fcfa5423649fe22e1f1210ddd321a5f3914ba`；此前基线 `cb9b303a6fadaa4d8869d773931b5242831c37f8`  
+> 协议权威：`../taiyiflow-dev` 后端实现；Java SDK 用于功能与行为对照；Electron 用于语义仲裁  
 > 本文档是 Python SDK 当前唯一权威实施计划，范围或进度变化应同步更新本文档。
 
 ## 1. 目标与原则
@@ -320,6 +320,100 @@ async def main() -> None:
 - 安全边界：默认 Flow 不用于 Worker 派单缺省路由；媒体上传始终使用当前业务 Flow，理解使用服务端配置 Flow；提交结果未知不重交；技能文本不提权；远程浏览器不接管既有页面或关闭外部 Browser。
 - 退出条件：上述离线代码、测试、示例与文档完成，真实媒体 Flow、Chromium/CDP、平台技能和部署环境仍单独标记待联调。
 
+### Phase 11 — Java AH–AL 能力对齐复刻
+
+- 状态：进行中（2026-11-21 完成三方调研与决策定案，见第 10 节；11.1–11.3 已完成离线实施，11.4–11.5 待实施）；依赖 Phase 0–10。
+- 对齐目标：Java `1a3fcfa..9f2ebf3` 的 AH–AL 五阶段及其实施缺陷修复（Java 计划 §十二，3 高/11 中/约 12 低）。直接对照 Java 代码，语义争议以 Electron 行为仲裁；Java 刻意严于 Electron 的加固项跟随 Java（决策 P4）。
+- 配置入口：Java 三层（Builder/worker.yml/starter）映射为 Python **两层**——`TaiyiAgent`/`DigitalWorker` 构造参数 + worker YAML；同一配置项两层同时暴露，默认值与安全语义一致，安全相关项默认取更严格一侧（决策 P3）。Python 无 Spring starter 等价物，不虚构第三层。
+- 继承 Java 决策点 10–16（决策 P1）：auto-loop 默认关闭按任务显式开启；watchdog idle 1200s（0=禁用）+ 工具期按注册表自动推导；notification.v1 最小实现 + REST 兜底，禁止"声明而不处理"；input/output_type 会话默认 chat/chat；文档工具按后端完整语义门控；取消契约落地后启用远程 detached、本地恒等待。
+- 实施顺序：11.1（AH）→ 11.2（AI）→ 11.3（AJ）→ 11.4（AK）→ 11.5（AL）。AI 取消契约先于 AK detached；AH 请求快照先于其余批次的快照复用。每批独立验收，不以文件数量判断完成。
+
+#### 11.1 首帧请求默认值与项目指令（对照 Java AH）
+
+- 状态：已完成（2026-11-21 离线实施与验证；真实 Flow 字段行为验证待联调）。
+- Python `ChatRequest` 字段已在 Phase 0 按后端补齐（含 `model` wire alias、relation_sessions、auto-loop、image_generation、group_id、agent_app_id、client_context_dir 等），本批不新增字段，聚焦默认值语义与规范化：
+  - 新增 `RequestDefaults` 不可变值对象：请求级默认（request_type/reasoning/model/internet_search/knowledge_scopes/knowledge_docs/image_generation AUTO|ON|OFF/auto_loop/group_id/agent_app），fill-only-null 逐次覆盖；auto-loop 缺省显式 `false`；image AUTO 不下发字段；input/output_type 缺省 fill `chat`/`chat`。
+  - `relation_sessions` 双轨语义对照 Java：会话级 API 规范化（strip 空白、保序去重、上限 5 截断、空收敛省略字段）；配置层默认值非法（空白项/超 5）fail-fast。
+  - retry/repeat/自动重启复用 RunContext 请求快照（既有 deepcopy 基础），attach/resume 不重发选项、不因配置热更漂移；client_type 显式值跨 resume/retry 持久（对照 Java M3）。
+- `ClientInstructionsLoader`：显式目录开关、**默认关闭**、不扫 home；加载 CLAUDE.md/AGENTS.md/.github/copilot-instructions.md 及 `.local.md` 变体（local 插在扩展名前），priority 20=project/25=local，排序 priority→发现序；单文件 >256KB（字节）整层跳过；总预算 1MB 按字符数累计（对照 Java UTF-16 `content.length()`，Python 用 `len(str)`），merged 头部不计预算，超限丢弃剩余层（不切片）；merged 头 `[Instructions from <相对路径> (<scope>, priority N)]`，只披露相对路径。
+- REST 前置配套：`ModelsClient`（GET /agents/flows/{flow}/models）、`SessionGroupClient`（/agents/session-groups 族），与 model/group_id 默认值同批交付。
+- 两层入口：构造参数 request 默认值 + worker YAML `request.*`、`instruction-directories`；Worker 派单参数透传 relation_sessions/group_id/model。对照 Java 核实：非子任务派单即 `session.chat(task.inputValue)`，relation_sessions/group_id/model 经 worker.yml `request.*` → RequestDefaults 成为 Agent 级默认值作用于每次派单对话，Java 无逐任务 payload 透传字段，Python 按同一语义实现。
+- 退出条件：协议字段逐项对照测试；快照不漂移测试；instructions 披露边界与限长测试（256KB/1MB/丢弃剩余层）；两层配置一致性测试。真实 Flow 字段行为验证（后端 extra="allow" 不报错）待联调。
+- 验证记录（2026-11-21）：Python 3.13.7 全量 213 个离线测试通过（新增 34 项：请求默认值/快照契约 9、instructions 边界 6、会话默认值与快照不漂移 7、Models/SessionGroup 路由 2、Worker request 两层一致性与派单透传 10）；Ruff check/format 与 62 个源码文件 Mypy strict 通过。覆盖 fill-only-null、chat/chat 与 auto-loop 显式 false、image AUTO 省略/ON/OFF 显式、relation_sessions 双轨语义、retry/repeat/执行丢失 restart 快照不漂移、attach/resume 不重发选项、instructions 默认关闭/相对路径披露/256KB 单文件跳过/1MB 字符预算丢弃剩余层、worker YAML 与构造层 to_wire 一致。client_type 本批保持默认 `cli`，device 默认切换属 11.5（决策 P2）。docs/agent-and-session.md 与 docs/digital-worker.md 已同步。
+
+#### 11.2 执行可靠性与平台对账（对照 Java AI）
+
+- 状态：已完成（2026-11-21 离线实施与验证，分 A–E 五个子批；真实通知投递、跨实例 resume 与长时长工具验收待联调）。
+- **watchdog**：新增流空闲 watchdog，`stream_idle_timeout` 默认 1200s（0=禁用）；`tool_execution_timeout` 缺省自动推导 = 注册工具最大时长 + 60s 且 ≥31min，显式配置仅当更大才覆盖；工具注册声明最大时长（媒体 document/image 29min、audio/video 59min、子任务同步等待 1h）。两层可配，保留代次守卫。
+- **平台死信对账**：`ToolCallRecordClient`（GET /agents/flows/{flow}/sessions/{sid}/messages/{mid}/tool-calls，run_id/via_client=true/order_by=created_at asc 过滤，limit 1000 分页）+ `PlatformResultReconciler` 三裁决：RECEIVED（全部 status∈{success,error}）删除、DISCARD_PAUSED（任一 client_paused）丢弃、UNKNOWN（缺记录/其他状态/查询异常）保留人工对账；混合场景只重放 outstanding（waiting+uncertain）条目，剔除已接收/暂停冻结 call_id；只分类不重放，状态未知不补报。
+- **notification.v1 诚信**：消除当前"声明而不处理"虚标。实现最小 WS 事件集：deliver（delivery_id 去重 LRU 1000 后无条件自动 ack）、ack、read（**WS 用 delivery_id**）、fetch_recent（limit 1–100 + 可选 cursor）、recent 回放（仅 ack_at 为空才 ack）；`NotificationClient` REST 兜底 recent/markRead（**REST 用 notification_id**，易错点须有对照测试）。
+- **agent_loop.resume.v1**：capabilities 增声明；resume_requested（notification_id/checkpoint_id/checkpoint_version>0）→ resume_notification_ack：accepted **仅首个流事件后**回执（CAS 防泄漏）、already_running、ignored_stale（版本回退/无匹配）、ignored_expired、ignored_stopped（Worker PAUSED/OFFLINE）、ignored_unsupported；入站处理原子认领，handler 异常移除认领使平台重投不被吞（对照 Java H2）；checkpoint_state/origin_available 观察回调；`agent_loop.persistence_*/agent_loop.event` CLI 隧道事件族显式排除并记录文档。
+- **子任务取消契约**：远程取消维持服务端受理端点 + request_id 幂等，**禁止发起方本地 PATCH 终态**；在途工具登记 call_id、取消经中止链中止；abort/父会话暂停后迟到结果按代次 + 取消标记 + 状态短路不回传；resume/attach/restart 单点重置取消；pending-cancel 有界 LRU 登记（超容量驱逐最旧须 warn）+ 竞态三查（启动入口/running 回报后开流前/success 回报前）；建流准备窗口入口 + 监听注册后同步检查；轮询可被取消立即中断；工具上下文 taskId=call_id 透传（含 built_in 回退）。原文「executionId=call_id」系误称：Java 实现无 executionId 字段，实际为 `ToolExecutionContext.taskId(call.getId())`，Python 按 taskId 复刻（见验证记录）。
+- 退出条件：时长比例缩放测试（媒体 29/59min、子任务 1h 不误判）；死信→平台查询→补报/完成/丢弃闭环测试；取消幂等/迟到短路/竞态守卫测试；capability 声明与入站处理一致性测试；watchdog 两层一致。真实通知投递、跨实例 resume 与长时长工具验收待联调。
+- 验证记录（2026-11-21）：Python 3.13.7 全量 297 个离线测试通过（本阶段新增 84 项：A watchdog 时长推导/空闲/代次守卫，B 平台死信三裁决与 outstanding 重放，C notification.v1 WS 最小集 + REST 兜底 10 项，D agent_loop.resume.v1 入站/回执/Worker 接管 15 项，E 取消契约 13 项）；Ruff check/format（120 文件）与 64 个源码文件 Mypy strict 通过。docs/execution-control.md、docs/agent-and-session.md、docs/digital-worker.md、docs/collaboration.md 已同步。
+- 与 Java 的刻意偏差（均已核对 Java 源码确认）：
+  1. **H2 异常传播**：Java `DigitalWorker` 对 resume handler 异常 catch-all 吞掉（认领不释放，平台重投被吞）；Python `worker._resume_agent_loop` 让异常传播到 plugin，认领移除、平台可重投——按 H2 修复意图从严，不复制 Java 残留缺陷。
+  2. **Java recoverStoredReport 缺陷**：Java 先 reconcile-with-records 再 buildResumeRequest→prepare→4 参 reconcile，部分接收检查点会自我冲突；Python `recover_report` 将已对账 Prepared 经 `_build_resume_request(prepared=...)` 直通，避免二次对账冲突。
+  3. **恢复流消费者所有权**：Java resume 后 fire-and-forget（JVM 线程自消费）；Python 异步流必须有消费者，`_SessionExecution.resume_task` 持有 `_drain_resumed` 后台任务，aclose 统一取消并 gather，不留孤儿。
+  4. **registerControl 同步重放**：Java 同步调用 control.cancel/pause；Python 将 `register_control` 改为 async 并在 `_run` 建流前 await 重放（单循环等价语义），避免创建无主后台任务。
+  5. **executionId 误称**：见上条契约说明，Java 无 executionId，Python 透传 `task_id=call.id` 并激活 run_subtask `parent_task_id`。
+
+#### 11.3 恢复并行化与权限语义（对照 Java AJ）
+
+- 状态：已完成（2026-11-21 离线实施与验证，分 A–C 三个子批；真实高危命令矩阵与跨实例恢复验收待联调）。
+- **恢复并行化**：`ResumeLeaseRegistry` per-checkpoint 进程内租约（键 session_id/checkpoint_id、默认 5min、原子获取/持有者释放/过期接管）；租约**贯穿整个恢复执行期**，流活动续租，终态/暂停/断连释放（对照 Java H1，不得获取后立即释放）；三条恢复路径（AUTO 对账、resume(checkpoint)、resume() 发现）统一受保护；RESUMING 建流 60s 无首个流事件按可恢复错误退避重试。
+- Worker connection.ready 后先补传报告，再单飞并行恢复轮：每会话独立任务、单会话失败计 pending 不中断整轮，MANUAL 策略下同样生效（不改变 MANUAL 不自动 start 的边界）。
+- 回调补偿口径：400 确定性拒绝不重试、tool_call_paused 丢弃。
+- **AUTO 高危守卫**：`DangerousCommandGuard` 高危清单对照 Electron security.js（shutdown/reboot/killall/sudo/halt/poweroff/mkfs*、dd of=/dev/、rm 根/家/未展开变量、fork bomb、反向 shell、敏感文件、下载落盘、eval/env -S 嵌套、深层 shell -c 剥离），并跟随 Java H3 六类绕过加固（附着重定向 token、rm 无尾斜杠系统目录、裸家目录、eval/env -S 嵌套递归 ≤4 层、shell -c 剥壳 ≤32 层、管道动态源 base64/xxd/echo/curl/wget→sh）——此项刻意严于 Electron，文档记录。
+- **opaque 命令策略**：静态不可解析（超 64KB/深度 4/候选 64/未闭合引号/heredoc/命令替换/变量展开/subshell/动态 env/尾随转义等）显式决策：AUTO 档仍过守卫，其余 ASK 附原因；显式 deny/ask 规则先于 AUTO 豁免。
+- **PermissionGate 细粒度**：`PermissionSettings` 不可变（policy/rules/write_confirmation/browser_permission_mode/category_policies），默认 READONLY/CONFIRM/ASK；规则归一（非法 action→ASK、空选择器丢弃、deny>ask>allow）；决策顺序对照 Java：浏览器分支→READONLY 拒写→写确认（deny→DIRECT allow→ask）→显式 deny/ask→opaque→显式 allow→AUTO 守卫→非写 ALLOW→ASK；READONLY 浏览器写 DENY（跟随 Java，严于 Electron）；`PermissionResult.reason` 作为工具错误文本回传模型；规则仅配置层可改，技能正文/模型参数不得反向修改（防篡改测试）；保留 AUTO/CONFIRM/READONLY 三档兼容；OS 沙盒不伪装支持，文档明确差异。
+- **审批超时语义**：超时返回显式 timeout 错误文案（工具名 + 等待时长 + 换方案提示，≠DENY）；0=永不超时维持；排队失效项清队。
+- 退出条件：租约占用/续租/过期接管测试；并行恢复与失败隔离测试；高危命令 deny 矩阵逐项对照（含 H3 六类）；opaque 判定与豁免顺序测试；timeout≠DENY 测试；两层权限配置一致与防篡改测试。真实高危命令矩阵与跨实例恢复验收待联调。
+- 验证记录（2026-11-21）：Python 3.13.7 全量 443 个离线测试通过（本阶段新增 146 项：A 租约/RESUMING 建流超时/Worker 单飞并行恢复与 connection.ready 顺序，B 高危守卫与 shell 静态分析 63 项含 H3 六类加固，C PermissionGate/规则归一/决策顺序/写确认/浏览器分支/类别覆盖/防篡改/审批超时文案/两层 YAML 一致 70 余项）；Ruff check/format（130 文件）与 70 个源码文件 Mypy strict 通过。覆盖租约原子获取/同持有者续租/持有者匹配释放/过期接管、三条恢复路径统一受保护且贯穿执行期、RESUMING 60s 建流超时退避、单会话失败不中断整轮、400 tool_call_paused 丢弃口径、opaque AUTO 仍过守卫且显式 deny/ask 先于豁免、timeout 显式文案（秒/毫秒两档）≠DENY、0=永不超时、排队失效清队、规则仅配置层可改（FrozenInstanceError/MappingProxyType 防篡改）、worker YAML permission 节与构造层 to_settings 一致。docs/agent-and-session.md、docs/execution-control.md、docs/digital-worker.md 已同步。
+- 与 Java/Electron 的刻意偏差（均已核对源码确认）：
+  1. **H3 六类加固严于 Electron**：附着重定向 token、rm 无尾斜杠系统目录、裸家目录、eval/env -S 嵌套递归（≤4 层）、shell -c 剥壳（≤32 层）、管道动态源（base64/xxd/echo/curl/wget→sh）——跟随 Java，security 模块 docstring 记录。
+  2. **租约冲突退避重试**：Java Electron 锁冲突即放弃本轮；Python `_recover` 对租约占用按可恢复错误退避重试（进程内单实例语义下等待持有者完成更安全）。
+  3. **RESUMING 建流超时实现**：Java 用调度器超时；Python 用嵌套 `asyncio.timeout`（AsyncExitStack 内层），`resume_establish_timeout=60.0`、0=禁用，超时按可恢复错误退避，不新建执行。
+  4. **connection.ready 兜底**：Java flush 异常仅日志；Python catch-all 后 `_notify_error("report-outbox")` 上报诊断事件，恢复轮不受影响。
+  5. **gate 接线**：`TaiyiAgent`/`DigitalWorker` 未显式传 `permission_hook` 时以 `PermissionGate(permission_settings or PermissionSettings(policy=permission_policy))` 作为 dispatcher 权限钩子；显式 hook 完全替代 gate（对照 Java AgentSessionImpl 组装）。Worker 的 gate 再经 `WorkerApprovalHook` 包装（policy 评估 30s 超时、ASK 走平台审批、LOCAL 强制审计）。
+  6. **CancelledError 传播**：Java InterruptedException 恢复中断位；Python `asyncio.CancelledError` 按取消语义传播，不转为超时文案。
+  7. **OS 沙盒不伪装**：与 Java 一致，工作目录限制不是操作系统沙盒；文档明确差异，不新增沙盒抽象。
+  8. **ToolCategory 判定**：Java `ToolCategory.of` 仅 chrome 前缀归 BROWSER（computer 前缀不归类别，浏览器分支由 decideBrowser 直接按 BROWSER 类别覆盖处理）；Python 逐字复刻该顺序。`from_key` 用 strip+lower（Python StrEnum 值为小写，Java valueOf 为大写枚举名），语义等价。
+
+#### 11.4 工具契约兼容与技能过滤（对照 Java AK）
+
+- 状态：待实施。
+- **浏览器参数别名**：type append/press_enter↔clear/submit、select_option text↔label、read_text max_chars↔max_characters、screenshot input_value↔input；`path` **显式拒绝并提示**（会话 workspace 收紧维持，不静默忽略）；兼容层只做参数名映射，不放宽 URL/网络/execute_js 安全策略。
+- `set_browser_type` 返回明确"不支持（Chromium-only）"结果，替代泛化未知工具错误，避免模型反复重试。
+- **search_files 完整契约（纯 Python 实现，不依赖 rg）**：pattern 必填、caseSensitive 默认 true、isRegexp 默认 false（字面量）、includeHidden 默认 false、outputMode content/files_with_matches/count、offset 分页、maxResults 默认与上限 200、has_more/total_matches 窗口停数语义（非全量精确值，文档化）；SKIP_DIRS、隐藏文件、二进制扩展名 + 前 512 字节 NUL 探测、不跟随符号链接；自研 glob 翻译（`**/` 零目录匹配 + 花括号展开 + Java 式转义偏差跟随）；不解析 .gitignore（偏差记录）；输出沙盒相对路径；复用既有 Search handler 与权限链。
+- **白板技能过滤**：SkillSupplier 按 tool_category↔available_tools 联动——whiteboard 类（metadata.tool_category 优先）要求至少一个非 whiteboard_open 的 whiteboard_* 工具才供应；available_tools 为 None 不过滤；browser/chrome 过滤与 elevated-risk 拒绝维持。
+- **run_subtask 远程 detached**（依赖 11.2 取消契约）：wait_for_completion=false 且非本机目标时创建平台任务后立即返回（detached:true + 平台当前状态原样 + child/source 标识），不轮询终态，创建响应丢失仍走幂等对账；detached 不登记父执行取消链，父取消/SDK 关闭不取消其平台任务；子项显式布尔 false 覆盖顶层；本地恒等待维持；批量统计 detached 计为已受理成功；command_payload 携带 wait_for_completion。
+- **model 继承**：能力快照新增 model（ChatRequest.model→features.model→子任务首帧）；子任务体恒不传 execution_mode（既有行为补对照断言）。
+- 退出条件：Electron schema 参数别名落地对照测试；path 显式拒绝测试；search_files 契约与 glob/二进制/停数测试；白板过滤测试；detached 立即返回/对账/父取消不达/批量受理测试；本地等待与 execution_mode 不变量回归。真实 schema 对照与 detached 平台续跑验收待联调。
+
+#### 11.5 配置矩阵收尾与生态配套（对照 Java AL）
+
+- 状态：待实施。
+- **/config 配额消费**：max_parallelism_subtask（缺失→本地 4、0→禁用 run_subtask 供应、其余 min 且上限 32）、client_max_session_concurrency（缺省 3、显式 0 保留、**拉取失败回落 -1 不限**——跟随 Java 文档化偏差，不阻断后台任务）、agent_auto_loop_max_rounds（开启且未显式指定时回落）、max_input_tokens（服务端权威仅访问器不下发）、ontology（非布尔容忍）；FlowMetadata features graph_search/ontology 解析容忍，未知键不报错。
+- **会话并发守卫**：仅在 chat() 新执行入口计数（CONNECTING/STREAMING/TOOL_CALLING/PAUSING/PAUSED/RESUMING/RESTARTING，DISCONNECTED 不算）+ 原子预留，达上限抛异常；resume/attach/retry/repeat 豁免。
+- **/config 缓存**：一次失败不再永久缓存——失败负缓存 ~30s 后重试，成功永久缓存。
+- **硬编码解除**：client_type 由 `"cli"` 改为 **`device` 默认** + 两层可配（决策 P2），单次请求显式值优先且跨 resume/retry 持久，文档化服务端按 client_type 合并内置技能的影响；协同 WS client-type=text 有意不变。Shell 命令超时两层打通（缺省 30s）；subtask 装配暴露（max_tasks 16/max_parallelism 4/timeout 1h）。
+- **生态 REST 客户端**（六个薄客户端）：Intention（run/message 意图，404→None、403 抛出）、ClientDirectory（online-desktops/principals，派发前过滤 can_receive_task=false 文档化）、QuotaCredit（quotas usage/check、credits balance/check；4003 是 WS 关闭码非 HTTP）、PlatformProbe（/health 与 /api/health_check **免鉴权** + /api/v1/version 保持鉴权）、AgentApp/AgentPlugin 只读目录（包下载支持 zip/tgz/tar.gz 三种格式，图标端点按需）。
+- **口径项**：release.push 收而不报显式文档化（容器升级不适用）；knowledge retry/parse-record 不封装（服务账号恒 403 fail-closed，备选记录）；扫描 edit 补报归属过滤——**Python 无扫描补报链路，不适用**，显式记录；同工作区占用非阻断 WARN 可选实施（纯本地状态，无协议变更）。
+- **Dashserv 网关身份部署文档**：X-App-Id 为 consumer 调用身份 code 非应用 code，enabled+app_code 校验、XEAI 禁用即 401、网关不可达错误传播非 401、credentialHeaders 直连说明。
+- 两层配置矩阵全量一致性测试（含 knowledge-scopes/knowledge-docs 入口）；YAML 1.1 的 ON/OFF 布尔陷阱在模板与文档中加引号说明；不预留假配置开关（computer/chrome_session/whiteboard/桌面 prefs 显式标注后台不适用）。
+- 退出条件：配额合并语义对照（含 0=禁用）；并发守卫状态集合与豁免测试；负缓存重试测试；两层配置全矩阵一致；新键容忍不报错；探针鉴权口径测试。真实配额预检、网关 401 矩阵与探针验收待联调。
+
+### Phase 12 — 后端 license 授权硬限制适配
+
+- 状态：待实施（2026-11-21 调研确认；此项为后端 `af3825849a..HEAD` 新增，Java SDK 尚未适配，Python 按后端权威独立补齐）；依赖 Phase 2、6。
+- 后端事实（taiyiflow-dev）：`/config` 新增 `license` 摘要（start_time/end_time、user_limit/user_count、terminal_limit=user_limit×3、expired、licensed）；授权到期硬阻断 REST run/SSE 返回 **403**（detail 为中文文案、无结构化 code），对话 WS 先发 `error_type="license_expired"` 错误事件再 **close 4003**；协同 WS 全局终端数超限发 `error_code="license_terminal_limit"` 连接错误事件后关闭；用户数上限仅拦新建用户入口，与 SDK 无关。
+- 实现：
+  - Config 模型新增可选 `license` 字段（前向兼容，缺失不报错），提供授权摘要访问器供使用方预检。
+  - 错误识别按结构化信号：WS `error_type=license_expired` + 关闭码 4003、协同 `error_code=license_terminal_limit` 映射为明确的授权类错误（公共异常层级内扩展，保留 detail/code）；REST 403 无结构化 code，按状态码映射 ApiError 并文档化"不依赖本地化文案分支"的识别边界，建议使用方以 /config license 摘要预检。
+  - 授权拒绝不得触发自动重试、换牌重试或恢复 start；文档说明授权到期/终端超限的运维处置。
+- 退出条件：license 字段解析与缺失容忍测试；三类拒绝信号的错误映射测试；授权拒绝不重试/不恢复回归；文档同步。真实授权环境验收待使用方执行。
+
 ## 6. 里程碑与优先级
 
 | 里程碑 | 包含阶段 | 可交付能力 |
@@ -328,8 +422,9 @@ async def main() -> None:
 | M2 工具化 Agent | 4–7 | 工具/审批/插件、执行恢复、MCP、REST 全集、协同 |
 | M3 数字员工 | 8 | Worker、认证、任务对账、受控子任务、CLI |
 | M4 发布候选 | 9 | 全量质量门禁、真实联调记录、可安装发布物 |
+| M5 能力对齐更新 | 11–12 | AH–AL 复刻（请求默认值/可靠性对账/恢复与权限/工具契约/配置生态）、license 适配 |
 
-实施顺序默认 M1 → M2 → M3 → M4。每个里程碑先交付可验证闭环，再扩展下一层；不在核心会话尚未稳定时并行堆叠 Worker 功能。
+实施顺序默认 M1 → M2 → M3 → M4；M5 在既有离线实现之上按 11.1→11.5→12 增量推进，每批独立验收。每个里程碑先交付可验证闭环，再扩展下一层；不在核心会话尚未稳定时并行堆叠 Worker 功能。
 
 ## 7. 测试与验收策略
 
@@ -353,6 +448,11 @@ async def main() -> None:
 4. pause/attach/resume/retry/repeat，确认无意外新 run 或重复工具。
 5. 协同任务接收、running/终态回报、断线重连与平台状态对账。
 6. Worker 身份、认证换牌、审批审计、产物上传与重启恢复。
+7. （Phase 11）真实 Flow 上验证首帧新默认值字段实际生效（后端 extra="allow" 不报错，须以行为验证）；项目指令注入与桌面端同工作区行为一致。
+8. （Phase 11）平台通知投递与已读同步、跨实例 agent_loop.resume 通知与接管、媒体 29/59min 与子任务 1h 长工具不误判断流、死信平台对账闭环。
+9. （Phase 11）高危命令矩阵与 opaque 策略、细粒度权限规则、并行恢复与租约；detached 远程子任务平台续跑与对账、白板开关联动、Electron schema 参数生成对照。
+10. （Phase 11）配额/积分预检、会话并发守卫、Dashserv 网关 401 矩阵与免鉴权探针。
+11. （Phase 12）授权到期/未生效的 REST 403、对话 WS license_expired+4003、协同终端超限拒绝的识别与运维处置；确认授权拒绝不触发重试或恢复 start。
 
 联调通过前，对应阶段标记“待联调”，不得仅凭单元测试宣称完整兼容。
 
@@ -384,5 +484,18 @@ async def main() -> None:
 - 按 Java `cb9b303..1a3fcfa` 完成默认 Flow、Flow Metadata/FlowRun、媒体理解、高价值工具、完整 SKILL 供应链路和可选 Chromium 浏览器；Worker tools 默认关闭并按 YAML 显式装配，新增 SKILL/浏览器示例。
 - 此前 Python 3.11.18 与 3.13.7 各 175 个离线测试通过；本次缺陷修复后 Python 3.13.7 全量 179 个离线测试通过，Ruff、106 个文件格式检查、60 个源码文件 Mypy strict 通过。
 - wheel 与 sdist 均构建成功；此前已在 Python 3.11.18 独立虚拟环境完成安装、包/BrowserSettings/Worker 导入和 Worker CLI 冒烟。README 已改为中文文档入口，VitePress 构建与浏览器实测通过，真实平台验收限制保持不变。
+- 2026-11-21 完成 Phase 11–12 三方调研：Java `1a3fcfa..9f2ebf3`（AH–AL 五阶段 + 实施缺陷修复 §十二）、后端 `af3825849a..HEAD`（license 硬限制、包格式扩展，Agent 协议面稳定）、Electron 语义参照；逐项盘点 Python 差距并定案决策 P1–P4（第 10 节）。关键查实：Python capabilities 声明 notification.v1 但不处理入站事件（与 Java 修复前同源虚标）、client_type 硬编码 "cli"、审批超时返回 DENY 而非 timeout、无 watchdog/高危守卫/平台死信对账/租约恢复。
+- 2026-11-21 按用户指令完成 11.1（AH）与 11.2（AI，A–E 五子批）离线实施：全量 297 个离线测试通过，Ruff/Mypy strict 门禁绿；11.2 验证记录与 Java 刻意偏差见对应小节。
 
-下一步：由使用方在目标部署平台、真实 TaiyiFlow 后端、媒体 Flow、平台技能、Chromium/CDP 及第三方身份/SSO/MCP 环境执行第 7.2 节联调并记录结果；联调通过前保持“待联调”，不宣称完整发布验收完成。
+下一步：继续实施 11.3（AJ）→ 11.4（AK）→ 11.5（AL）→ Phase 12，每批完成后更新本文档状态并运行受影响测试与静态检查；真实环境联调（第 7.2 节及 AH–AL 新增验收项：通知投递、跨实例 resume、长时长工具、高危命令矩阵、detached 续跑、配额预检、网关 401、授权拒绝）仍由使用方执行，联调通过前保持“待联调”，不宣称完整发布验收完成。
+
+## 10. Phase 11–12 审查决策点（2026-11-21 定案）
+
+继承 Java 对齐计划决策点 10–16（2026-11-21 Java 侧逐项定案，采纳建议默认值）：
+
+- **P1（继承 Java 10–16，已定案：全部继承）**：auto-loop 默认关闭、按任务显式开启（Java 10）；watchdog idle 1200s（0=禁用）+ 工具期按注册工具最大时长 +60s 且 ≥31min 自动推导（Java 11）；notification.v1 最小 WS 事件集 + REST 兜底，禁止"声明而不处理"中间态（Java 12）；input_type/output_type 会话默认 chat/chat、构造参数可覆盖（Java 14）；文档工具按后端完整语义门控，Electron 只过滤图/音/视的行为不再作为对齐目标（Java 15/7）；AI 取消契约落地后于 AK 启用远程 detached，本地恒等待维持（Java 16）。
+- **P2（client_type，已定案：改 device 默认 + 可配）**：Python 现硬编码 `"cli"`，改为 `device` 默认 + 构造参数/worker YAML 可配，对齐 Java 决策点 13；文档化服务端按 client_type 合并内置技能的影响；协同 WS client-type=text 有意不变。
+- **P3（license 范围，已定案：纳入本轮 Phase 12）**：后端授权硬限制已上线，SDK 不识别会把授权错误当普通失败；Config license 字段 + 三类拒绝信号识别 + 不重试边界，Java 尚未适配，Python 按后端权威独立补齐。
+- **P4（配置与偏差，已定案：两层 + 跟随 Java）**：Java 三层配置映射为 Python 两层（构造参数 + worker YAML），不虚构 starter 等价层；Java 刻意严于 Electron 的加固项全部跟随——H3 高危守卫六类绕过加固、search_files glob 转义偏差、READONLY 浏览器写 DENY、/config 失败并发回落 -1 不限；偏差在文档逐项记录。search_files 纯 Python 实现不依赖 rg（对照 Java 纯 Java 实现）。
+
+其他跟随 Java 的已记录偏差：relation_sessions 配置层 fail-fast 与会话 API 截断双轨；search_files has_more/total_matches 为窗口停数语义非全量精确值；不解析 .gitignore；release.push 收而不报；knowledge retry/parse-record 不封装；output_language 服务端无消费点不设字段（如需透传走 tweaks）；扫描 edit 归属过滤因 Python 无扫描补报链路不适用；OS 沙盒不伪装支持。

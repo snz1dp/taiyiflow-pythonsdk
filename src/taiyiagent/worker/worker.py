@@ -16,6 +16,7 @@ from ..defaults import RequestDefaults
 from ..errors import ConfigurationError
 from ..hooks import PermissionHook, PermissionPolicy, maybe_await
 from ..models import RecoveryPolicy
+from ..security import PermissionGate, PermissionSettings
 from ..skills import (
     BundledSkillProvider,
     FileSystemSkillProvider,
@@ -28,8 +29,21 @@ from ..skills import (
     SkillSupplyPolicy,
     SkillTools,
 )
-from ..tools import FileReportOutbox, OutboxLimits
-from ..transport import FileClient, JsonObject, JsonValue, MemoryClient, RestClient, UploadedFile
+from ..tools import (
+    FileReportOutbox,
+    OutboxLimits,
+    ToolResultReporter,
+    reconcile_outbox_dead_letters,
+)
+from ..transport import (
+    FileClient,
+    JsonObject,
+    JsonValue,
+    MemoryClient,
+    RestClient,
+    ToolCallRecordClient,
+    UploadedFile,
+)
 from .approvals import ApprovalAudit, WorkerApprovalHook
 from .auth import WorkerAuth
 from .config import ApprovalChannel, WorkerSkillsConfig
@@ -187,6 +201,7 @@ class DigitalWorker:
         concurrency: int = 3,
         recovery_policy: RecoveryPolicy = RecoveryPolicy.AUTO,
         permission_policy: PermissionPolicy = PermissionPolicy.CONFIRM,
+        permission_settings: PermissionSettings | None = None,
         approval_channel: ApprovalChannel = ApprovalChannel.PLATFORM,
         approval_handler: PermissionHook | None = None,
         approval_audit: ApprovalAudit | None = None,
@@ -240,6 +255,11 @@ class DigitalWorker:
         )
         self.recovery_policy = recovery_policy
         self.permission_policy = permission_policy
+        self.permission_gate = PermissionGate(
+            permission_settings
+            if permission_settings is not None
+            else PermissionSettings(policy=permission_policy)
+        )
         self.approval_channel = approval_channel
         self.client_id = client_id
         self.device_id = device_id
@@ -257,7 +277,7 @@ class DigitalWorker:
         self._identity_validator = identity_validator
         self._credential_headers = dict(credential_headers or {})
         self._approval_hook = WorkerApprovalHook(
-            permission_policy,
+            self.permission_gate,
             approval_channel,
             approval_handler=approval_handler,
             approval_audit=approval_audit,
@@ -485,7 +505,18 @@ class DigitalWorker:
             self._executor.unregister_control(task, control)  # type: ignore[arg-type]
 
     async def _connection_ready(self, payload: JsonObject) -> None:
-        await self._executor.flush_unknown_reports()
+        try:
+            if self._outbox is not None:
+                reporter = ToolResultReporter(self._rest, outbox=self._outbox)
+                await reporter.flush()
+                await reconcile_outbox_dead_letters(self._outbox, ToolCallRecordClient(self._rest))
+            else:
+                await self._session_handler.flush_tool_reports()
+            await self._executor.flush_unknown_reports()
+            await self._session_handler.flush_resume_reports(self._outbox)
+        except Exception as exc:
+            await self._notify_error("report-outbox", exc)
+        await self._session_handler.recover_disconnected_sessions()
         self._runtime.online()
         if self._ready is not None:
             self._ready.set()

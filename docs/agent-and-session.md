@@ -53,6 +53,7 @@ AUTO 读取服务端 `stream_protocol`。WebSocket 建连失败可以回退 SSE�
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
 | `permission_policy` | `CONFIRM` | `AUTO`、`CONFIRM` 或 `READONLY` |
+| `permission_settings` | 无 | 细粒度 `PermissionSettings`（规则/写确认/浏览器模式/类别策略）；未传时按 `permission_policy` 生成 |
 | `permission_hook` | 无 | 替换默认策略入口的策略级 Hook |
 | `permission_hooks` | 空 | 默认策略之后追加的权限 Hook 列表 |
 | `permission_timeout` | 300 秒 | 本地 ASK 等待超时 |
@@ -65,7 +66,7 @@ AUTO 读取服务端 `stream_protocol`。WebSocket 建连失败可以回退 SSE�
 | `default_skill_names` | 空 | 默认发送全文的技能 |
 | `browser_settings` | `DISABLED` | 可选 Chromium 配置 |
 
-`permission_hook` 与 `permission_hooks` 用途不同：前者替换默认本地策略等待，适合 Worker 平台审批；后者是在默认策略后追加观察者或裁决者。详见 [Hook 与权限审批](hooks.md)。
+未显式传 `permission_hook` 时，内置 `PermissionGate` 作为默认策略入口（按 `permission_settings` 或 `permission_policy` 生成）；显式 `permission_hook` 完全替换 gate。`permission_hooks` 是在默认策略后追加观察者或裁决者。详见 [Hook 与权限审批](hooks.md)。
 
 ### 断线恢复与 Outbox
 
@@ -76,6 +77,7 @@ AUTO 读取服务端 `stream_protocol`。WebSocket 建连失败可以回退 SSE�
 | `recovery_min_backoff` | 0.5 秒 | 恢复退避下限 |
 | `recovery_max_backoff` | 5 秒 | 恢复退避上限 |
 | `auto_restart_on_execution_loss` | `True` | 仅在确认执行丢失且无副作用不确定时允许安全 start |
+| `resume_establish_timeout` | 60 秒 | RESUMING 建流后等待首个流事件的超时，0 禁用；超时按可恢复错误退避 |
 | `state_dir` | 无 | 启用文件 Outbox；与 `outbox` 互斥 |
 | `outbox` | 内存 Outbox | 注入自定义有界结果 Outbox |
 

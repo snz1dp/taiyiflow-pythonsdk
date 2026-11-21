@@ -64,6 +64,12 @@ flowchart TD
 
 平台不可达、状态未知、存在 waiting/pending/uncertain 工具副作用或未确认结果未持久化时，禁止自动 start。
 
+### 恢复租约与建流超时
+
+AUTO 对账、`resume(checkpoint)` 与 `resume()` 发现三条恢复路径统一受进程内 checkpoint 租约保护：键为 `session_id/checkpoint_id`，默认 TTL 5 分钟，原子获取、持有者匹配释放、过期可接管。租约贯穿整个恢复执行期，流事件续租，终态、暂停或断连时释放。租约被其他恢复持有时本轮退避重试，不并行重入同一 checkpoint。
+
+RESUMING 建流后 `resume_establish_timeout`（默认 60 秒，0 禁用）内未收到首个流事件，按可恢复错误退避重试；不创建新执行。
+
 ## 工具结果 Outbox
 
 工具结果采用先持久化、后 REST 回报：

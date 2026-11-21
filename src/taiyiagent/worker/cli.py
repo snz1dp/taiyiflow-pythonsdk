@@ -65,6 +65,9 @@ def build_worker(config: WorkerConfig, secrets: Mapping[str, str]) -> DigitalWor
         concurrency=config.execution.concurrency,
         recovery_policy=config.recovery_policy,
         permission_policy=config.permission_policy,
+        permission_settings=config.permission.to_settings(
+            config.permission_policy, config.tools.browser.permission_mode
+        ),
         approval_channel=config.approval.channel,
         approval_handler=approval_handler,
         approval_audit=approval_audit,

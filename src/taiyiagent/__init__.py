@@ -28,6 +28,7 @@ from .hooks import (
     PermissionDecision,
     PermissionHook,
     PermissionPolicy,
+    PermissionResult,
     SessionHook,
     StreamHook,
     ToolExecutionHook,
@@ -71,6 +72,15 @@ from .plugins import (
     UserInteractionHandler,
     UserInteractionRequest,
     UserInteractionResponse,
+)
+from .security import (
+    BrowserPermissionMode,
+    PermissionGate,
+    PermissionRule,
+    PermissionRuleAction,
+    PermissionSettings,
+    ToolCategory,
+    WriteConfirmation,
 )
 from .session import AgentSession, SessionStream
 from .skills import (
@@ -157,6 +167,7 @@ __all__ = [
     "AuthenticationError",
     "BrowserMode",
     "BrowserNetworkPolicy",
+    "BrowserPermissionMode",
     "BrowserRuntime",
     "BrowserSettings",
     "BundledSkillProvider",
@@ -204,8 +215,13 @@ __all__ = [
     "OutboxStatus",
     "OutboxType",
     "PermissionDecision",
+    "PermissionGate",
     "PermissionHook",
     "PermissionPolicy",
+    "PermissionResult",
+    "PermissionRule",
+    "PermissionRuleAction",
+    "PermissionSettings",
     "PlatformResultReconciler",
     "PlatformSkillProvider",
     "PluginManager",
@@ -266,6 +282,7 @@ __all__ = [
     "ToolCall",
     "ToolCallRecord",
     "ToolCallRecordClient",
+    "ToolCategory",
     "ToolDefinition",
     "ToolDispatcher",
     "ToolExecutionContext",
@@ -278,6 +295,7 @@ __all__ = [
     "UserInteractionHandler",
     "UserInteractionRequest",
     "UserInteractionResponse",
+    "WriteConfirmation",
     "__version__",
     "load_client_instructions",
 ]

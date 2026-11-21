@@ -4,6 +4,7 @@ import asyncio
 import logging
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
@@ -28,6 +29,7 @@ from .models import (
     StreamEvent,
     normalize_relation_sessions,
 )
+from .session_lease import ResumeLeaseRegistry
 from .tools import (
     CheckpointToolResultsAdapter,
     OutboxEntry,
@@ -200,6 +202,7 @@ class AgentSession:
         self._active_resume_persisted = False
         self._terminal_stream_error: Exception | None = None
         self._tool_cancellation = _ToolCancellation()
+        self._resume_lease: tuple[str, str] | None = None
 
     @property
     def session_id(self) -> str:
@@ -281,12 +284,21 @@ class AgentSession:
                 self._state = previous
                 raise RecoveryError("No resumable checkpoint found")
         self._validate_checkpoint(checkpoint)
-        generation = self._context.next_recovery_generation()
-        self._context.update_checkpoint(checkpoint, generation)
-        request = self._build_resume_request(checkpoint, flow_id)
-        return self._start_stream(
-            request, SessionState.RESUMING, notify_start=False, increment_generation=False
-        )
+        try:
+            self._hold_resume_lease(checkpoint.id)
+        except SessionConflictError:
+            self._state = previous
+            raise
+        try:
+            generation = self._context.next_recovery_generation()
+            self._context.update_checkpoint(checkpoint, generation)
+            request = self._build_resume_request(checkpoint, flow_id)
+            return self._start_stream(
+                request, SessionState.RESUMING, notify_start=False, increment_generation=False
+            )
+        except Exception:
+            self._release_resume_lease()
+            raise
 
     async def recover_report(self, entry: OutboxEntry) -> SessionStream | None:
         if self._closed:
@@ -330,10 +342,15 @@ class AgentSession:
                 self._state = SessionState.DONE
                 return None
             self._context.update_checkpoint(checkpoint, generation)
-            request = self._build_resume_request(checkpoint, flow_id, prepared=prepared)
-            return self._start_stream(
-                request, SessionState.RESUMING, notify_start=False, increment_generation=False
-            )
+            self._hold_resume_lease(checkpoint.id)
+            try:
+                request = self._build_resume_request(checkpoint, flow_id, prepared=prepared)
+                return self._start_stream(
+                    request, SessionState.RESUMING, notify_start=False, increment_generation=False
+                )
+            except Exception:
+                self._release_resume_lease()
+                raise
         except Exception:
             if not self._terminal_notified:
                 self._state = SessionState.ERROR
@@ -546,40 +563,53 @@ class AgentSession:
                 await self._notify_start()
             while self._stream is stream and not self._terminal_notified:
                 server_closed = False
+                establish: asyncio.Timeout | None = None
                 self._context.last_request = request.model_copy(deep=True)
                 try:
                     if request.execution_mode == "attach":
                         await self._agent.tool_reporter.flush_now()
                         self._prune_acknowledged_results()
                     watchdog = self._agent._new_stream_watchdog()
-                    async with asyncio.timeout(watchdog.initial_timeout()) as stream_timeout:
-                        events = await self._agent._open_stream(request)
-                        self._state = SessionState.STREAMING
-                        async for event in events:
-                            if self._stream is not stream or self._terminal_notified:
-                                return
-                            watchdog.activity(stream_timeout)
-                            self._acknowledge_resume_submission()
-                            self._context.update(event)
-                            await self._notify_stream_event(event)
-                            server_closed = server_closed or event.is_close
-                            if event.is_error:
-                                self._terminal_stream_error = ProtocolError(
-                                    f"Agent error: {event.error_message or 'Unknown error'}"
-                                )
-                            await self._events.put_event(event)
-                            is_tool = event.event in {
-                                EventType.CLIENT_TOOL,
-                                EventType.MCP_TOOL,
-                                EventType.BUILT_IN,
-                            }
-                            if is_tool:
-                                watchdog.tool_started(stream_timeout)
-                            try:
-                                await self._agent._dispatch_tool_event(self, event)
-                            finally:
+                    if (
+                        request.execution_mode in {"resume", "attach"}
+                        and self._agent.resume_establish_timeout > 0
+                    ):
+                        establish = asyncio.timeout(self._agent.resume_establish_timeout)
+                    async with AsyncExitStack() as stack:
+                        if establish is not None:
+                            await stack.enter_async_context(establish)
+                        async with asyncio.timeout(watchdog.initial_timeout()) as stream_timeout:
+                            events = await self._agent._open_stream(request)
+                            self._state = SessionState.STREAMING
+                            async for event in events:
+                                if self._stream is not stream or self._terminal_notified:
+                                    return
+                                if establish is not None:
+                                    establish.reschedule(None)
+                                    establish = None
+                                watchdog.activity(stream_timeout)
+                                self._renew_resume_lease()
+                                self._acknowledge_resume_submission()
+                                self._context.update(event)
+                                await self._notify_stream_event(event)
+                                server_closed = server_closed or event.is_close
+                                if event.is_error:
+                                    self._terminal_stream_error = ProtocolError(
+                                        f"Agent error: {event.error_message or 'Unknown error'}"
+                                    )
+                                await self._events.put_event(event)
+                                is_tool = event.event in {
+                                    EventType.CLIENT_TOOL,
+                                    EventType.MCP_TOOL,
+                                    EventType.BUILT_IN,
+                                }
                                 if is_tool:
-                                    watchdog.tool_finished(stream_timeout)
+                                    watchdog.tool_started(stream_timeout)
+                                try:
+                                    await self._agent._dispatch_tool_event(self, event)
+                                finally:
+                                    if is_tool:
+                                        watchdog.tool_finished(stream_timeout)
                     if self._stream is not stream or self._terminal_notified:
                         return
                     if self._terminal_stream_error is not None:
@@ -596,15 +626,21 @@ class AgentSession:
                 except Exception as exc:
                     if self._stream is not stream or self._terminal_notified:
                         return
-                    self._fail_resume_submission(exc)
+                    error: Exception = exc
+                    if establish is not None and establish.expired():
+                        error = RecoveryError(
+                            "Resume stream establishment timed out after "
+                            f"{self._agent.resume_establish_timeout:g}s"
+                        )
+                    self._fail_resume_submission(error)
                     if (
-                        self._nonrecoverable(exc)
+                        self._nonrecoverable(error)
                         or self._agent.recovery_policy is RecoveryPolicy.MANUAL
                     ):
-                        await self._fail(exc)
+                        await self._fail(error)
                         return
-                    await self._notify_stream_error(exc)
-                    request = await self._recover(stream, exc)
+                    await self._notify_stream_error(error)
+                    request = await self._recover(stream, error)
         except asyncio.CancelledError:
             if self._stream is stream and not self._terminal_notified:
                 self._stop_local(SessionState.INTERRUPTED, "Execution interrupted")
@@ -623,6 +659,7 @@ class AgentSession:
                 RecoveryError("resume-stream-ended-before-acknowledgement")
             )
         self._state = SessionState.DISCONNECTED
+        self._release_resume_lease()
         await self._notify_stream_close(reason)
         if self._agent.recovery_policy is RecoveryPolicy.MANUAL:
             await self._finish(SessionState.DISCONNECTED, reason)
@@ -636,6 +673,7 @@ class AgentSession:
         self, stream: SessionStream, disconnect_cause: Exception | None
     ) -> ChatRequest:
         self._state = SessionState.DISCONNECTED
+        self._release_resume_lease()
         last_error = disconnect_cause
         for attempt in range(1, self._agent.recovery_max_attempts + 1):
             delay = min(
@@ -653,12 +691,25 @@ class AgentSession:
                 checkpoint = self._select_checkpoint(checkpoints)
                 session = await self._agent._session_status(self.session_id)
                 generation = self._context.recovery_generation
+                if self._stream is not stream or self._terminal_notified:
+                    raise _RecoveryFinished
                 if checkpoint is not None and self._usable_checkpoint(checkpoint):
                     self._context.update_checkpoint(checkpoint, generation)
                     if checkpoint.requires_user_resume:
                         await self._finish(SessionState.PAUSED, "Execution requires user resume")
                         raise _RecoveryFinished
-                    return self._build_resume_request(checkpoint, flow_id)
+                    try:
+                        self._hold_resume_lease(checkpoint.id)
+                    except SessionConflictError as exc:
+                        # Another recovery path owns this checkpoint; Java treats the lease
+                        # conflict as recoverable, so back off and retry instead of failing.
+                        last_error = exc
+                        continue
+                    try:
+                        return self._build_resume_request(checkpoint, flow_id)
+                    except Exception:
+                        self._release_resume_lease()
+                        raise
                 run_status = self._text(session, "run_status") if session else None
                 if (
                     self._context.run_id is None
@@ -707,6 +758,7 @@ class AgentSession:
         raise _RecoveryFinished
 
     async def _restart_after_execution_loss(self, session_missing: bool) -> ChatRequest:
+        self._release_resume_lease()
         if session_missing:
             resolved_id = await self._agent._new_session_id()
             self._agent.sessions.update_id(self.session_id, resolved_id, self)
@@ -777,6 +829,30 @@ class AgentSession:
         request.client_skill_packages = deepcopy(self._context.client_skill_packages)
         request.requested_skill_names = list(self._context.requested_skill_names)
         return request
+
+    def _hold_resume_lease(self, checkpoint_id: str) -> None:
+        # The lease spans the whole resumed execution (Java H1): a concurrent resume of the
+        # same checkpoint must fail while the first one is still streaming. Renewed on stream
+        # activity, released at every terminal/paused/disconnected transition.
+        key = f"{self.session_id}/{checkpoint_id}"
+        owner = str(uuid.uuid4())
+        if not self._agent.sessions.resume_leases.try_acquire(key, owner):
+            raise SessionConflictError(
+                f"Resume lease is already held for checkpoint {checkpoint_id}"
+            )
+        self._release_resume_lease()
+        self._resume_lease = (key, owner)
+
+    def _release_resume_lease(self) -> None:
+        if self._resume_lease is not None:
+            key, owner = self._resume_lease
+            self._agent.sessions.resume_leases.release(key, owner)
+            self._resume_lease = None
+
+    def _renew_resume_lease(self) -> None:
+        if self._resume_lease is not None:
+            key, owner = self._resume_lease
+            self._agent.sessions.resume_leases.try_acquire(key, owner)
 
     def _select_checkpoint(
         self, checkpoints: list[ResumableCheckpoint]
@@ -872,6 +948,7 @@ class AgentSession:
         return item if isinstance(item, str) and item.strip() else None
 
     def _stop_local(self, state: SessionState, reason: str) -> None:
+        self._release_resume_lease()
         self._agent.tools.approvals.deny_all(reason, session_id=self.session_id)
         self._terminal_notified = True
         self._state = state
@@ -887,6 +964,7 @@ class AgentSession:
         self._agent.sessions.remove(self)
 
     async def _finish(self, state: SessionState, reason: str) -> None:
+        self._release_resume_lease()
         self._terminal_notified = True
         self._state = state
         if state is not SessionState.PAUSED:
@@ -896,6 +974,7 @@ class AgentSession:
         await self._events.close(reason)
 
     async def _fail(self, error: Exception) -> None:
+        self._release_resume_lease()
         self._terminal_notified = True
         self._state = SessionState.ERROR
         self._agent.tools.approvals.deny_all("Session execution failed", session_id=self.session_id)
@@ -978,6 +1057,7 @@ class SessionManager:
         self._max_sessions = max_sessions
         self._sessions: dict[str, AgentSession] = {}
         self._lock = asyncio.Lock()
+        self.resume_leases = ResumeLeaseRegistry()
 
     def create(self, session_id: str | None = None, **hooks: Any) -> AgentSession:
         session = AgentSession(self._agent, session_id or str(uuid.uuid4()), **hooks)

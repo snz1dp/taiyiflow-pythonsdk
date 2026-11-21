@@ -148,7 +148,10 @@ async def test_permission_timeout_and_hook_denial_fail_closed() -> None:
     )
     result = await dispatcher.dispatch(context(), call("write_file"))
     assert not result.success
-    assert result.error == "Permission check timed out"
+    assert result.error == (
+        "工具 write_file 的执行确认已超时（等待用户确认超过 10 毫秒），用户未及时响应。"
+        "请尝试其他不需要用户确认的方案，或在用户在线时重新尝试。"
+    )
 
     class Deny(PermissionHook):
         async def on_permission(self, session_id: str, tool_call: ToolCall) -> PermissionDecision:

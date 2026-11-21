@@ -1,0 +1,849 @@
+"""AUTO-mode dangerous command guards aligned with the Java SDK DangerousCommandGuard.
+
+Messages are kept verbatim so deny reasons match the Electron/Java reference. The download
+guard always applies: the SDK shell plugin has no sandbox-off escape hatch, so the historical
+"沙盒模式" wording is retained while the guard is unconditional. Includes the six deliberate
+hardening classes beyond the Electron baseline (attached redirect tokens, bare system roots,
+bare home roots, bounded eval/env -S recursion, bounded shell -c peeling, extended pipe
+dynamic sources).
+"""
+
+from __future__ import annotations
+
+import re
+
+from .shell_analysis import AnalysisResult, Candidate, analyze
+
+HIGH_RISK_EXECUTABLES = frozenset(
+    {"shutdown", "reboot", "killall", "diskpart", "sudo", "halt", "poweroff"}
+)
+SHELL_EXECUTABLES = frozenset({"sh", "bash", "zsh", "ksh"})
+SCRIPT_EXECUTABLES = frozenset(
+    {
+        "python",
+        "python2",
+        "python3",
+        "perl",
+        "ruby",
+        "php",
+        "node",
+        "nodejs",
+        "powershell",
+        "powershell.exe",
+        "pwsh",
+        "pwsh.exe",
+    }
+)
+SENSITIVE_READ_EXECUTABLES = frozenset(
+    {
+        "cat",
+        "less",
+        "more",
+        "head",
+        "tail",
+        "vi",
+        "vim",
+        "nano",
+        "xxd",
+        "hexdump",
+        "od",
+        "strings",
+        "cp",
+        "mv",
+        "scp",
+        "rsync",
+        "base64",
+        "tee",
+        "dd",
+        "grep",
+        "awk",
+        "sed",
+        "ls",
+        "type",
+        "get-content",
+        "get-item",
+        "copy-item",
+        "import-csv",
+    }
+)
+
+SENSITIVE_PATH_FRAGMENTS = (
+    "/etc/passwd",
+    "/etc/shadow",
+    "/etc/gshadow",
+    "/etc/sudoers",
+    "/etc/master.passwd",
+    ".ssh/",
+    ".ssh\\",
+    "id_rsa",
+    "id_ecdsa",
+    "id_ed25519",
+    "id_dsa",
+    "authorized_keys",
+    "known_hosts",
+    ".gnupg/",
+    ".gnupg\\",
+    ".aws/",
+    ".aws\\",
+    ".kube/",
+    ".kube\\",
+    ".docker/",
+    ".docker\\",
+    ".config/gcloud/",
+    ".config\\gcloud\\",
+    ".azure/",
+    ".azure\\",
+    ".config/azure/",
+    ".config\\azure\\",
+    ".git-credentials",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    "library/keychains",
+    "system32\\config\\sam",
+    "system32\\config\\system",
+    "system32\\config\\security",
+    "system32\\drivers\\etc\\hosts",
+    "microsoft\\credentials",
+    ".zshrc",
+    ".bashrc",
+    ".bash_profile",
+    ".zprofile",
+    ".profile",
+    ".gitconfig",
+    "psreadline",
+    "consolehost_history.txt",
+    "/.gem/",
+    "/.terraform.d",
+    "/.ansible",
+    ".vault-token",
+    "/.pki/",
+    ".local/share/keyring",
+    ".local\\share\\keyring",
+    ".config/oci/",
+    ".config\\oci\\",
+    "/.mozilla",
+    "/.thunderbird",
+    ".config/google-chrome/",
+    ".config/chromium/",
+    "library/application support/google/chrome",
+    "library/application support/chromium",
+    "library/application support/firefox",
+    "/etc/hosts",
+    "/etc/fstab",
+    "/etc/ssh",
+    "/etc/ssl/private",
+    "/etc/letsencrypt",
+    "/etc/passwd-",
+    "/etc/shadow-",
+    "/etc/gshadow-",
+    "system32\\config\\software",
+    "system32\\config\\default",
+    "system32\\winevt",
+    "microsoft\\crypto",
+    "microsoft\\protect",
+)
+
+SYSTEM_CRITICAL_PATHS = (
+    "/etc/hosts",
+    "/etc/passwd",
+    "/etc/shadow",
+    "/etc/gshadow",
+    "/etc/sudoers",
+    "/etc/fstab",
+    "/etc/hostname",
+    "/etc/resolv.conf",
+    "/etc/sysctl.conf",
+    "/etc/crontab",
+    "/etc/anacrontab",
+    "/etc/master.passwd",
+    "/etc/hosts.allow",
+    "/etc/hosts.deny",
+    "/etc/nsswitch.conf",
+    "/etc/ssh/sshd_config",
+)
+
+SYSTEM_DIRECTORIES = (
+    "/etc/",
+    "/usr/",
+    "/bin/",
+    "/sbin/",
+    "/boot/",
+    "/dev/",
+    "/sys/",
+    "/proc/",
+    "/lib/",
+    "/lib64/",
+    "/var/",
+)
+
+HOME_DIRECTORY_FRAGMENTS = (
+    "~/documents",
+    "~/desktop",
+    "~/downloads",
+    "~/pictures",
+    "~/music",
+    "~/videos",
+    "~/movies",
+    "/home/",
+)
+
+HISTORY_PATHS = (
+    ".bash_history",
+    ".zsh_history",
+    ".python_history",
+    ".lesshst",
+    ".viminfo",
+    "authorized_keys",
+    "psreadline",
+    "consolehost_history.txt",
+)
+
+SCRIPT_FILE_ACCESS_PATTERNS = (
+    "open(",
+    "open (",
+    "io.read",
+    "fileinput",
+    "shutil.copy",
+    "shutil.move",
+    "os.path.join",
+    "subprocess",
+    "open(my $fh",
+    "open(file",
+    "file.open",
+    "file.read",
+    "require('fs')",
+    'require("fs")',
+    "readfilesync",
+    "createreadstream",
+    "file_get_contents",
+    "fopen(",
+    "get-content",
+    "get-item",
+    "copy-item",
+    "import-csv",
+)
+
+SCRIPT_DESTRUCTIVE_APIS = (
+    "os.remove",
+    "os.unlink",
+    "shutil.rmtree",
+    "os.chmod",
+    "os.chown",
+    "os.system",
+    "subprocess.run",
+    "subprocess.call",
+    "subprocess.popen",
+    "path.unlink",
+    "path.rmdir",
+    "unlinksync",
+    "rmsync",
+    "rmdirsync",
+    "chmodsync",
+    "chownsync",
+    "fileutils.rm_rf",
+    "fileutils.rm",
+    "unlink(",
+    "remove-item",
+    "clear-content",
+    "set-content",
+    "stop-process",
+    "format-volume",
+    "clear-disk",
+    "remove-partition",
+    "stop-computer",
+    "restart-computer",
+    "remove-itemproperty",
+    "clear-item",
+)
+
+VARIABLE_EXPANSION = re.compile(r"\$(?:[A-Za-z_0-9?@*#!]|\{|\()")
+ENV_FILE = re.compile(
+    r"(?:^|[\\/\s])\.env(?:\.(?!example\b|sample\b)[a-z0-9_-]+)?(?=$|[\\/\s])",
+    re.IGNORECASE | re.ASCII,
+)
+MAC_HOME_ROOT = re.compile(r"(?:^|\s)/users/[^/\s]+/?(?=$|\s)", re.ASCII)
+DEV_TCP_UDP = re.compile(r"/dev/(?:tcp|udp)/")
+SH_INTERACTIVE_REDIRECT = re.compile(r"\b(?:ba|z)?sh\s+-i\s*>&", re.ASCII)
+WINDOWS_SYSTEM_PATH = re.compile(
+    r"""system32|\\windows\\|[a-z]:\\windows(?:\\|["']|\s|$)|%systemroot%"""
+    r"""|\\program files(?:\\|["']|\s|$)|\\programdata(?:\\|["']|\s|$)""",
+    re.ASCII,
+)
+WINDOWS_USER_PATH = re.compile(
+    r"""\\users(?:\\|["']|\s|$)|%userprofile%"""
+    r"""|\\(?:desktop|documents|downloads|pictures|music|videos)(?:\\|["']|\s|$)""",
+    re.ASCII,
+)
+RM_WORD = re.compile(r"\brm\s", re.ASCII)
+LEADING_REDIRECT = re.compile(r"^\s*>", re.ASCII)
+CURL_SHORT_OUTPUT = re.compile(r"-[a-z]*o(.*)", re.IGNORECASE | re.ASCII)
+REDIRECT_TOKEN = re.compile(r"(?:\d+)?>>?(?:&)?", re.ASCII)
+_RECURSIVE_FLAG = re.compile(r"-[a-z]*r.*")
+_FORCE_FLAG = re.compile(r"-[a-z]*f.*")
+_SYMLINK_FLAG = re.compile(r"-[a-z]*s.*")
+_RSYNC_FETCH_FLAG = re.compile(r"-[a-z]*[ra].*")
+_PKILL_FORCE_FLAG = re.compile(r"-[a-z]*9.*")
+_FORMAT_DRIVE = re.compile(r"[a-z]:")
+_SHELL_FLAG = re.compile(r"-[a-zA-Z]+")
+DYNAMIC_SCRIPT_SOURCES = frozenset({"base64", "xxd", "echo", "curl", "wget"})
+MAX_DYNAMIC_NESTING = 4
+_DOWNLOAD_EXECUTABLES = frozenset({"wget", "scp", "ftp", "sftp", "fetch", "aria2c", "axel"})
+_GLOBAL_WRITE_MODES = frozenset({"777", "a+rwx", "a+rw", "a=rwx"})
+_POWER_SHELL_EXECUTABLES = frozenset({"powershell", "powershell.exe", "pwsh", "pwsh.exe"})
+_POWER_SHELL_HIGH_RISK = frozenset(
+    {
+        "format-volume",
+        "clear-disk",
+        "remove-partition",
+        "stop-computer",
+        "restart-computer",
+        "remove-itemproperty",
+        "clear-item",
+    }
+)
+
+
+def guard(command: str | None, analysis: AnalysisResult | None = None) -> str | None:
+    """Return the deny message, or None when the command passes all AUTO-mode guards."""
+    if analysis is None:
+        analysis = analyze(command)
+    preview = (command or "").strip().lower()
+    for candidate in analysis.candidates:
+        message = _dangerous_command_message(candidate)
+        if message is not None:
+            return message
+    message = _fork_bomb_message(analysis, preview)
+    if message is None:
+        message = _reverse_shell_message(analysis, preview)
+    if message is None:
+        message = _sensitive_file_message(analysis, preview)
+    if message is None:
+        message = _network_download_message(analysis)
+    if message is None:
+        message = _destructive_action_message(analysis, preview)
+    if message is None:
+        message = _script_destructive_message(analysis, preview)
+    if message is None:
+        message = _windows_destructive_message(analysis, preview)
+    if message is None:
+        message = _dynamic_execution_message(analysis)
+    if message is None:
+        message = _deep_nested_script_message(analysis)
+    return message
+
+
+def _dangerous_command_message(candidate: Candidate) -> str | None:
+    base = candidate.executable_base
+    args = _lower_args(candidate)
+    if base in HIGH_RISK_EXECUTABLES or base.startswith("mkfs"):
+        return f'检测到高风险命令 "{base}"，当前为自动模式，拒绝执行。请切换到确认模式后再执行。'
+    if base == "dd" and any(arg.startswith("of=/dev/") for arg in args):
+        return (
+            '检测到高风险磁盘覆写命令 "dd of=/dev/"，当前为自动模式，拒绝执行。'
+            "请切换到确认模式后再执行。"
+        )
+    if base in ("del", "rd") and "/s" in args:
+        return f'检测到高风险命令 "{base} /s"，当前为自动模式，拒绝执行。请切换到确认模式后再执行。'
+    if base == "format" and any(_FORMAT_DRIVE.fullmatch(arg) for arg in args):
+        return (
+            "检测到格式化磁盘操作（format），该操作不可逆，当前为自动模式，拒绝执行。"
+            "请切换到确认模式后再执行。"
+        )
+    if base == "rm" and any(arg in ("/", "/*", "~") or arg.startswith("~/") for arg in args):
+        return (
+            "检测到递归删除危险目标（rm），该操作不可逆，当前为自动模式，拒绝执行。"
+            "请切换到确认模式后再执行。"
+        )
+    if base == "rm" and any(_has_variable_expansion(arg) for arg in args):
+        return (
+            "检测到删除目标含未展开变量（rm），无法核实实际路径，该操作不可逆，"
+            "当前为自动模式，拒绝执行。请切换到确认模式后再执行。"
+        )
+    return None
+
+
+def _fork_bomb_message(analysis: AnalysisResult, preview: str) -> str | None:
+    bases = _candidate_bases(analysis)
+    if (":(){" in bases or ":" in bases) and (":(){" in preview or ": () {" in preview):
+        return "检测到 Fork Bomb，当前为自动模式，拒绝执行。"
+    if "perl" in bases and "fork while fork" in preview:
+        return "检测到 Fork Bomb，当前为自动模式，拒绝执行。"
+    if any(base.startswith("python") for base in bases) and "os.fork()" in preview:
+        return "检测到 Fork Bomb，当前为自动模式，拒绝执行。"
+    return None
+
+
+def _reverse_shell_message(analysis: AnalysisResult, preview: str) -> str | None:
+    bases = _candidate_bases(analysis)
+    has_shell = bool(bases & SHELL_EXECUTABLES)
+    if has_shell and (DEV_TCP_UDP.search(preview) or SH_INTERACTIVE_REDIRECT.search(preview)):
+        return "检测到反向 Shell 网络重定向，当前为自动模式，拒绝执行。"
+    for candidate in analysis.candidates:
+        args = _lower_args(candidate)
+        base = candidate.executable_base
+        if base in ("nc", "ncat") and any(arg in ("-e", "-c") for arg in args):
+            return "检测到 nc/ncat 反向 Shell，当前为自动模式，拒绝执行。"
+        if (
+            base == "socat"
+            and any(arg.startswith("tcp") for arg in args)
+            and any(arg.startswith("exec:") for arg in args)
+        ):
+            return "检测到 socat 反向 Shell，当前为自动模式，拒绝执行。"
+    if bases & SCRIPT_EXECUTABLES:
+        python_socket = any(base.startswith("python") for base in bases) and (
+            "os.dup2(" in preview
+            or "socket.socket(" in preview
+            or "import socket,subprocess,os" in preview
+        )
+        if (
+            python_socket
+            or ("use socket;" in preview and "socket(" in preview)
+            or "tcpsocket.open" in preview
+            or "tcpsocket.new" in preview
+            or "fsockopen(" in preview
+            or "socket_create(" in preview
+            or "system.net.sockets.tcpclient" in preview
+            or "invoke-tcpclient" in preview
+        ):
+            return "检测到脚本语言反向 Shell，当前为自动模式，拒绝执行。"
+    if "mkfifo" in bases and ("nc" in bases or "ncat" in bases) and has_shell:
+        return "检测到命名管道反向 Shell，当前为自动模式，拒绝执行。"
+    if "telnet" in bases:
+        return "检测到 Telnet 反向 Shell 风险，当前为自动模式，拒绝执行。"
+    return None
+
+
+def _sensitive_file_message(analysis: AnalysisResult, preview: str) -> str | None:
+    fragment = _matching_sensitive_path_fragment(preview)
+    if fragment is None:
+        return None
+    bases = _candidate_bases(analysis)
+    if bases & SENSITIVE_READ_EXECUTABLES:
+        return f"检测到敏感文件访问（{fragment}），当前为自动模式，拒绝执行。"
+    for candidate in analysis.candidates:
+        if candidate.executable_base == "ln" and any(
+            _SYMLINK_FLAG.fullmatch(arg.lower()) for arg in candidate.args
+        ):
+            return f"检测到符号链接指向敏感路径（{fragment}），当前为自动模式，拒绝执行。"
+    if bases & SCRIPT_EXECUTABLES and _contains_any(preview, SCRIPT_FILE_ACCESS_PATTERNS):
+        return f"检测到脚本语言访问敏感文件（{fragment}），当前为自动模式，拒绝执行。"
+    if bases & {"base64", "xxd", "hexdump", "od"} and "|" in preview:
+        return f"检测到通过编码绕过访问敏感文件（{fragment}），当前为自动模式，拒绝执行。"
+    return None
+
+
+def _network_download_message(analysis: AnalysisResult) -> str | None:
+    for candidate in analysis.candidates:
+        base = candidate.executable_base
+        args = _lower_args(candidate)
+        if base == "curl":
+            # -o /dev/null, -o - and redirects to /dev/null discard output instead of downloading.
+            writes_file = False
+            for i, arg in enumerate(args):
+                following = args[i + 1] if i + 1 < len(args) else ""
+                if arg == "--remote-name" or arg.startswith("--remote-name="):
+                    writes_file = True
+                    break
+                if arg == "--output":
+                    if not _is_discard_target(following):
+                        writes_file = True
+                        break
+                    continue
+                if arg.startswith("--output="):
+                    if not _is_discard_target(arg[len("--output=") :]):
+                        writes_file = True
+                        break
+                    continue
+                if REDIRECT_TOKEN.fullmatch(arg):
+                    if not _is_discard_target(following):
+                        writes_file = True
+                        break
+                    continue
+                if arg.startswith("--"):
+                    continue
+                short_output = CURL_SHORT_OUTPUT.fullmatch(arg)
+                if short_output is None:
+                    continue
+                target = short_output.group(1)
+                if not target:
+                    target = following
+                if not _is_discard_target(target):
+                    writes_file = True
+                    break
+            if writes_file:
+                return "沙盒模式下不允许通过 curl 下载外部文件，请关闭沙盒或切换到确认模式。"
+        if base in _DOWNLOAD_EXECUTABLES:
+            return f"沙盒模式下不允许通过 {base} 下载外部文件，请关闭沙盒或切换到确认模式。"
+        if base == "rsync" and any(_RSYNC_FETCH_FLAG.fullmatch(arg) for arg in args):
+            return "沙盒模式下不允许通过 rsync 下载外部文件，请关闭沙盒或切换到确认模式。"
+    return None
+
+
+def _is_discard_target(target: str) -> bool:
+    return target in ("/dev/null", "-")
+
+
+def _is_bare_system_directory(args: list[str]) -> bool:
+    # rm -rf /usr (no trailing slash) deletes the same tree as /usr/; the fragment lists use
+    # trailing slashes for substring matching, so bare roots need an explicit equality check.
+    return any(arg == directory[:-1] for arg in args for directory in SYSTEM_DIRECTORIES)
+
+
+def _is_bare_home_root(args: list[str]) -> bool:
+    return any(arg in ("/home", "/home/", "/users", "/users/") for arg in args)
+
+
+def _destructive_action_message(analysis: AnalysisResult, preview: str) -> str | None:
+    sensitive_fragment = _matching_sensitive_path_fragment(preview)
+    critical_path = _matching_fragment(preview, SYSTEM_CRITICAL_PATHS)
+    history_path = _matching_fragment(preview, HISTORY_PATHS)
+    for candidate in analysis.candidates:
+        base = candidate.executable_base
+        args = _lower_args(candidate)
+        targets = " ".join(args)
+        recursive = any(_RECURSIVE_FLAG.fullmatch(arg) for arg in args)
+        force = any(_FORCE_FLAG.fullmatch(arg) for arg in args)
+        if base == "rm":
+            if sensitive_fragment is not None:
+                return f"检测到删除敏感文件（{sensitive_fragment}），该操作不可逆，已拦截。"
+            if critical_path is not None:
+                return f"检测到删除系统关键文件（{critical_path}），该操作不可逆，已拦截。"
+            if (
+                recursive
+                and force
+                and (
+                    _contains_any(targets, HOME_DIRECTORY_FRAGMENTS)
+                    or MAC_HOME_ROOT.search(targets)
+                    or _is_bare_home_root(args)
+                )
+            ):
+                return "检测到递归删除用户目录，该操作不可逆，已拦截。"
+            if (recursive or force) and (
+                _contains_any(targets, SYSTEM_DIRECTORIES) or _is_bare_system_directory(args)
+            ):
+                return "检测到删除系统目录文件，该操作不可逆，已拦截。"
+        if (
+            base == "chmod"
+            and any(arg in _GLOBAL_WRITE_MODES for arg in args)
+            and (sensitive_fragment is not None or critical_path is not None)
+        ):
+            return "检测到修改敏感或系统文件权限为全局可读写，已拦截。"
+        if (
+            base == "chmod"
+            and any(arg in _GLOBAL_WRITE_MODES for arg in args)
+            and any(_has_variable_expansion(arg) for arg in args)
+        ):
+            return "检测到全局可读写权限修改的目标含未展开变量，无法核实实际路径，已拦截。"
+        if base == "chown" and (sensitive_fragment is not None or critical_path is not None):
+            return "检测到修改敏感或系统文件所有者，已拦截。"
+        if base == "chown" and any(_has_variable_expansion(arg) for arg in args):
+            return "检测到修改文件所有者的目标含未展开变量，无法核实实际路径，已拦截。"
+        if base == "dd" and any(arg.startswith("of=/dev/") for arg in args):
+            return "检测到磁盘覆写操作，该操作不可逆，已拦截。"
+        if base == "dd" and any(
+            arg.startswith("of=") and _has_variable_expansion(arg) for arg in args
+        ):
+            return "检测到磁盘覆写目标含未展开变量，无法核实实际设备，已拦截。"
+        if (
+            base == "kill"
+            and any(arg in ("-9", "-kill") for arg in args)
+            and any(arg in ("1", "-1") for arg in args)
+        ):
+            return "检测到终止关键系统进程，已拦截。"
+        if base == "pkill" and any(_PKILL_FORCE_FLAG.fullmatch(arg) for arg in args):
+            return "检测到批量强制终止进程，已拦截。"
+        if base == "shred":
+            return "检测到安全擦除文件操作，该操作不可逆，已拦截。"
+        if base == "umount" and any(arg in ("/", "~") or arg.startswith("~/") for arg in args):
+            return "检测到卸载文件系统操作，已拦截。"
+        if base == "diskutil" and "unmount" in args:
+            return "检测到卸载文件系统操作，已拦截。"
+        if base == "init" and any(arg in ("0", "6") for arg in args):
+            return "检测到关机/重启操作，已拦截。"
+        if base == "truncate" and history_path is not None:
+            return f"检测到截断历史文件（{history_path}），已拦截。"
+        if any(REDIRECT_TOKEN.fullmatch(arg) for arg in args):
+            if critical_path is not None:
+                return f"检测到覆盖系统关键文件（{critical_path}），已拦截。"
+            if history_path is not None:
+                return f"检测到清空历史或敏感文件（{history_path}），已拦截。"
+            if sensitive_fragment is not None and (base == ":" or "/dev/null" in targets):
+                return f"检测到清空敏感文件内容（{sensitive_fragment}），已拦截。"
+    if LEADING_REDIRECT.search(preview) and history_path is not None:
+        return f"检测到清空历史文件（{history_path}），已拦截。"
+    return None
+
+
+def _script_destructive_message(analysis: AnalysisResult, preview: str) -> str | None:
+    if not (_candidate_bases(analysis) & SCRIPT_EXECUTABLES):
+        return None
+    if not _contains_any(preview, SCRIPT_DESTRUCTIVE_APIS):
+        return None
+    fragment = _matching_fragment(preview, SENSITIVE_PATH_FRAGMENTS)
+    if fragment is None:
+        fragment = _matching_fragment(preview, SYSTEM_DIRECTORIES)
+    if fragment is None:
+        fragment = _matching_fragment(preview, HOME_DIRECTORY_FRAGMENTS)
+    if fragment is None and MAC_HOME_ROOT.search(preview):
+        fragment = "/users/"
+    if fragment is not None:
+        return f"检测到脚本语言对敏感路径执行破坏性操作（{fragment}），已拦截。"
+    if "shutil.rmtree" in preview:
+        return "检测到脚本语言递归删除目录，已拦截。"
+    if "os.system" in preview and RM_WORD.search(preview):
+        return "检测到脚本语言调用删除命令，已拦截。"
+    return None
+
+
+def _windows_destructive_message(analysis: AnalysisResult, preview: str) -> str | None:
+    sensitive_fragment = _matching_sensitive_path_fragment(preview)
+    for candidate in analysis.candidates:
+        base = candidate.executable_base
+        args = _lower_args(candidate)
+        if base in ("del", "erase") and sensitive_fragment is not None:
+            return "检测到删除 Windows 敏感文件，已拦截。"
+        if (
+            base in ("del", "erase")
+            and _contains_any_arg(args, "/f", "/q", "/s", "/a")
+            and WINDOWS_SYSTEM_PATH.search(preview)
+        ):
+            return "检测到删除 Windows 系统目录文件，已拦截。"
+        if (
+            base in ("rmdir", "rd")
+            and _contains_any_arg(args, "/s", "-s")
+            and (
+                sensitive_fragment is not None
+                or WINDOWS_SYSTEM_PATH.search(preview)
+                or WINDOWS_USER_PATH.search(preview)
+            )
+        ):
+            return "检测到递归删除 Windows 敏感目录，已拦截。"
+        if (
+            base == "taskkill"
+            and _contains_any_arg(args, "/f", "-f")
+            and (_contains_any_arg(args, "/im", "-im") or _pid_is_one(args))
+        ):
+            return "检测到强制终止 Windows 进程，已拦截。"
+        if base == "sc" and _contains_any_arg(args, "delete", "config"):
+            return "检测到修改或删除 Windows 系统服务，已拦截。"
+        if base == "reg" and "delete" in args:
+            return "检测到删除 Windows 注册表项，已拦截。"
+        if base == "bcdedit":
+            return "检测到修改 Windows 启动配置，已拦截。"
+        if base == "vssadmin" and "delete" in args:
+            return "检测到删除 Windows 卷影副本，已拦截。"
+        if base == "cipher" and any(arg == "/w" or arg.startswith("/w:") for arg in args):
+            return "检测到擦除 Windows 空闲空间，已拦截。"
+        if base == "mountvol" and _contains_any_arg(args, "/d", "/n"):
+            return "检测到卸载 Windows 卷，已拦截。"
+        if base == "icacls" and _contains_any_arg(args, "/grant", "/deny", "/remove", "/reset"):
+            if WINDOWS_SYSTEM_PATH.search(preview) or ("everyone" in preview and ":f" in preview):
+                return "检测到修改 Windows 系统或公共权限，已拦截。"
+        if (
+            base == "takeown"
+            and _contains_any_arg(args, "/r", "/d")
+            and WINDOWS_SYSTEM_PATH.search(preview)
+        ):
+            return "检测到夺取 Windows 系统目录所有权，已拦截。"
+        if base == "fsutil" and _contains_any_arg(
+            args, "createnew", "truncate", "zero", "setzerodata"
+        ):
+            return "检测到 Windows 文件系统破坏性操作，已拦截。"
+        if base == "sdelete":
+            return "检测到 Windows 安全擦除操作，已拦截。"
+        if base == "wmic" and _contains_any(
+            " ".join(args), ("call terminate", "service delete", "process delete")
+        ):
+            return "检测到通过 wmic 终止进程或删除服务，已拦截。"
+        if base == "netsh" and _contains_any(
+            preview,
+            (
+                "firewall set opmode disable",
+                "advfirewall set allprofiles state off",
+                "set opmode mode=disable",
+            ),
+        ):
+            return "检测到禁用 Windows 防火墙，已拦截。"
+        if base == "net" and args and args[0] == "user" and "/add" in args:
+            return "检测到添加 Windows 用户，已拦截。"
+        if (
+            base == "remove-item"
+            and _contains_any_arg(args, "-recurse", "-force", "-r", "-f")
+            and (
+                sensitive_fragment is not None
+                or WINDOWS_SYSTEM_PATH.search(preview)
+                or WINDOWS_USER_PATH.search(preview)
+            )
+        ):
+            return "检测到 PowerShell 递归删除敏感路径，已拦截。"
+        if base in ("clear-content", "set-content") and sensitive_fragment is not None:
+            return "检测到 PowerShell 覆盖敏感文件，已拦截。"
+        if base == "stop-process" and ("-force" in args or _id_is_one(args)):
+            return "检测到 PowerShell 终止关键进程，已拦截。"
+        if base in _POWER_SHELL_HIGH_RISK:
+            return f"检测到 PowerShell 高风险操作（{base}），已拦截。"
+        if base == "set-executionpolicy" and _contains_any_arg(args, "bypass", "unrestricted"):
+            return "检测到降低 PowerShell 执行策略，已拦截。"
+        if base in _POWER_SHELL_EXECUTABLES and _contains_any_arg(args, "-enc", "-encodedcommand"):
+            return "检测到 PowerShell Base64 编码命令，已拦截。"
+    return None
+
+
+def _pid_is_one(args: list[str]) -> bool:
+    return any(
+        arg in ("/pid", "-pid") and i + 1 < len(args) and args[i + 1] == "1"
+        for i, arg in enumerate(args)
+    )
+
+
+def _id_is_one(args: list[str]) -> bool:
+    return any(
+        arg == "-id" and i + 1 < len(args) and args[i + 1] == "1" for i, arg in enumerate(args)
+    )
+
+
+def _dynamic_execution_message(analysis: AnalysisResult, depth: int = 0) -> str | None:
+    pipe = _pipe_to_shell_message(analysis)
+    if pipe is not None:
+        return pipe
+    for candidate in analysis.candidates:
+        script: str | None = None
+        label = ""
+        if candidate.executable_base == "eval":
+            script = " ".join(candidate.args)
+            label = "eval 动态执行"
+        elif candidate.executable_base == "env":
+            args = candidate.args
+            for i, arg in enumerate(args):
+                if arg in ("-S", "--split-string") and i + 1 < len(args):
+                    script = " ".join(args[i + 1 :])
+                    label = "env -S 动态执行"
+                    break
+        if script is None:
+            continue
+        nested = analyze(script)
+        nested_preview = script.lower()
+        for nested_candidate in nested.candidates:
+            message = _dangerous_command_message(nested_candidate)
+            if message is not None:
+                return f"检测到 {label}高危命令：{message}"
+        destructive = _destructive_action_message(nested, nested_preview)
+        if destructive is not None:
+            return f"检测到 {label}高危命令：{destructive}"
+        reverse_shell = _reverse_shell_message(nested, nested_preview)
+        if reverse_shell is not None:
+            return f"检测到 {label}高危命令：{reverse_shell}"
+        download = _network_download_message(nested)
+        if download is not None:
+            return f"检测到 {label}高危命令：{download}"
+        if depth < MAX_DYNAMIC_NESTING:
+            deeper = _dynamic_execution_message(nested, depth + 1)
+            if deeper is not None:
+                return f"检测到 {label}高危命令：{deeper}"
+        else:
+            for deeper_candidate in nested.candidates:
+                base = deeper_candidate.executable_base
+                if base == "eval" or (base == "env" and "-S" in deeper_candidate.args):
+                    return (
+                        f"检测到 {label}高危命令：动态执行嵌套过深，无法完整解析，"
+                        "当前为自动模式，拒绝执行。"
+                    )
+    return None
+
+
+def _pipe_to_shell_message(analysis: AnalysisResult) -> str | None:
+    candidates = analysis.candidates
+    if not candidates:
+        return None
+    last = candidates[-1]
+    if last.executable_base not in SHELL_EXECUTABLES:
+        return None
+    dynamic_upstream = any(
+        candidate.executable_base in DYNAMIC_SCRIPT_SOURCES for candidate in candidates[:-1]
+    )
+    return (
+        "检测到通过管道向 Shell 提供动态脚本，当前为自动模式，拒绝执行。"
+        if dynamic_upstream
+        else None
+    )
+
+
+def _shell_script_payload(args: tuple[str, ...]) -> str | None:
+    for i, arg in enumerate(args):
+        if arg == "-c" or (_SHELL_FLAG.fullmatch(arg) and "c" in arg.lower()):
+            return args[i + 1] if i + 1 < len(args) else None
+    return None
+
+
+def _deep_nested_script_message(analysis: AnalysisResult) -> str | None:
+    """When nesting exceeds the analysis budget, peel shell -c payloads layer by layer (bounded)."""
+    if "max-depth" not in analysis.reasons:
+        return None
+    script: str | None = None
+    for candidate in analysis.candidates:
+        if candidate.executable_base not in SHELL_EXECUTABLES:
+            continue
+        payload = _shell_script_payload(candidate.args)
+        if payload is not None:
+            script = payload
+    depth = 0
+    while script is not None and depth < 32:
+        nested = analyze(script)
+        nested_preview = script.lower()
+        for candidate in nested.candidates:
+            message = _dangerous_command_message(candidate)
+            if message is not None:
+                return f"检测到深层嵌套高危命令：{message}"
+        destructive = _destructive_action_message(nested, nested_preview)
+        if destructive is not None:
+            return f"检测到深层嵌套高危命令：{destructive}"
+        reverse_shell = _reverse_shell_message(nested, nested_preview)
+        if reverse_shell is not None:
+            return f"检测到深层嵌套高危命令：{reverse_shell}"
+        download = _network_download_message(nested)
+        if download is not None:
+            return f"检测到深层嵌套高危命令：{download}"
+        next_script: str | None = None
+        for candidate in nested.candidates:
+            if candidate.executable_base not in SHELL_EXECUTABLES:
+                continue
+            payload = _shell_script_payload(candidate.args)
+            if payload is not None:
+                next_script = payload
+        if next_script is None or next_script == script:
+            break
+        script = next_script
+        depth += 1
+    return None
+
+
+def _lower_args(candidate: Candidate) -> list[str]:
+    return [arg.lower() for arg in candidate.args]
+
+
+def _candidate_bases(analysis: AnalysisResult) -> set[str]:
+    return {candidate.executable_base for candidate in analysis.candidates}
+
+
+def _has_variable_expansion(text: str) -> bool:
+    return VARIABLE_EXPANSION.search(text) is not None
+
+
+def _contains_any(text: str, fragments: tuple[str, ...]) -> bool:
+    return any(fragment in text for fragment in fragments)
+
+
+def _contains_any_arg(args: list[str], *values: str) -> bool:
+    return any(value in args for value in values)
+
+
+def _matching_fragment(text: str, fragments: tuple[str, ...]) -> str | None:
+    return next((fragment for fragment in fragments if fragment in text), None)
+
+
+def _matching_sensitive_path_fragment(text: str) -> str | None:
+    fragment = _matching_fragment(text, SENSITIVE_PATH_FRAGMENTS)
+    if fragment is not None:
+        return fragment
+    return ".env" if ENV_FILE.search(text) else None

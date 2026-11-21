@@ -31,6 +31,7 @@ sequenceDiagram
 - 任务必须先成功回报 running 才执行。
 - 取消契约：取消先于派单到达时进入有界 pending-cancel 登记（超容量驱逐最旧并告警），派单登记时应用；启动入口、running 回报成功后开流前、success 回报前三处复查取消标记；控制注册时同步重放已登记的取消/暂停，注册失效或终态时使控制失效。重复 cancel_request_id 幂等，版本回退拒绝，终态不再取消。
 - 平台驱动恢复：`agent_loop.resume_requested` 经 per-session 闸门串行处理；执行中回 `already_running`，无匹配检查点或 run 不符回 `ignored_stale`，Worker PAUSED/OFFLINE 回 `ignored_stopped`；`accepted` 仅在首个流事件后回执。恢复流由会话执行持有的后台任务消费，关闭时统一取消。
+- 连接 ready 后先补传 Outbox 与死信对账，再执行单飞并行恢复轮（每会话独立任务，单会话失败计入 pending 不中断整轮，MANUAL 策略下同样生效），最后上线接任务。恢复受 checkpoint 租约保护，见 [执行控制与恢复](execution-control.md)。
 - 重连只自动执行平台明确 pending 且未取消的任务；其他状态只对账，不重放。
 - 终态回报失败进入不确定状态，不通过重跑任务修复。
 - 任务、结果、产物、checkpoint 和记忆以平台为权威。
@@ -78,6 +79,14 @@ execution:
   # tool-execution-timeout: PT40M
 recovery-policy: auto
 permission-policy: confirm
+# permission:
+#   rules:
+#     - action: deny
+#       tool-name: shell
+#       command-prefix: "rm "
+#   write-confirmation: confirm
+#   categories:
+#     shell: confirm
 approval:
   channel: platform
 request:
@@ -141,7 +150,7 @@ SDK 不提供绕过身份治理的默认 validator。workerId、角色、能力�
 
 默认 `approval.channel: platform`。平台通道的写工具需要平台-backed approval handler；本地通道还需要 approval audit。缺少必要适配器时失败关闭。
 
-Worker 将审批接入 Agent 的策略级 `permission_hook`，因此不会在平台裁决前先进入本地 ApprovalBroker 等待。
+Worker 将审批接入 Agent 的策略级 `permission_hook`，因此不会在平台裁决前先进入本地 ApprovalBroker 等待。`permission:` 段与构造层 `PermissionSettings` 是同一能力的两层入口（见 [Hook 与权限审批](hooks.md)）：`rules`（`action`/`tool-name`/`command-prefix`）、`write-confirmation`、`categories`（类别→档位），浏览器模式在 `tools.browser.permission-mode`。非法 action 归一为 `ask`，未知类别键值丢弃，空选择器规则丢弃。Worker 的 `PermissionGate` 经审批 Hook 包装：策略评估 30 秒超时按失败关闭，ASK 进入平台或本地审批裁决，本地裁决强制平台审计。
 
 ## 请求默认值与项目指令
 
@@ -163,6 +172,7 @@ Worker 的内置工具、媒体、SKILL 和浏览器默认全部关闭：
 - 浏览器使用 `tools.browser.mode: HEADLESS` 或 `REMOTE_CDP`。
 - 远程浏览器通过 `remote-endpoint-secret` 和可选 `remote-authorization-secret` 指定环境变量名称。
 - 浏览器网络策略使用 `allowed-hosts` 与 `allowed-cidrs`。
+- 浏览器权限模式使用 `tools.browser.permission-mode`（`ask`/`follow_a_plan`/`skip_all_permission_checks`），缺省 `ask`。
 
 ## API Key、JWT 与 persistentToken
 

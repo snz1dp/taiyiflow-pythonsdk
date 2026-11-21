@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
@@ -45,9 +46,19 @@ class PermissionDecision(StrEnum):
     ASK = "ask"
 
 
+@dataclass(frozen=True, slots=True)
+class PermissionResult:
+    decision: PermissionDecision
+    reason: str | None = None
+
+
 class PermissionHook:
     async def on_permission(self, session_id: str, tool_call: ToolCall) -> PermissionDecision:
         return PermissionPolicy.READONLY.decide(tool_call)
+
+    async def evaluate(self, session_id: str, tool_call: ToolCall) -> PermissionResult:
+        decision = await maybe_await(self.on_permission(session_id, tool_call))
+        return PermissionResult(decision)
 
 
 class SessionHook:
@@ -75,6 +86,15 @@ class PermissionPolicy(StrEnum):
         return (
             PermissionDecision.ASK if self is PermissionPolicy.CONFIRM else PermissionDecision.DENY
         )
+
+    @classmethod
+    def from_key(cls, key: str | None) -> PermissionPolicy | None:
+        if key is None:
+            return None
+        try:
+            return cls(key.strip().lower())
+        except ValueError:
+            return None
 
     @staticmethod
     def is_mutating(tool_name: str) -> bool:

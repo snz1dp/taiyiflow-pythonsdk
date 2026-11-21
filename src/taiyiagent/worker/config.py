@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import Literal, TypeVar, cast
 
 from ..browser import BrowserMode, BrowserSettings
@@ -12,6 +13,13 @@ from ..defaults import MAX_RELATION_SESSIONS, ImageGeneration, RequestDefaults
 from ..errors import ConfigurationError
 from ..hooks import PermissionPolicy
 from ..models import RecoveryPolicy
+from ..security import (
+    BrowserPermissionMode,
+    PermissionRule,
+    PermissionSettings,
+    ToolCategory,
+    WriteConfirmation,
+)
 from ..skills import SkillSyncMode
 from .auth import WorkerAuth
 from .credentials import EncryptedFileCredentialStore
@@ -49,6 +57,50 @@ class WorkerIdentityConfig:
 @dataclass(frozen=True)
 class WorkerApprovalConfig:
     channel: ApprovalChannel = ApprovalChannel.PLATFORM
+
+
+@dataclass(frozen=True)
+class WorkerPermissionRuleConfig:
+    action: str = ""
+    tool_name: str = ""
+    command_prefix: str = ""
+
+
+@dataclass(frozen=True)
+class WorkerPermissionConfig:
+    """Fine-grained gate settings (worker.yml ``permission:``); mirrors the constructor-level
+    PermissionSettings entry. Invalid entries fall back stricter or are dropped."""
+
+    rules: tuple[WorkerPermissionRuleConfig, ...] = ()
+    write_confirmation: str = ""
+    categories: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "categories", MappingProxyType(dict(self.categories)))
+
+    def to_settings(
+        self,
+        policy: PermissionPolicy,
+        browser_permission_mode: str | None = None,
+    ) -> PermissionSettings:
+        rules = []
+        for rule in self.rules:
+            normalized = PermissionRule.of(rule.action, rule.tool_name, rule.command_prefix)
+            if normalized is not None:
+                rules.append(normalized)
+        categories: dict[ToolCategory, PermissionPolicy] = {}
+        for key, value in self.categories.items():
+            category = ToolCategory.from_key(key)
+            category_policy = PermissionPolicy.from_key(value)
+            if category is not None and category_policy is not None:
+                categories[category] = category_policy
+        return PermissionSettings(
+            policy=policy,
+            rules=rules,
+            write_confirmation=WriteConfirmation.of(self.write_confirmation),
+            browser_permission_mode=BrowserPermissionMode.of(browser_permission_mode),
+            category_policies=categories,
+        )
 
 
 @dataclass(frozen=True)
@@ -203,6 +255,7 @@ class WorkerBrowserConfig:
     allowed_cidrs: frozenset[str] = frozenset()
     remote_endpoint_secret: str = ""
     remote_authorization_secret: str = ""
+    permission_mode: str = ""
 
     def create_settings(self, secrets: Mapping[str, str]) -> BrowserSettings:
         endpoint = secrets.get(self.remote_endpoint_secret) if self.remote_endpoint_secret else None
@@ -250,6 +303,7 @@ class WorkerConfig:
     device_id: str = ""
     recovery_policy: RecoveryPolicy = RecoveryPolicy.AUTO
     permission_policy: PermissionPolicy = PermissionPolicy.CONFIRM
+    permission: WorkerPermissionConfig = field(default_factory=WorkerPermissionConfig)
     approval: WorkerApprovalConfig = field(default_factory=WorkerApprovalConfig)
     request: WorkerRequestConfig = field(default_factory=WorkerRequestConfig)
     execution: WorkerExecutionConfig = field(default_factory=WorkerExecutionConfig)
@@ -313,6 +367,7 @@ class WorkerConfig:
                     values.get("permission_policy", PermissionPolicy.CONFIRM.value),
                     "permission-policy",
                 ),
+                permission=_permission(values),
                 approval=WorkerApprovalConfig(
                     channel=_enum(
                         ApprovalChannel,
@@ -509,6 +564,38 @@ def _extensions(values: dict[str, object]) -> WorkerExtensionsConfig:
     )
 
 
+def _permission(values: dict[str, object]) -> WorkerPermissionConfig:
+    section = _section(values, "permission")
+    raw_rules = section.get("rules")
+    rules: list[WorkerPermissionRuleConfig] = []
+    if raw_rules is not None:
+        if not isinstance(raw_rules, list):
+            raise ConfigurationError("permission.rules must be a list")
+        for entry in raw_rules:
+            if not isinstance(entry, dict):
+                raise ConfigurationError("permission.rules entries must be mappings")
+            rule = _kebab_mapping(entry)
+            rules.append(
+                WorkerPermissionRuleConfig(
+                    action=_text(rule, "action"),
+                    tool_name=_text(rule, "tool_name"),
+                    command_prefix=_text(rule, "command_prefix"),
+                )
+            )
+    raw_categories = section.get("categories")
+    categories: dict[str, str] = {}
+    if raw_categories is not None:
+        if not isinstance(raw_categories, dict):
+            raise ConfigurationError("permission.categories must be a mapping")
+        for key, value in raw_categories.items():
+            categories[str(key)] = "" if value is None else str(value)
+    return WorkerPermissionConfig(
+        rules=tuple(rules),
+        write_confirmation=_text(section, "write_confirmation"),
+        categories=categories,
+    )
+
+
 def _outbox(values: dict[str, object]) -> WorkerOutboxConfig:
     section = _section(values, "outbox")
     return WorkerOutboxConfig(
@@ -560,6 +647,7 @@ def _tools(values: dict[str, object]) -> WorkerToolsConfig:
             allowed_cidrs=frozenset(_strings(browser.get("allowed_cidrs"))),
             remote_endpoint_secret=_text(browser, "remote_endpoint_secret"),
             remote_authorization_secret=_text(browser, "remote_authorization_secret"),
+            permission_mode=_text(browser, "permission_mode"),
         ),
     )
 
