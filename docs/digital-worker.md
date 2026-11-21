@@ -196,4 +196,16 @@ persistentToken 使用 `/xeai/sso` 外部身份服务，该服务不在 `taiyifl
 
 ## 受控子任务
 
-`run_subtask` 仅支持等待完成。子任务 request mode 只能持平或降级，能力快照冻结，MCP 敏感配置不进入快照。创建响应丢失后按 idempotency key 或 child IDs 查询对账，不直接重建；取消或超时不会伪报成功。每个子任务取消只发起一次（CAS 认领），平台取消响应中的版本号回写后再触发本地取消；取消失败只记录日志，平台保持权威。
+`run_subtask` 支持等待完成与远程 detach 两种模式。子任务 request mode 只能持平或降级，能力快照冻结，MCP 敏感配置不进入快照。取消或超时不会伪报成功。每个子任务取消只发起一次（CAS 认领），平台取消响应中的版本号回写后再触发本地取消；取消失败只记录日志，平台保持权威。
+
+### 等待与 detach
+
+- `wait_for_completion` 默认 `true`；单个子任务条目上的键**存在即覆盖**根级值（按键存在判断，非布尔值按 `true` 处理），并随 `command_payload` 下发平台。
+- 路由判定：显式 `target_client_id` 必须等于本端 client ID（本端未知视为不匹配）；`target_device_id` 只在本端 device ID 已知且不同时判为不匹配；`delivery_policy` 不参与路由。
+- 本端子任务始终等待完成，即使请求 detach；远程子任务平台状态已进入 `dispatched`/`acknowledged`/`running`/`success`/`failed` 时也走平台轮询，不本地派发。
+- 远程且 `wait=false` 且未派发时立即返回 detach 结果：`{index, status（平台原值）, task_id, detached: true, task_kind, child_session_id, child_run_id, source_session_id, source_run_id, source_message_id（如有）}`。detach 子任务不进入父任务取消链，父任务取消只取消仍在等待的子任务；detach 计入成功数。
+
+### 创建对账与模型继承
+
+- 创建请求异常或响应不是含 `id` 的有效记录时，按 idempotency key 或 child IDs 查询平台对账，不直接重建。对账失败与查无匹配是两种不同的不确定状态消息，均不伪报成功。
+- 父请求的 `model` 经能力快照继承到子任务首帧（空白视为未设置）；子任务请求体不携带 `execution_mode`，由会话启动机制设置。retry/repeat 复制请求选项时保留 model。

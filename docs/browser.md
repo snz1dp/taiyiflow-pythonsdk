@@ -1,6 +1,6 @@
 # 浏览器工具
 
-浏览器是可选能力，默认 `DISABLED`。启用后注册 17 个 `taiyiflow-in-chrome__*` 工具，覆盖页签、导航、等待、交互、元素引用、截图、文本/控制台读取和受开关控制的 JavaScript 执行。
+浏览器是可选能力，默认 `DISABLED`。启用后注册 18 个 `taiyiflow-in-chrome__*` 工具，覆盖页签、导航、等待、交互、元素引用、截图、文本/控制台读取、受开关控制的 JavaScript 执行，以及固定返回不支持的 `set_browser_type` 占位工具。
 
 ## 安装
 
@@ -60,5 +60,20 @@ settings = BrowserSettings(
 每个 flow + session 使用独立 BrowserContext、页签、console 与 element ref 状态。操作超时或取消会使对应浏览器会话失效。
 
 截图只能写入 workspace 的 `.snz1dp/browser` 下。SDK 不提供浏览器下载与上传工具；截图理解复用媒体理解服务，不占用浏览器 action timeout。
+
+## 参数兼容与固定行为
+
+交互工具接受 Electron 风格参数别名，别名只在规范键**缺席**时生效（按键是否存在判断，与值无关），并全部声明在工具 schema 中：
+
+| 工具 | 规范键 | 别名 | 语义 |
+|------|--------|------|------|
+| `type` | `clear` | `append` | `clear` 缺席时 `clear = !append`（`append` 默认 `false`） |
+| `type` | `submit` | `press_enter` | `submit` 缺席时取 `press_enter`（默认 `false`） |
+| `select_option` | `label` | `text` | `label` 键存在即优先（即使为空串，不回退 `text`）；`value`/`label` 必须二选一 |
+| `read_text` | `max_characters` | `max_chars` | 钳制在 `[1, max_read_text_characters]` |
+| `screenshot` | `input` | `input_value` | 仅用于理解提示词 |
+
+- `screenshot` 拒绝自定义 `path`：键存在且非空白时直接失败，提示截图固定保存到会话 workspace（`.snz1dp/browser/`）并使用返回路径；空白 `path` 静默忽略。
+- `set_browser_type` 是注册的占位工具（必填 `os`/`browser`），固定返回失败：Python SDK 浏览器运行时仅支持 Chromium，不能切换浏览器类型或 UserAgent 预设，不应重试。
 
 完整示例见 `examples/browser.py`。

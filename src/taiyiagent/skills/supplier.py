@@ -211,13 +211,17 @@ def _visible(skill: SkillDefinition, query: SkillQuery, selection: SkillSelectio
         configured = skill.metadata.get("tool_category")
         if isinstance(configured, str):
             category = configured
-    if (
-        query.available_tools is not None
-        and category is not None
-        and category.lower() in {"browser", "chrome"}
-        and not any(name.startswith("taiyiflow-in-chrome__") for name in query.available_tools)
-    ):
-        return False
+    if query.available_tools is not None and category is not None:
+        lowered = category.lower()
+        if lowered in {"browser", "chrome"} and not any(
+            name.startswith("taiyiflow-in-chrome__") for name in query.available_tools
+        ):
+            return False
+        if lowered == "whiteboard" and not any(
+            name.startswith("whiteboard_") and name != "whiteboard_open"
+            for name in query.available_tools
+        ):
+            return False
     return True
 
 

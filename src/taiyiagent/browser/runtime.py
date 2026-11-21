@@ -143,6 +143,8 @@ class BrowserRuntime:
                     "text": _string(),
                     "clear": _boolean(),
                     "submit": _boolean(),
+                    "append": _boolean(),
+                    "press_enter": _boolean(),
                 },
                 ("text",),
                 self._type,
@@ -163,7 +165,12 @@ class BrowserRuntime:
             (
                 "select_option",
                 "Select an option by value or label.",
-                {**_selector_properties(), "value": _string(), "label": _string()},
+                {
+                    **_selector_properties(),
+                    "value": _string(),
+                    "label": _string(),
+                    "text": _string(),
+                },
                 (),
                 self._select_option,
             ),
@@ -199,6 +206,7 @@ class BrowserRuntime:
                     "selector": _string(),
                     "tab_id": _string(),
                     "max_characters": _integer(),
+                    "max_chars": _integer(),
                 },
                 (),
                 self._read_text,
@@ -235,8 +243,19 @@ class BrowserRuntime:
                     "full_page": _boolean(),
                     "understand": _boolean(),
                     "input": _string(),
+                    "input_value": _string(),
                     "tab_id": _string(),
                 },
+            ),
+        )
+        plugins.register(
+            PREFIX + "set_browser_type",
+            self._set_browser_type_tool,
+            definition=tool_definition(
+                PREFIX + "set_browser_type",
+                "Not supported: the SDK browser runtime is Chromium-only.",
+                {"os": _string(), "browser": _string()},
+                required=("os", "browser"),
             ),
         )
         plugins.register_closeable(self)
@@ -258,6 +277,13 @@ class BrowserRuntime:
 
     async def _screenshot_tool(self, context: ToolExecutionContext, call: ToolCall) -> ToolResult:
         arguments = call.arguments_dict
+        if "path" in arguments and _text(arguments, "path", "").strip():
+            return ToolResult.fail(
+                call.id,
+                "screenshot does not accept a custom path: screenshots are always saved to the "
+                "session workspace (.snz1dp/browser/). Remove the path argument and use the "
+                "returned path instead.",
+            )
         try:
             result = await self._run(context, lambda: self._screenshot(context, arguments))
             if not isinstance(result, dict):
@@ -269,6 +295,16 @@ class BrowserRuntime:
             raise
         except Exception as exc:
             return ToolResult.fail(call.id, self._safe_error(exc))
+
+    async def _set_browser_type_tool(
+        self, context: ToolExecutionContext, call: ToolCall
+    ) -> ToolResult:
+        return ToolResult.fail(
+            call.id,
+            "set_browser_type is not supported (Chromium-only): the Python SDK browser runtime "
+            "cannot switch browser type or UserAgent presets. Do not retry this tool; continue "
+            "with the default Chromium browser.",
+        )
 
     async def _run(
         self, context: ToolExecutionContext, operation: Callable[[], Awaitable[Any]]
@@ -388,11 +424,21 @@ class BrowserRuntime:
         value = arguments.get("text")
         if not isinstance(value, str):
             raise ValueError("type requires text")
-        if _boolean_value(arguments, "clear", True):
+        clear = (
+            _boolean_value(arguments, "clear", True)
+            if "clear" in arguments
+            else not _boolean_value(arguments, "append", False)
+        )
+        submit = (
+            _boolean_value(arguments, "submit", False)
+            if "submit" in arguments
+            else _boolean_value(arguments, "press_enter", False)
+        )
+        if clear:
             await locator.fill(value, timeout=self._timeout_ms())
         else:
             await locator.press_sequentially(value, timeout=self._timeout_ms())
-        if _boolean_value(arguments, "submit", False):
+        if submit:
             await locator.press("Enter")
         return {"typed": True}
 
@@ -426,7 +472,10 @@ class BrowserRuntime:
     ) -> list[str]:
         tab = await self._tab(context, arguments, create=False)
         locator = await self._locator(tab, arguments)
-        value, label = _text(arguments, "value", ""), _text(arguments, "label", "")
+        value = _text(arguments, "value", "")
+        label = (
+            _text(arguments, "label", "") if "label" in arguments else _text(arguments, "text", "")
+        )
         if bool(value) == bool(label):
             raise ValueError("select_option requires exactly one of value or label")
         if value:
@@ -535,7 +584,9 @@ class BrowserRuntime:
     ) -> None:
         understanding_arguments = {
             "path": result["path"],
-            "input": _text(arguments, "input", ""),
+            "input": _text(arguments, "input", "")
+            if "input" in arguments
+            else _text(arguments, "input_value", ""),
             "screenshot_width_px": result["viewport_width"],
             "screenshot_height_px": result["viewport_height"],
         }
@@ -550,11 +601,12 @@ class BrowserRuntime:
         self, context: ToolExecutionContext, arguments: Mapping[str, Any]
     ) -> dict[str, Any]:
         tab = await self._tab(context, arguments, create=False)
-        maximum = _bounded(
-            _int(arguments, "max_characters", self.settings.max_read_text_characters),
-            1,
-            self.settings.max_read_text_characters,
+        requested = (
+            _int(arguments, "max_characters", self.settings.max_read_text_characters)
+            if "max_characters" in arguments
+            else _int(arguments, "max_chars", self.settings.max_read_text_characters)
         )
+        maximum = _bounded(requested, 1, self.settings.max_read_text_characters)
         selector = await self._selector(tab, arguments, required=False)
         text = await tab.page.locator(selector or "body").inner_text()
         return {

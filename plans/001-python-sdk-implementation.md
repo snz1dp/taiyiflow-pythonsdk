@@ -1,6 +1,6 @@
 # TaiyiFlow Python SDK 实施计划
 
-> 状态：待联调（Phase 0–10 离线实现与验证完成；Phase 11 进行中，11.1–11.3 已完成离线实施，11.4–11.5 与 Phase 12 待实施；真实环境验收继续待使用方执行）  
+> 状态：待联调（Phase 0–10 离线实现与验证完成；Phase 11 进行中，11.1–11.4 已完成离线实施，11.5 与 Phase 12 待实施；真实环境验收继续待使用方执行）  
 > 制定日期：2026-11-13（2026-11-21 新增 Phase 11–12 规划）  
 > 参考实现：`../taiyiflow-javasdk`，Phase 11 对齐目标 `9f2ebf35a6c1ac822d06975ffe917701ae1eb71b`（AH–AL）；Phase 10 基线 `1a3fcfa5423649fe22e1f1210ddd321a5f3914ba`；此前基线 `cb9b303a6fadaa4d8869d773931b5242831c37f8`  
 > 协议权威：`../taiyiflow-dev` 后端实现；Java SDK 用于功能与行为对照；Electron 用于语义仲裁  
@@ -322,7 +322,7 @@ async def main() -> None:
 
 ### Phase 11 — Java AH–AL 能力对齐复刻
 
-- 状态：进行中（2026-11-21 完成三方调研与决策定案，见第 10 节；11.1–11.3 已完成离线实施，11.4–11.5 待实施）；依赖 Phase 0–10。
+- 状态：进行中（2026-11-21 完成三方调研与决策定案，见第 10 节；11.1–11.4 已完成离线实施，11.5 待实施）；依赖 Phase 0–10。
 - 对齐目标：Java `1a3fcfa..9f2ebf3` 的 AH–AL 五阶段及其实施缺陷修复（Java 计划 §十二，3 高/11 中/约 12 低）。直接对照 Java 代码，语义争议以 Electron 行为仲裁；Java 刻意严于 Electron 的加固项跟随 Java（决策 P4）。
 - 配置入口：Java 三层（Builder/worker.yml/starter）映射为 Python **两层**——`TaiyiAgent`/`DigitalWorker` 构造参数 + worker YAML；同一配置项两层同时暴露，默认值与安全语义一致，安全相关项默认取更严格一侧（决策 P3）。Python 无 Spring starter 等价物，不虚构第三层。
 - 继承 Java 决策点 10–16（决策 P1）：auto-loop 默认关闭按任务显式开启；watchdog idle 1200s（0=禁用）+ 工具期按注册表自动推导；notification.v1 最小实现 + REST 兜底，禁止"声明而不处理"；input/output_type 会话默认 chat/chat；文档工具按后端完整语义门控；取消契约落地后启用远程 detached、本地恒等待。
@@ -382,7 +382,7 @@ async def main() -> None:
 
 #### 11.4 工具契约兼容与技能过滤（对照 Java AK）
 
-- 状态：待实施。
+- 状态：已完成（2026-11-21 离线实施与验证；真实 Electron schema 对照与 detached 平台续跑验收待联调）。
 - **浏览器参数别名**：type append/press_enter↔clear/submit、select_option text↔label、read_text max_chars↔max_characters、screenshot input_value↔input；`path` **显式拒绝并提示**（会话 workspace 收紧维持，不静默忽略）；兼容层只做参数名映射，不放宽 URL/网络/execute_js 安全策略。
 - `set_browser_type` 返回明确"不支持（Chromium-only）"结果，替代泛化未知工具错误，避免模型反复重试。
 - **search_files 完整契约（纯 Python 实现，不依赖 rg）**：pattern 必填、caseSensitive 默认 true、isRegexp 默认 false（字面量）、includeHidden 默认 false、outputMode content/files_with_matches/count、offset 分页、maxResults 默认与上限 200、has_more/total_matches 窗口停数语义（非全量精确值，文档化）；SKIP_DIRS、隐藏文件、二进制扩展名 + 前 512 字节 NUL 探测、不跟随符号链接；自研 glob 翻译（`**/` 零目录匹配 + 花括号展开 + Java 式转义偏差跟随）；不解析 .gitignore（偏差记录）；输出沙盒相对路径；复用既有 Search handler 与权限链。
@@ -390,6 +390,17 @@ async def main() -> None:
 - **run_subtask 远程 detached**（依赖 11.2 取消契约）：wait_for_completion=false 且非本机目标时创建平台任务后立即返回（detached:true + 平台当前状态原样 + child/source 标识），不轮询终态，创建响应丢失仍走幂等对账；detached 不登记父执行取消链，父取消/SDK 关闭不取消其平台任务；子项显式布尔 false 覆盖顶层；本地恒等待维持；批量统计 detached 计为已受理成功；command_payload 携带 wait_for_completion。
 - **model 继承**：能力快照新增 model（ChatRequest.model→features.model→子任务首帧）；子任务体恒不传 execution_mode（既有行为补对照断言）。
 - 退出条件：Electron schema 参数别名落地对照测试；path 显式拒绝测试；search_files 契约与 glob/二进制/停数测试；白板过滤测试；detached 立即返回/对账/父取消不达/批量受理测试；本地等待与 execution_mode 不变量回归。真实 schema 对照与 detached 平台续跑验收待联调。
+- 验证记录（2026-11-21）：Python 3.13.7 全量 464 个离线测试通过（本批新增 21 项：search_files 契约/glob 翻译 9、子任务 detached/路由/model 继承 8、白板过滤 2、浏览器别名与 path 拒绝/set_browser_type 2）；Ruff check/format（131 文件）与 70 个源码文件 Mypy strict 通过。覆盖别名按键存在生效（clear/submit 显式覆盖 append/press_enter、label 空串仍优先于 text、max_chars↔max_characters、input_value↔input）、screenshot 非空白 path 显式拒绝/空白静默忽略、set_browser_type 占位失败文案、search_files 三种输出形态/子目录与单文件根/offset 窗口/maxResults 200 硬上限与 0 重置/has_more 启发式/SKIP_DIRS 不受 includeHidden 豁免/二进制扩展名与 512 字节 NUL 探测/晚到 NUL 与非法 UTF-8 跳过/符号链接不跟随/沙盒逃逸拒绝/glob 零目录与嵌套花括号与 `[!a]`/`[]a]`/Java 式转义/未闭合 `{`/`[` 字面量、白板 metadata.tool_category 优先与 category 回退/whiteboard_open 不计能力/available_tools None 不过滤/browser-chrome 前缀联动、detached 立即返回平台原状态不轮询/子项 wait 键双向覆盖/本地恒等待/dispatched 状态走平台轮询/父取消只达等待中子任务/创建响应丢失与无效记录两种对账消息区分/model 经快照继承且子任务体不含 execution_mode/空白 model 归 None。docs/plugins.md、docs/browser.md、docs/skills.md、docs/digital-worker.md 已同步。
+- 与 Java/Electron 的刻意偏差与对齐修正（均已核对源码确认）：
+  1. **engine 标识**：search_files 输出 `engine: "python"`（Java 为 `"java"`），标识实际搜索引擎。
+  2. **set_browser_type 文案**：失败文案为 "the Python SDK browser runtime"（Java 为 "the Java SDK browser runtime"），语义一致：Chromium-only、不重试。
+  3. **_is_local 路由对齐修正**：Phase 8 原实现为 client/device OR 匹配且 delivery_policy 参与路由；本批对照 Java `SubtaskOrchestrator.targetsCurrentClient`（L348–358，Electron 同语义）重写——显式 target_client_id 必须等于本端（本端未知视为不匹配），device 仅在本端已知且不同时判不匹配，delivery_policy 不参与路由。修正前显式异 client 目标会被误判本地派发，detached 语义因此失真。
+  4. **wait 标志归一**：子项键存在即覆盖根级（按键存在而非值判断），非布尔值按 `true`（对照 Java `bool()` 余量语义）。
+  5. **.gitignore 不解析**：跟随 Java 的已记录偏差（Electron 解析 .gitignore），文档注明。
+  6. **glob 转义跟随 Java**：`+()|^$` 按字面量转义（Electron 留作正则元字符），`**/` 匹配零层目录；search.py 注释记录。
+  7. **窗口停数语义文档化**：has_more 为「窗口写满 maxResults」启发式，total_matches 累计到停止点（含 offset 跳过命中），非全量精确值；count 模式全量扫描。
+  8. **search_files 独立 handler**：契约与既有 search/grep 输出形态不同，在同一个 SearchPlugin 内新增 `_search_files` handler（计划原文「复用既有 Search handler」按同插件同权限链落地，旧 search/grep 行为不变）；ToolCategory.FILE 已含 search_files，非写操作默认放行。
+  9. **CancelledError 传播**：detached 创建窗口内父取消按 Python 取消语义传播 `asyncio.CancelledError`（与 11.3 偏差 6 一致），不转为 Java 式 cancelled 结果对象；已创建成功的 detached 平台任务不受父取消影响。
 
 #### 11.5 配置矩阵收尾与生态配套（对照 Java AL）
 
@@ -487,7 +498,7 @@ async def main() -> None:
 - 2026-11-21 完成 Phase 11–12 三方调研：Java `1a3fcfa..9f2ebf3`（AH–AL 五阶段 + 实施缺陷修复 §十二）、后端 `af3825849a..HEAD`（license 硬限制、包格式扩展，Agent 协议面稳定）、Electron 语义参照；逐项盘点 Python 差距并定案决策 P1–P4（第 10 节）。关键查实：Python capabilities 声明 notification.v1 但不处理入站事件（与 Java 修复前同源虚标）、client_type 硬编码 "cli"、审批超时返回 DENY 而非 timeout、无 watchdog/高危守卫/平台死信对账/租约恢复。
 - 2026-11-21 按用户指令完成 11.1（AH）与 11.2（AI，A–E 五子批）离线实施：全量 297 个离线测试通过，Ruff/Mypy strict 门禁绿；11.2 验证记录与 Java 刻意偏差见对应小节。
 
-下一步：继续实施 11.3（AJ）→ 11.4（AK）→ 11.5（AL）→ Phase 12，每批完成后更新本文档状态并运行受影响测试与静态检查；真实环境联调（第 7.2 节及 AH–AL 新增验收项：通知投递、跨实例 resume、长时长工具、高危命令矩阵、detached 续跑、配额预检、网关 401、授权拒绝）仍由使用方执行，联调通过前保持“待联调”，不宣称完整发布验收完成。
+下一步：继续实施 11.5（AL）→ Phase 12，每批完成后更新本文档状态并运行受影响测试与静态检查；真实环境联调（第 7.2 节及 AH–AL 新增验收项：通知投递、跨实例 resume、长时长工具、高危命令矩阵、detached 续跑、配额预检、网关 401、授权拒绝）仍由使用方执行，联调通过前保持“待联调”，不宣称完整发布验收完成。
 
 ## 10. Phase 11–12 审查决策点（2026-11-21 定案）
 

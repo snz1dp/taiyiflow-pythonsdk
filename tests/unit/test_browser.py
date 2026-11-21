@@ -38,6 +38,7 @@ ACTIONS = (
     "read_text",
     "read_console",
     "execute_js",
+    "set_browser_type",
 )
 
 
@@ -54,13 +55,14 @@ class FakeLocator:
     async def press_sequentially(self, value: str, **_: Any) -> None:
         self.page.value += value
 
-    async def press(self, _: str) -> None:
-        return
+    async def press(self, value: str) -> None:
+        self.page.keyboard.pressed = value
 
     async def hover(self, **_: Any) -> None:
         return
 
-    async def select_option(self, **_: Any) -> list[str]:
+    async def select_option(self, **kwargs: Any) -> list[str]:
+        self.page.selected_option = kwargs
         return ["selected"]
 
     async def is_visible(self) -> bool:
@@ -104,6 +106,7 @@ class FakePage:
         self.clicked = False
         self.closed = False
         self.block_wait = False
+        self.selected_option: dict[str, Any] = {}
 
     def set_default_timeout(self, _: float) -> None:
         return
@@ -416,3 +419,112 @@ async def test_enabled_execute_js_and_agent_disabled_default() -> None:
         )
     finally:
         await agent.aclose()
+
+
+async def test_electron_parameter_aliases_drive_page_actions(tmp_path: Path) -> None:
+    plugins = PluginManager()
+    browser = runtime()
+    fake = FakeBrowser()
+    browser._browser = fake
+    browser.register(plugins)
+    try:
+        await execute(plugins, "tabs_create")
+        page = fake.contexts[0].pages[0]
+
+        page.value = "base"
+        typed = await execute(
+            plugins,
+            "type",
+            {"selector": "#x", "text": "more", "append": True, "press_enter": True},
+        )
+        assert typed.success
+        assert page.value == "basemore"
+        assert page.keyboard.pressed == "Enter"
+
+        page.value = "base"
+        await execute(
+            plugins, "type", {"selector": "#x", "text": "new", "append": True, "clear": True}
+        )
+        assert page.value == "new"
+
+        page.keyboard.pressed = ""
+        await execute(
+            plugins,
+            "type",
+            {"selector": "#x", "text": "t", "press_enter": True, "submit": False},
+        )
+        assert page.keyboard.pressed == ""
+
+        selected = await execute(plugins, "select_option", {"selector": "#s", "text": "Two"})
+        assert selected.success
+        assert page.selected_option["label"] == "Two"
+        assert "value" not in page.selected_option
+        conflict = await execute(
+            plugins, "select_option", {"selector": "#s", "label": "", "text": "Two"}
+        )
+        assert not conflict.success
+        assert "exactly one" in conflict.error
+
+        text = await execute(plugins, "read_text", {"max_chars": 4})
+        assert text.success
+        assert text.result["text"] == "page..."
+        assert text.result["truncated"] is True
+        full = await execute(plugins, "read_text", {"max_chars": 4, "max_characters": 8000})
+        assert full.result["text"] == "page text"
+
+        captured: dict[str, Any] = {}
+
+        class FakeUnderstanding:
+            async def understand_screenshot(self, ctx: Any, args: dict[str, Any]) -> dict[str, str]:
+                captured.update(args)
+                return {"summary": "ok"}
+
+        browser.image_understanding = FakeUnderstanding()
+        shot = await execute(
+            plugins,
+            "screenshot",
+            {"understand": True, "input_value": "describe"},
+            ctx=context(workspace=tmp_path),
+        )
+        assert shot.success
+        assert captured["input"] == "describe"
+        await execute(
+            plugins,
+            "screenshot",
+            {"understand": True, "input_value": "alias", "input": "canonical"},
+            ctx=context(workspace=tmp_path),
+        )
+        assert captured["input"] == "canonical"
+    finally:
+        await plugins.aclose()
+
+
+async def test_screenshot_rejects_custom_path_and_set_browser_type_is_unsupported(
+    tmp_path: Path,
+) -> None:
+    plugins = PluginManager()
+    browser = runtime()
+    fake = FakeBrowser()
+    browser._browser = fake
+    browser.register(plugins)
+    try:
+        await execute(plugins, "tabs_create")
+        rejected = await execute(
+            plugins, "screenshot", {"path": "custom.png"}, ctx=context(workspace=tmp_path)
+        )
+        assert not rejected.success
+        assert "does not accept a custom path" in rejected.error
+        assert ".snz1dp/browser/" in rejected.error
+        blank = await execute(
+            plugins, "screenshot", {"path": "   "}, ctx=context(workspace=tmp_path)
+        )
+        assert blank.success
+        assert blank.result["path"].startswith(".snz1dp/browser/")
+
+        stub = await execute(plugins, "set_browser_type", {"os": "windows", "browser": "firefox"})
+        assert not stub.success
+        assert "not supported (Chromium-only)" in stub.error
+        assert "Do not retry" in stub.error
+        assert browser._browser is fake
+    finally:
+        await plugins.aclose()

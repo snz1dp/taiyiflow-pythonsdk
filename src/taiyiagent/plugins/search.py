@@ -11,6 +11,30 @@ from ..models import ToolCall, ToolResult
 from .definitions import tool_definition
 from .manager import PluginManager
 
+_SKIP_DIRS = frozenset(
+    """
+    .git .svn .hg node_modules vendor bower_components .pnpm-store venv .venv env
+    __pypackages__ .bundle Pods dist build out target bin obj .next .nuxt .output
+    .turbo .quasar .idea .vscode .vs .eclipse .settings .cache __pycache__
+    .parcel-cache .pytest_cache .mypy_cache .ruff_cache .tox .nox tmp temp .tmp
+    coverage .nyc_output htmlcov .docker .terraform .serverless .DS_Store Thumbs.db
+    desktop.ini .gradle .m2 .cocoapods .dart_tool .pub-cache .angular .svelte-kit
+    .astro .snz1dp .eggs .gotestcache .tap
+    """.split()
+)
+
+_BINARY_EXTENSIONS = frozenset(
+    """
+    .png .jpg .jpeg .gif .bmp .ico .webp .avif .tiff .tif .mp3 .mp4 .wav .ogg
+    .flac .aac .avi .mov .wmv .flv .mkv .webm .zip .tar .gz .bz2 .xz .7z .rar
+    .zst .exe .dll .so .dylib .a .o .obj .lib .pdf .doc .docx .xls .xlsx .ppt
+    .pptx .woff .woff2 .ttf .eot .otf .class .pyc .pyo .jar .war .ear .sqlite
+    .db .mdb .iso .img .dmg .bin .dat .lock .svg .wasm
+    """.split()
+)
+
+_SEARCH_FILES_MAX_RESULTS = 200
+
 
 class SearchPlugin:
     def __init__(
@@ -132,6 +156,115 @@ class SearchPlugin:
         except Exception as exc:
             return ToolResult.fail(call.id, f"Glob failed: {redact(exc)}")
 
+    async def search_files(self, call: ToolCall, *, root: Path | None = None) -> ToolResult:
+        workspace = (root or self.root).expanduser().resolve()
+        return await asyncio.to_thread(self._search_files, call, workspace)
+
+    def _search_files(self, call: ToolCall, workspace: Path) -> ToolResult:
+        try:
+            args = call.arguments_dict
+            pattern = args.get("pattern")
+            if not isinstance(pattern, str):
+                raise ValueError("Missing 'pattern' argument")
+            raw_path = args.get("path", ".")
+            if not isinstance(raw_path, str):
+                raise ValueError("path must be a string")
+            root = (workspace / raw_path).resolve(strict=True)
+            if not root.is_relative_to(workspace):
+                raise ValueError("Path escapes sandbox")
+            case_sensitive = _boolean(args, "caseSensitive", True)
+            is_regexp = _boolean(args, "isRegexp", False)
+            include_hidden = _boolean(args, "includeHidden", False)
+            mode = args.get("outputMode")
+            if mode not in {"files_with_matches", "count"}:
+                mode = "content"
+            max_results = _positive_int(args, "maxResults", _SEARCH_FILES_MAX_RESULTS)
+            max_results = min(max_results, _SEARCH_FILES_MAX_RESULTS)
+            offset = _positive_int(args, "offset", 0)
+            expression = re.compile(
+                pattern if is_regexp else re.escape(pattern),
+                0 if case_sensitive else re.IGNORECASE,
+            )
+            glob_regex = _compile_glob(args.get("glob"))
+            include_regexes = _compile_globs(args.get("includePatterns"))
+            exclude_regexes = _compile_globs(args.get("excludePatterns"))
+            candidates = _candidates(root, include_hidden)
+            matches: list[dict[str, Any]] = []
+            file_counts: dict[str, int] = {}
+            total = 0
+            stopped = False
+            for path in candidates:
+                relative = path.name if root.is_file() else path.relative_to(root).as_posix()
+                if glob_regex is not None and not glob_regex.match(relative):
+                    continue
+                if include_regexes and not any(r.match(relative) for r in include_regexes):
+                    continue
+                if any(r.match(relative) for r in exclude_regexes):
+                    continue
+                if path.suffix.lower() in _BINARY_EXTENSIONS or path.name in _SKIP_DIRS:
+                    continue
+                try:
+                    with path.open("rb") as probe:
+                        if b"\x00" in probe.read(512):
+                            continue
+                except OSError:
+                    continue
+                file_count = 0
+                try:
+                    with path.open("r", encoding="utf-8") as handle:
+                        for line_number, line in enumerate(handle, 1):
+                            if not expression.search(line):
+                                continue
+                            total += 1
+                            file_count += 1
+                            if mode == "content":
+                                if total > offset and len(matches) < max_results:
+                                    matches.append(
+                                        {
+                                            "path": path.relative_to(workspace).as_posix(),
+                                            "relative_path": relative,
+                                            "line": line_number,
+                                            "text": line.rstrip(),
+                                        }
+                                    )
+                                if len(matches) >= max_results:
+                                    stopped = True
+                                    break
+                except (OSError, UnicodeError):
+                    continue
+                if mode == "files_with_matches" and file_count:
+                    file_counts[relative] = file_count
+                    if len(file_counts) >= max_results:
+                        stopped = True
+                if stopped:
+                    break
+            result: dict[str, Any] = {
+                "root": "." if root == workspace else root.relative_to(workspace).as_posix(),
+                "engine": "python",
+                "output_mode": mode,
+                "total_matches": total,
+            }
+            if mode == "content":
+                result.update(
+                    matches=matches,
+                    count=len(matches),
+                    offset=offset,
+                    has_more=len(matches) >= max_results,
+                )
+            elif mode == "files_with_matches":
+                result.update(
+                    files=[
+                        {"relative_path": name, "count": count}
+                        for name, count in sorted(file_counts.items())
+                    ],
+                    count=len(file_counts),
+                )
+            else:
+                result.update(matches=[], count=total)
+            return ToolResult.ok(call.id, result)
+        except Exception as exc:
+            return ToolResult.fail(call.id, f"Search files failed: {redact(exc)}")
+
     @staticmethod
     def register(manager: PluginManager, sandbox_root: str | Path) -> SearchPlugin:
         plugin = SearchPlugin(sandbox_root)
@@ -158,4 +291,166 @@ class SearchPlugin:
                 required=("pattern",),
             ),
         )
+        manager.register(
+            "search_files",
+            lambda context, call: plugin.search_files(call, root=context.workspace),
+            definition=tool_definition(
+                "search_files",
+                "Search workspace files with the platform search_files contract.",
+                {
+                    "pattern": {"type": "string"},
+                    "path": {"type": "string"},
+                    "caseSensitive": {"type": "boolean"},
+                    "isRegexp": {"type": "boolean"},
+                    "includeHidden": {"type": "boolean"},
+                    "outputMode": {"type": "string"},
+                    "maxResults": {"type": "integer"},
+                    "offset": {"type": "integer"},
+                    "glob": {"type": "string"},
+                    "includePatterns": {"type": "array", "items": {"type": "string"}},
+                    "excludePatterns": {"type": "array", "items": {"type": "string"}},
+                },
+                required=("pattern",),
+            ),
+        )
         return plugin
+
+
+def _boolean(args: dict[str, Any], name: str, default: bool) -> bool:
+    value = args.get(name)
+    return value if isinstance(value, bool) else default
+
+
+def _positive_int(args: dict[str, Any], name: str, default: int) -> int:
+    value = args.get(name)
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        return default
+    return value
+
+
+def _compile_glob(value: Any) -> re.Pattern[str] | None:
+    if not isinstance(value, str) or not value:
+        return None
+    return re.compile("^" + _glob_to_regex(value) + "$")
+
+
+def _compile_globs(value: Any) -> list[re.Pattern[str]]:
+    if not isinstance(value, list):
+        return []
+    return [regex for item in value if (regex := _compile_glob(item)) is not None]
+
+
+def _candidates(root: Path, include_hidden: bool) -> list[Path]:
+    if root.is_file():
+        return [] if root.is_symlink() else [root]
+    candidates: list[Path] = []
+    for directory, names, files in os.walk(root, followlinks=False):
+        dirpath = Path(directory)
+        names[:] = [
+            name
+            for name in names
+            if name not in _SKIP_DIRS
+            and (include_hidden or not name.startswith("."))
+            and not (dirpath / name).is_symlink()
+        ]
+        for name in files:
+            if name in _SKIP_DIRS or (not include_hidden and name.startswith(".")):
+                continue
+            path = dirpath / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            candidates.append(path)
+    candidates.sort()
+    return candidates
+
+
+def _glob_to_regex(pattern: str) -> str:
+    # Follows the Java translation: `**/` matches zero directories, and +()|^$ are
+    # escaped literally (Electron leaves them as regex metacharacters).
+    parts: list[str] = []
+    i = 0
+    while i < len(pattern):
+        char = pattern[i]
+        if char == "*":
+            if pattern.startswith("**/", i):
+                parts.append("(?:.*/)?")
+                i += 3
+            elif pattern.startswith("**", i):
+                parts.append(".*")
+                i += 2
+            else:
+                parts.append("[^/]*")
+                i += 1
+        elif char == "?":
+            parts.append("[^/]")
+            i += 1
+        elif char == "{":
+            close = _matching_brace(pattern, i)
+            if close < 0:
+                parts.append(re.escape(char))
+                i += 1
+            else:
+                alternatives = _split_alternatives(pattern[i + 1 : close])
+                parts.append("(?:" + "|".join(_glob_to_regex(a) for a in alternatives) + ")")
+                i = close + 1
+        elif char == "[":
+            close = _class_end(pattern, i)
+            if close < 0:
+                parts.append("\\[")
+                i += 1
+            else:
+                body = pattern[i + 1 : close]
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                parts.append("[" + body + "]")
+                i = close + 1
+        elif char in ".\\+()^$|]":
+            parts.append("\\" + char)
+            i += 1
+        else:
+            parts.append(char)
+            i += 1
+    return "".join(parts)
+
+
+def _matching_brace(pattern: str, start: int) -> int:
+    depth = 0
+    for index in range(start, len(pattern)):
+        if pattern[index] == "{":
+            depth += 1
+        elif pattern[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return index
+    return -1
+
+
+def _split_alternatives(inner: str) -> list[str]:
+    parts: list[str] = []
+    current: list[str] = []
+    depth = 0
+    for char in inner:
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+        if char == "," and depth == 0:
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+    parts.append("".join(current))
+    return parts
+
+
+def _class_end(pattern: str, start: int) -> int:
+    index = start + 1
+    if index < len(pattern) and pattern[index] in "!^":
+        index += 1
+    if index < len(pattern) and pattern[index] == "]":
+        index += 1
+    while index < len(pattern):
+        if pattern[index] == "]":
+            return index
+        index += 1
+    return -1

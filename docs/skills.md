@@ -67,6 +67,12 @@ agent = TaiyiAgent(
 
 技能可见性不等于工具授权：Flow Metadata、request mode、allowed tools 和权限策略仍共同过滤工具目录。
 
+技能类别取自 frontmatter `metadata.tool_category`，缺席时回退 `category`，比较忽略大小写。当请求快照携带可用工具清单时：
+
+- `browser`/`chrome` 类技能要求清单中存在 `taiyiflow-in-chrome__` 前缀工具；
+- `whiteboard` 类技能要求清单中存在至少一个 `whiteboard_` 前缀且不是 `whiteboard_open` 的工具（仅有打开工具不算具备白板能力）；
+- 快照未携带工具清单（`None`）时不做类别过滤。
+
 ## Worker 配置
 
 Worker 的技能与平台来源默认关闭：

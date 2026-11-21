@@ -23,6 +23,7 @@ SubtaskCanceller: TypeAlias = Callable[["SubtaskTask"], Awaitable[None]]
 _REQUEST_MODES = {"ask": 0, "plan": 1, "agent": 2}
 _SUCCESS_STATES = {"success", "succeeded", "completed"}
 _FAILURE_STATES = {"failed", "cancelled", "expired"}
+_DISPATCHED_STATUSES = {"dispatched", "acknowledged", "running", "success", "failed"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +36,7 @@ class SubtaskCapabilitySnapshot:
     client_skill_packages: tuple[JsonObject, ...] = ()
     client_mcp_server_names: tuple[str, ...] = ()
     allowed_tools: frozenset[str] | None = frozenset()
+    model: str | None = None
 
     @classmethod
     def from_request(cls, request: ChatRequest | None) -> SubtaskCapabilitySnapshot:
@@ -57,6 +59,7 @@ class SubtaskCapabilitySnapshot:
                 if request.available_tools is not None
                 else None
             ),
+            model=_text(request.model_key),
         )
 
     @classmethod
@@ -73,6 +76,7 @@ class SubtaskCapabilitySnapshot:
             "client_skill_packages",
             "available_tools",
             "client_mcp_servers",
+            "model",
         ):
             if name in value:
                 source[name] = copy.deepcopy(value[name])
@@ -87,6 +91,7 @@ class SubtaskCapabilitySnapshot:
                 client_skill_packages=snapshot.client_skill_packages,
                 client_mcp_server_names=mcp_names,
                 allowed_tools=snapshot.allowed_tools,
+                model=snapshot.model,
             )
         return snapshot
 
@@ -103,6 +108,8 @@ class SubtaskCapabilitySnapshot:
             result["knowledge_scopes"] = _wire_strings(self.knowledge_scopes)
         if self.knowledge_docs is not None:
             result["knowledge_docs"] = _wire_strings(self.knowledge_docs)
+        if self.model is not None:
+            result["model"] = self.model
         return result
 
     def available_tools(self) -> list[str] | None:
@@ -115,6 +122,7 @@ class SubtaskCapabilitySnapshot:
         request.knowledge_docs = _wire_strings(self.knowledge_docs)
         request.requested_skill_names = list(self.requested_skill_names)
         request.client_skill_packages = copy.deepcopy(list(self.client_skill_packages))
+        request.model_key = self.model
         tools = self.available_tools()
         request.available_tools = tools if tools is None else [{"name": name} for name in tools]
 
@@ -161,6 +169,7 @@ class _SubtaskSpec:
     idempotency_key: str
     child_session_id: str
     child_run_id: str
+    wait_for_completion: bool = True
 
 
 @dataclass(slots=True)
@@ -218,7 +227,9 @@ class SubtaskOrchestrator:
         return {
             "results": sorted(results, key=lambda item: item["index"]),
             "count": len(results),
-            "successful": sum(item.get("status") == "success" for item in results),
+            "successful": sum(
+                item.get("status") == "success" or item.get("detached") is True for item in results
+            ),
         }
 
     def _specs(
@@ -226,7 +237,6 @@ class SubtaskOrchestrator:
         context: ToolExecutionContext,
         arguments: Mapping[str, Any],
     ) -> list[_SubtaskSpec]:
-        _require_wait(arguments)
         raw_tasks = arguments.get("subtasks")
         if raw_tasks is None:
             raw_tasks = [arguments]
@@ -243,7 +253,6 @@ class SubtaskOrchestrator:
                 raw = {"prompt": raw}
             if not isinstance(raw, dict):
                 raise ValueError("Each subtask must be a prompt or object")
-            _require_wait(raw)
             prompt = _text(raw.get("prompt")) or _text(raw.get("input"))
             if prompt is None:
                 raise ValueError("Subtask prompt is required")
@@ -281,6 +290,7 @@ class SubtaskOrchestrator:
                     idempotency_key=uuid.uuid4().hex,
                     child_session_id=uuid.uuid4().hex,
                     child_run_id=uuid.uuid4().hex,
+                    wait_for_completion=_wait_flag(raw, arguments),
                 )
             )
         return specs
@@ -308,20 +318,31 @@ class SubtaskOrchestrator:
             if not source_run_id:
                 return _failure(spec.index, "failed", "A persisted parent run is required")
             payload = self._create_payload(context, call, spec, source_run_id)
-            task: SubtaskTask | None
+            task: SubtaskTask | None = None
             try:
                 response = await self._tasks.create(payload)
-                if not isinstance(response, Mapping):
-                    return _failure(spec.index, "unknown", "Platform returned an invalid task")
-                task = SubtaskTask.from_platform(response)
+                if isinstance(response, Mapping):
+                    task = SubtaskTask.from_platform(response)
             except Exception:
-                task = await self._reconcile(spec, source_run_id)
+                task = None
+            if task is None:
+                try:
+                    task = await self._reconcile(spec, source_run_id)
+                except Exception:
+                    return _failure(
+                        spec.index,
+                        "unknown",
+                        "Task creation outcome is unknown; reconciliation failed",
+                    )
                 if task is None:
                     return _failure(
                         spec.index,
                         "unknown",
-                        "Subtask creation outcome is unknown; manual reconciliation is required",
+                        "Task creation outcome is unknown; no matching platform task was found",
                     )
+            run_local = self._is_local(spec) and task.status not in _DISPATCHED_STATUSES
+            if not spec.wait_for_completion and not run_local:
+                return self._detached_result(context, call, spec, task, source_run_id)
             local_payload = copy.deepcopy(payload)
             local_payload.update(task.payload)
             local_payload.update(
@@ -337,7 +358,7 @@ class SubtaskOrchestrator:
             created.append(holder)
             try:
                 async with asyncio.timeout(spec.timeout):
-                    if self._is_local(spec):
+                    if run_local:
                         if self.dispatcher is None:
                             raise ValueError("No local subtask executor is configured")
                         result = await self.dispatcher(holder.task)
@@ -373,6 +394,7 @@ class SubtaskOrchestrator:
             "flow_id": spec.flow_id,
             "request_mode": spec.request_mode,
             "parent_id": source_run_id,
+            "wait_for_completion": spec.wait_for_completion,
             "features": capabilities.to_features(),
         }
         tools = capabilities.available_tools()
@@ -402,18 +424,41 @@ class SubtaskOrchestrator:
             payload["target_device_id"] = spec.target_device_id
         return payload
 
+    def _detached_result(
+        self,
+        context: ToolExecutionContext,
+        call: ToolCall,
+        spec: _SubtaskSpec,
+        task: SubtaskTask,
+        source_run_id: str,
+    ) -> JsonObject:
+        # Detached tasks stay out of the parent cancel chain: the platform task keeps
+        # running after parent cancellation or SDK shutdown.
+        result: JsonObject = {
+            "index": spec.index,
+            "status": task.status,
+            "task_id": task.task_id,
+            "detached": True,
+            "task_kind": "dialogue_subtask",
+            "child_session_id": spec.child_session_id,
+            "child_run_id": spec.child_run_id,
+            "source_session_id": context.session_id,
+            "source_run_id": source_run_id,
+        }
+        message_id = context.message_id or call.message_id
+        if message_id:
+            result["source_message_id"] = message_id
+        return result
+
     async def _reconcile(self, spec: _SubtaskSpec, source_run_id: str) -> SubtaskTask | None:
-        try:
-            response = await self._tasks.list(
-                filters={
-                    "source_run_id": source_run_id,
-                    "task_kind": "dialogue_subtask",
-                    "active_only": False,
-                    "limit": 100,
-                }
-            )
-        except Exception:
-            return None
+        response = await self._tasks.list(
+            filters={
+                "source_run_id": source_run_id,
+                "task_kind": "dialogue_subtask",
+                "active_only": False,
+                "limit": 100,
+            }
+        )
         for value in _task_list(response):
             if value.get("idempotency_key") == spec.idempotency_key or (
                 value.get("child_session_id") == spec.child_session_id
@@ -426,9 +471,17 @@ class SubtaskOrchestrator:
         return None
 
     def _is_local(self, spec: _SubtaskSpec) -> bool:
-        return spec.delivery_policy == "local_default" and (
-            (self.local_client_id is not None and spec.target_client_id == self.local_client_id)
-            or (self.local_device_id is not None and spec.target_device_id == self.local_device_id)
+        # Electron/Java routing: an explicit client target must match the local client id
+        # (unknown local id means not-local); a device target only mismatches when the local
+        # device id is known. delivery_policy is platform-side dispatch, not routing.
+        if spec.target_client_id is not None and (
+            self.local_client_id is None or spec.target_client_id != self.local_client_id
+        ):
+            return False
+        return (
+            spec.target_device_id is None
+            or self.local_device_id is None
+            or spec.target_device_id == self.local_device_id
         )
 
     async def _await_remote(self, task: SubtaskTask) -> JsonObject:
@@ -513,9 +566,13 @@ def _failure(
     }
 
 
-def _require_wait(value: Mapping[str, Any]) -> None:
-    if value.get("wait_for_completion") is False:
-        raise ValueError("Detached subtasks are not supported; wait_for_completion must be true")
+def _wait_flag(item: Mapping[str, Any], root: Mapping[str, Any]) -> bool:
+    value = (
+        item.get("wait_for_completion")
+        if "wait_for_completion" in item
+        else root.get("wait_for_completion")
+    )
+    return value if isinstance(value, bool) else True
 
 
 def _timeout(raw: Mapping[str, Any], root: Mapping[str, Any], maximum: float) -> float:

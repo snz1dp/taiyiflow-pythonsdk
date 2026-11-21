@@ -7,7 +7,7 @@
 | 能力 | 约束 |
 |------|------|
 | File | workspace 内读写与细粒度编辑，阻断路径穿越和符号链接逃逸 |
-| Search | workspace 内文本/正则搜索，限制结果规模 |
+| Search | workspace 内文本/正则搜索（`search`/`grep`/`glob_files`），以及平台契约的 `search_files` |
 | Shell | 显式命令白名单，不使用 `shell=True`，支持超时与取消 |
 | 后台进程 | SDK 私有句柄、增量输出、有界缓冲和进程树清理 |
 | 媒体理解 | 文档、图像、音频、视频经当前 Flow 上传后调用专用理解 Flow |
@@ -41,6 +41,32 @@ agent = TaiyiAgent(
 - 符号链接解析后的真实路径仍必须位于 workspace 内。
 - 工具输出与搜索结果有规模限制，不能作为无界文件传输通道。
 - workspace 是应用层路径约束，不是操作系统级安全沙盒。
+
+## search_files 平台契约
+
+`search_files` 按平台工具契约实现，参数使用线上 camelCase 拼写：
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `pattern` | 必填 | 搜索文本；`isRegexp=true` 时按正则解析，否则字面量 |
+| `path` | `.` | 搜索根，必须位于 workspace 内；可以是单个文件 |
+| `caseSensitive` | `true` | 大小写敏感 |
+| `isRegexp` | `false` | 正则开关 |
+| `includeHidden` | `false` | 包含点开头文件/目录；跳过目录清单不受此开关豁免 |
+| `outputMode` | `content` | `content`/`files_with_matches`/`count`，未知值回落 `content` |
+| `maxResults` | 200 | 硬上限 200；`<=0` 重置为 200 |
+| `offset` | 0 | 仅 `content` 模式生效，负值归 0 |
+| `glob` / `includePatterns` / `excludePatterns` | 空 | 相对搜索根的 posix 路径过滤 |
+
+返回 `root`（搜索根等于 workspace 时为 `.`）、`engine: "python"`、`output_mode`、`total_matches`：
+
+- `content`：`matches[{path, relative_path, line, text}]`（`path` 相对 workspace，`relative_path` 相对搜索根，`text` 去行尾空白）、`count`、`offset`、`has_more`。窗口写满 `maxResults` 即停止扫描，`has_more` 是「窗口写满」的启发式判断，`total_matches` 累计到停止点（含 offset 跳过的命中），不是全量精确值。
+- `files_with_matches`：`files[{relative_path, count}]` 按路径排序，`count` 为文件数；窗口写满 `maxResults` 个文件即停止。
+- `count`：`matches=[]`、`count=total_matches`，全量扫描不设窗口。
+
+候选文件按路径排序后逐个处理：跳过目录清单（`node_modules`、`.git`、`.snz1dp` 等）始终剪枝；二进制扩展名与首 512 字节 NUL 探测跳过二进制文件；不跟随符号链接；读取失败的文件跳过。glob 翻译跟随 Java 实现（`**/` 可匹配零层目录，`+()|^$` 按字面量转义），不解析 `.gitignore`（与 Electron 的已记录差异）。
+
+错误返回 `Search files failed: <原因>`，缺少 pattern 为 `Missing 'pattern' argument`，越界路径为 `Path escapes sandbox`。
 
 ## Shell 与后台进程
 

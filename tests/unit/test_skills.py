@@ -380,3 +380,44 @@ def test_outgoing_skill_package_rejects_host_paths() -> None:
                 }
             ]
         )
+
+
+async def test_whiteboard_skill_filter_requires_active_whiteboard_tools(tmp_path: Path) -> None:
+    write_skill(tmp_path, "board", "body", extra="metadata:\n  tool_category: whiteboard\n")
+    write_skill(tmp_path, "plain", "body")
+    supplier = SkillSupplier(
+        SkillRegistry([FileSystemSkillProvider(tmp_path, SkillSource.WORKSPACE)])
+    )
+    selection = SkillSelection()
+
+    async def names(tools: frozenset[str] | None) -> set[str]:
+        discovered = await supplier.visible_skills(query(tools=tools), selection)
+        return {skill.name for skill in discovered}
+
+    assert await names(None) == {"board", "plain"}
+    assert await names(frozenset({"whiteboard_open"})) == {"plain"}
+    assert await names(frozenset({"whiteboard_open", "whiteboard_draw"})) == {"board", "plain"}
+    assert await names(frozenset({"read_file"})) == {"plain"}
+    assert await names(frozenset({"taiyiflow-in-chrome__navigate"})) == {"plain"}
+
+
+async def test_whiteboard_category_fallback_and_metadata_priority(tmp_path: Path) -> None:
+    write_skill(tmp_path, "fallback", "body", extra="category: Whiteboard\n")
+    write_skill(
+        tmp_path,
+        "override",
+        "body",
+        extra="category: browser\nmetadata:\n  tool_category: whiteboard\n",
+    )
+    supplier = SkillSupplier(
+        SkillRegistry([FileSystemSkillProvider(tmp_path, SkillSource.WORKSPACE)])
+    )
+    selection = SkillSelection()
+
+    async def names(tools: frozenset[str] | None) -> set[str]:
+        discovered = await supplier.visible_skills(query(tools=tools), selection)
+        return {skill.name for skill in discovered}
+
+    assert await names(frozenset({"whiteboard_draw"})) == {"fallback", "override"}
+    assert await names(frozenset({"taiyiflow-in-chrome__navigate"})) == set()
+    assert await names(None) == {"fallback", "override"}
