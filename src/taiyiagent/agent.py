@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import os
 import threading
 import uuid
@@ -35,7 +36,7 @@ from .plugins import (
     UserInteractionHandler,
     register_builtin_plugins,
 )
-from .session import AgentSession, SessionManager
+from .session import AgentSession, SessionManager, SessionStream
 from .skills import (
     SkillManager,
     SkillQuery,
@@ -47,9 +48,12 @@ from .skills import (
 from .tools import (
     FileReportOutbox,
     InMemoryReportOutbox,
+    OutboxStatus,
+    OutboxType,
     ReportStatus,
     ToolDispatcher,
     ToolResultReporter,
+    reconcile_outbox_dead_letters,
 )
 from .transport import (
     ExecutionController,
@@ -67,12 +71,17 @@ from .transport.capabilities import (
     McpServerClient,
     MemoryClient,
     ModelsClient,
+    NotificationClient,
     ScheduleClient,
     SessionClient,
     SessionGroupClient,
     SkillClient,
+    ToolCallRecordClient,
 )
 from .transport.config import FlowMetadata, ServiceConfig
+from .watchdog import StreamIdleWatchdog
+
+log = logging.getLogger(__name__)
 
 
 class TaiyiAgent:
@@ -94,6 +103,8 @@ class TaiyiAgent:
         recovery_min_backoff: float = 0.5,
         recovery_max_backoff: float = 5.0,
         auto_restart_on_execution_loss: bool = True,
+        stream_idle_timeout: float = 1200.0,
+        tool_execution_timeout: float | None = None,
         state_dir: str | Path | None = None,
         outbox: InMemoryReportOutbox | None = None,
         permission_policy: PermissionPolicy | str = PermissionPolicy.CONFIRM,
@@ -131,6 +142,10 @@ class TaiyiAgent:
             raise ConfigurationError("recovery_max_attempts must be positive")
         if recovery_min_backoff < 0 or recovery_max_backoff < recovery_min_backoff:
             raise ConfigurationError("Recovery backoff bounds are invalid")
+        if stream_idle_timeout < 0:
+            raise ConfigurationError("stream_idle_timeout must be non-negative (0 disables)")
+        if tool_execution_timeout is not None and tool_execution_timeout <= 0:
+            raise ConfigurationError("tool_execution_timeout must be positive")
         if state_dir is not None and outbox is not None:
             raise ConfigurationError("state_dir and outbox are mutually exclusive")
         self.base_url = base_url.rstrip("/")
@@ -143,6 +158,8 @@ class TaiyiAgent:
         self.recovery_min_backoff = recovery_min_backoff
         self.recovery_max_backoff = recovery_max_backoff
         self.auto_restart_on_execution_loss = auto_restart_on_execution_loss
+        self.stream_idle_timeout = stream_idle_timeout
+        self.tool_execution_timeout = tool_execution_timeout
         self.permission_policy = _enum_value(PermissionPolicy, permission_policy)
         self.client_id = client_id or _load_or_create_client_id(identity_path)
         self.device_id = device_id or self.client_id
@@ -221,6 +238,7 @@ class TaiyiAgent:
             FileReportOutbox(state_dir) if state_dir is not None else InMemoryReportOutbox()
         )
         self.tool_reporter = ToolResultReporter(self.rest, outbox=self.outbox)
+        self._resume_drains: set[asyncio.Task[None]] = set()
 
     def session(self, session_id: str | None = None, **hooks: Any) -> AgentSession:
         if self._closed:
@@ -233,9 +251,63 @@ class TaiyiAgent:
         handler: ToolHandler,
         *,
         definition: ToolDefinition | None = None,
+        max_execution_time: float | None = None,
     ) -> TaiyiAgent:
-        self.plugins.register(name, handler, definition=definition)
+        self.plugins.register(
+            name, handler, definition=definition, max_execution_time=max_execution_time
+        )
         return self
+
+    @property
+    def tool_call_records(self) -> ToolCallRecordClient:
+        return ToolCallRecordClient(self.rest)
+
+    @property
+    def notifications(self) -> NotificationClient:
+        return NotificationClient(self.rest)
+
+    async def reconcile_dead_letters(self) -> int:
+        """Resolve dead-letter outbox entries against platform tool call records."""
+        return await reconcile_outbox_dead_letters(self.outbox, self.tool_call_records)
+
+    async def flush_resume_reports(self) -> None:
+        """Resume persisted checkpoint submissions for this flow without executing any tools."""
+        flow_id = await self.resolve_flow_id()
+        entries = self.outbox.list_all()
+        if any(
+            entry.type is OutboxType.CHECKPOINT_TOOL_RESULTS
+            and entry.flow_id == flow_id
+            and entry.status is OutboxStatus.DEAD_LETTER
+            for entry in entries
+        ):
+            await self.reconcile_dead_letters()
+        for entry in entries:
+            if entry.type is not OutboxType.CHECKPOINT_TOOL_RESULTS or entry.flow_id != flow_id:
+                continue
+            if entry.status is OutboxStatus.DEAD_LETTER or not entry.is_due:
+                continue
+            if not entry.session_id or self.sessions.get(entry.session_id) is not None:
+                continue
+            session = self.session(entry.session_id)
+            try:
+                stream = await session.recover_report(entry)
+            except Exception:
+                self.sessions.remove(session)
+                log.warning(
+                    "Unable to resume stored report %s for session %s",
+                    entry.id,
+                    entry.session_id,
+                    exc_info=True,
+                )
+                continue
+            if stream is None:
+                self.sessions.remove(session)
+                continue
+            drain = asyncio.create_task(
+                _drain_stored_report(stream), name=f"taiyiagent:stored-report:{entry.session_id}"
+            )
+            self._resume_drains.add(drain)
+            drain.add_done_callback(self._resume_drains.discard)
 
     def on_stream(self, hook: StreamHook) -> TaiyiAgent:
         self._stream_hooks.append(hook)
@@ -258,6 +330,11 @@ class TaiyiAgent:
             return
         self._closed = True
         await self.sessions.interrupt_all()
+        drains = list(self._resume_drains)
+        for drain in drains:
+            drain.cancel()
+        if drains:
+            await asyncio.gather(*drains, return_exceptions=True)
         await self.plugins.aclose()
         await self.rest.aclose()
 
@@ -364,6 +441,12 @@ class TaiyiAgent:
         session.run_context.requested_skill_names = list(request.requested_skill_names or [])
         session.run_context.last_request = request.model_copy(deep=True)
 
+    def _new_stream_watchdog(self) -> StreamIdleWatchdog:
+        derived = StreamIdleWatchdog.derive_tool_timeout(self.plugins.max_tool_execution_time())
+        explicit = self.tool_execution_timeout
+        tool_timeout = explicit if explicit is not None and explicit > derived else derived
+        return StreamIdleWatchdog(self.stream_idle_timeout, tool_timeout)
+
     async def _open_stream(self, request: ChatRequest) -> AsyncIterator[StreamEvent]:
         session = self.sessions.get(request.session_id) if request.session_id else None
         flow_id = await self.resolve_flow_id()
@@ -440,6 +523,8 @@ class TaiyiAgent:
             return
         session._tool_execution_observed = True
         session._state = SessionState.TOOL_CALLING
+        generation = session.run_context.recovery_generation
+        cancellation = session._tool_cancellation
         flow_id = await self.resolve_flow_id()
         try:
             try:
@@ -454,16 +539,14 @@ class TaiyiAgent:
             context = ToolExecutionContext(
                 session_id=session.session_id,
                 run_id=call.run_id,
+                task_id=call.id,
                 request_mode=session.run_context.request_type,
                 flow_id=flow_id,
                 message_id=call.message_id,
                 chat_request=session.run_context.last_request,
                 allowed_tools=_request_tool_names(session.run_context.last_request),
                 workspace=self.workspace_for(flow_id, session.session_id),
-                cancellation_requested=lambda: (
-                    session._closed
-                    or session.state in {SessionState.CANCELLED, SessionState.INTERRUPTED}
-                ),
+                cancellation_requested=lambda: cancellation.cancelled,
                 capabilities={
                     "requested_skill_names": list(session.run_context.requested_skill_names),
                     "skill_diagnostics": list(session.run_context.skill_diagnostics),
@@ -475,6 +558,25 @@ class TaiyiAgent:
                 tool_hooks=[*self._tool_hooks, *session._tool_hooks],
                 permission_hooks=[*self._permission_hooks, *session._permission_hooks],
             )
+            # Late results after abort/pause must not drive a terminated run; the server
+            # marks unfinished calls cancelled at its cancel/pause checkpoint.
+            if (
+                session.run_context.recovery_generation != generation
+                or cancellation.cancelled
+                or session.state
+                in {
+                    SessionState.PAUSING,
+                    SessionState.PAUSED,
+                    SessionState.CANCELLED,
+                    SessionState.INTERRUPTED,
+                }
+            ):
+                log.debug(
+                    "Discarding late tool result for call %s in session %s",
+                    call.id,
+                    session.session_id,
+                )
+                return
             payload = self.tool_reporter.build_payload(call, result)
             session._pending_tool_results[call.id] = payload
             outcome = await self.tool_reporter.report_payload(payload)
@@ -489,6 +591,18 @@ class TaiyiAgent:
         finally:
             if session.state is SessionState.TOOL_CALLING:
                 session._state = SessionState.STREAMING
+
+
+async def _drain_stored_report(stream: SessionStream) -> None:
+    try:
+        async for _ in stream:
+            pass
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.warning("Stored-report resume stream failed", exc_info=True)
+    finally:
+        await stream.aclose()
 
 
 def _request_tool_names(request: ChatRequest | None) -> frozenset[str] | None:

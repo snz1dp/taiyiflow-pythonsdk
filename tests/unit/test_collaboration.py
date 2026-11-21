@@ -2,13 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from taiyiagent.collaboration import CollaborationPlugin, SchedulePlugin, TaskDispatch
+from taiyiagent.collaboration import (
+    CollaborationPlugin,
+    ResumeRequest,
+    SchedulePlugin,
+    TaskDispatch,
+)
 
 
 class FakeWebSocket:
@@ -110,6 +116,8 @@ async def test_ready_session_recent_and_no_register_frame(
     assert query["device-type"] == ["python"]
     assert query["connection-role"] == ["collaboration_worker"]
     assert "task.remote_task.v1" in query["capabilities"][0]
+    assert "notification.v1" in query["capabilities"][0]
+    assert "agent_loop.resume.v1" in query["capabilities"][0]
     assert captured[0][1]["additional_headers"] == {"X-Credential": "secret"}
     await plugin.aclose()
 
@@ -349,3 +357,403 @@ async def test_schedule_once_success_failure_and_close() -> None:
     assert not plugin.cancel("periodic")
     await plugin.aclose()
     assert plugin.task_count == 0
+
+
+async def _started_plugin(
+    monkeypatch: pytest.MonkeyPatch, websocket: FakeWebSocket
+) -> CollaborationPlugin:
+    async def connect(url: str, **kwargs: Any) -> FakeWebSocket:
+        return websocket
+
+    monkeypatch.setattr("taiyiagent.collaboration.client.connect", connect)
+    plugin = _plugin()
+    await plugin.start()
+    await wait_until(lambda: plugin._websocket is not None)
+    return plugin
+
+
+@pytest.mark.asyncio
+async def test_notification_deliver_acks_unconditionally_and_dedups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    websocket = FakeWebSocket()
+    received: list[dict[str, Any]] = []
+    plugin = await _started_plugin(monkeypatch, websocket)
+    plugin.on_notification(received.append)
+    payload = {
+        "notification_id": "n-1",
+        "delivery_id": "d-1",
+        "intent": "notice",
+        "title": "审批提醒",
+        "delivery": {"status": "pending", "ack_at": None, "read_at": None},
+    }
+    websocket.feed("notification.deliver", payload)
+    websocket.feed("notification.deliver", payload)
+    await wait_until(lambda: len(websocket.sent) == 2)
+    assert len(received) == 1
+    assert received[0]["notification_id"] == "n-1"
+    assert received[0]["title"] == "审批提醒"
+    for ack in websocket.sent:
+        assert ack["event"] == "notification.ack"
+        assert ack["payload"] == {"delivery_id": "d-1"}
+
+    websocket.feed("notification.deliver", {"notification_id": "n-2"})
+    await asyncio.sleep(0.02)
+    assert len(websocket.sent) == 2
+    assert len(received) == 1
+    await plugin.aclose()
+
+
+@pytest.mark.asyncio
+async def test_notification_recent_acks_only_unacked_and_dedups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    websocket = FakeWebSocket()
+    received: list[dict[str, Any]] = []
+    plugin = await _started_plugin(monkeypatch, websocket)
+    plugin.on_notification(received.append)
+    websocket.feed(
+        "notification.recent",
+        {
+            "notifications": [
+                {"notification_id": "n-1", "delivery_id": "d-1", "delivery": {"ack_at": None}},
+                {
+                    "notification_id": "n-2",
+                    "delivery_id": "d-2",
+                    "delivery": {"ack_at": "2026-11-21T10:00:00+00:00"},
+                },
+                {"notification_id": "n-3", "delivery_id": "d-3"},
+                {"notification_id": "n-4"},
+                "not-an-object",
+            ],
+            "next_cursor": "d-2",
+        },
+    )
+    await wait_until(lambda: len(received) == 3 and len(websocket.sent) == 2)
+    assert [item["payload"]["delivery_id"] for item in websocket.sent] == ["d-1", "d-3"]
+    assert all(item["event"] == "notification.ack" for item in websocket.sent)
+
+    websocket.feed("notification.deliver", {"notification_id": "n-1", "delivery_id": "d-1"})
+    await wait_until(lambda: len(websocket.sent) == 3)
+    assert len(received) == 3
+    assert websocket.sent[2]["event"] == "notification.ack"
+    assert websocket.sent[2]["payload"] == {"delivery_id": "d-1"}
+    await plugin.aclose()
+
+
+@pytest.mark.asyncio
+async def test_notification_handler_failure_keeps_claim_and_acks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    websocket = FakeWebSocket()
+    calls = 0
+
+    async def handler(payload: dict[str, Any]) -> None:
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("notification bootstrap failed")
+
+    plugin = await _started_plugin(monkeypatch, websocket)
+    plugin.on_notification(handler)
+    websocket.feed("notification.deliver", {"delivery_id": "d-1"})
+    websocket.feed("notification.deliver", {"delivery_id": "d-1"})
+    await wait_until(lambda: len(websocket.sent) == 2)
+    assert calls == 1
+    assert all(item["event"] == "notification.ack" for item in websocket.sent)
+    await plugin.aclose()
+
+
+@pytest.mark.asyncio
+async def test_notification_read_and_fetch_recent_use_backend_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    websocket = FakeWebSocket()
+    plugin = await _started_plugin(monkeypatch, websocket)
+
+    assert await plugin.mark_notification_read("d-1")
+    assert websocket.sent[-1] == {
+        "type": "collaboration",
+        "event": "notification.read",
+        "payload": {"delivery_id": "d-1"},
+    }
+    with pytest.raises(ValueError):
+        await plugin.mark_notification_read(" ")
+
+    assert await plugin.fetch_recent_notifications(50, "d-2")
+    assert websocket.sent[-1]["event"] == "notification.fetch_recent"
+    assert websocket.sent[-1]["payload"] == {"limit": 50, "cursor": "d-2"}
+
+    assert await plugin.fetch_recent_notifications(100)
+    assert websocket.sent[-1]["payload"] == {"limit": 100}
+
+    assert await plugin.fetch_recent_notifications(10, "  ")
+    assert websocket.sent[-1]["payload"] == {"limit": 10}
+
+    with pytest.raises(ValueError):
+        await plugin.fetch_recent_notifications(0)
+    with pytest.raises(ValueError):
+        await plugin.fetch_recent_notifications(101)
+    await plugin.aclose()
+
+
+@pytest.mark.asyncio
+async def test_notification_dedup_lru_evicts_eldest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    websocket = FakeWebSocket()
+    received: list[dict[str, Any]] = []
+    plugin = await _started_plugin(monkeypatch, websocket)
+    plugin.on_notification(received.append)
+    for index in range(1001):
+        websocket.feed("notification.deliver", {"delivery_id": f"d-{index}"})
+    await wait_until(lambda: len(received) == 1001)
+
+    websocket.feed("notification.deliver", {"delivery_id": "d-0"})
+    await wait_until(lambda: len(received) == 1002)
+    websocket.feed("notification.deliver", {"delivery_id": "d-1000"})
+    await asyncio.sleep(0.02)
+    assert len(received) == 1002
+    await plugin.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cli_tunnel_and_unknown_events_are_ignored(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    websocket = FakeWebSocket()
+    received: list[dict[str, Any]] = []
+    plugin = await _started_plugin(monkeypatch, websocket)
+    plugin.on_notification(received.append)
+    caplog.set_level(logging.DEBUG, logger="taiyiagent.collaboration.client")
+    for event in (
+        "agent_loop.persistence_activate",
+        "agent_loop.persistence_active",
+        "agent_loop.event",
+        "totally.unknown",
+    ):
+        websocket.feed(event, {"x": 1})
+    await asyncio.sleep(0.02)
+    assert not websocket.sent
+    assert not received
+    messages = [record.getMessage() for record in caplog.records]
+    assert sum("Ignoring CLI-tunnel agent_loop event" in message for message in messages) == 3
+    assert any("Unhandled collaboration event: totally.unknown" in message for message in messages)
+    await plugin.aclose()
+
+
+@pytest.mark.asyncio
+async def test_resume_request_delivers_typed_fields_and_dedups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    websocket = FakeWebSocket()
+    received: list[ResumeRequest] = []
+    plugin = await _started_plugin(monkeypatch, websocket)
+    plugin.on_resume_requested(received.append)
+    payload = {
+        "notification_id": "checkpoint-1:4",
+        "checkpoint_id": "checkpoint-1",
+        "checkpoint_version": 4,
+        "session_id": "session-1",
+        "run_id": "run-1",
+        "flow_id": "flow-1",
+        "resume_stage": "tool_results",
+        "reason": "tool_results_ready",
+        "expires_at": "2099-01-01T00:00:00+00:00",
+    }
+    websocket.feed("agent_loop.resume_requested", payload)
+    websocket.feed("agent_loop.resume_requested", payload)
+    await wait_until(lambda: len(received) == 1)
+    await asyncio.sleep(0.02)
+    assert len(received) == 1
+    request = received[0]
+    assert request.notification_id == "checkpoint-1:4"
+    assert request.checkpoint_id == "checkpoint-1"
+    assert request.checkpoint_version == 4
+    assert request.session_id == "session-1"
+    assert request.run_id == "run-1"
+    assert request.flow_id == "flow-1"
+    assert request.resume_stage == "tool_results"
+    assert request.reason == "tool_results_ready"
+    assert request.expires_at == "2099-01-01T00:00:00+00:00"
+    assert request.payload == payload
+    assert not websocket.sent
+
+    assert await plugin.send_resume_notification_ack(
+        "checkpoint-1:4", "checkpoint-1", 4, "accepted"
+    )
+    assert websocket.sent[-1] == {
+        "type": "collaboration",
+        "event": "agent_loop.resume_notification_ack",
+        "payload": {
+            "notification_id": "checkpoint-1:4",
+            "checkpoint_id": "checkpoint-1",
+            "checkpoint_version": 4,
+            "result": "accepted",
+        },
+    }
+    await plugin.aclose()
+
+
+@pytest.mark.asyncio
+async def test_resume_request_without_handler_acks_unsupported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    websocket = FakeWebSocket()
+    plugin = await _started_plugin(monkeypatch, websocket)
+    websocket.feed(
+        "agent_loop.resume_requested",
+        {"notification_id": "n-1", "checkpoint_id": "checkpoint-1", "checkpoint_version": 2},
+    )
+    await wait_until(lambda: len(websocket.sent) == 1)
+    assert websocket.sent[0]["event"] == "agent_loop.resume_notification_ack"
+    assert websocket.sent[0]["payload"]["result"] == "ignored_unsupported"
+    await plugin.aclose()
+
+
+@pytest.mark.asyncio
+async def test_resume_request_expired_stale_and_invalid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    websocket = FakeWebSocket()
+    received: list[ResumeRequest] = []
+    plugin = await _started_plugin(monkeypatch, websocket)
+    plugin.on_resume_requested(received.append)
+    websocket.feed(
+        "agent_loop.resume_requested",
+        {
+            "notification_id": "n-expired",
+            "checkpoint_id": "checkpoint-1",
+            "checkpoint_version": 2,
+            "expires_at": "2000-01-01T00:00:00+00:00",
+        },
+    )
+    websocket.feed(
+        "agent_loop.checkpoint_state", {"checkpoint_id": "checkpoint-2", "checkpoint_version": 8}
+    )
+    websocket.feed(
+        "agent_loop.resume_requested",
+        {"notification_id": "n-stale", "checkpoint_id": "checkpoint-2", "checkpoint_version": 7},
+    )
+    websocket.feed(
+        "agent_loop.resume_requested",
+        {"notification_id": "n-equal", "checkpoint_id": "checkpoint-2", "checkpoint_version": 8},
+    )
+    websocket.feed(
+        "agent_loop.resume_requested",
+        {
+            "notification_id": "n-bad-date",
+            "checkpoint_id": "checkpoint-9",
+            "checkpoint_version": 1,
+            "expires_at": "not-a-date",
+        },
+    )
+    websocket.feed(
+        "agent_loop.resume_requested",
+        {"notification_id": "n-invalid", "checkpoint_id": "checkpoint-3"},
+    )
+    websocket.feed(
+        "agent_loop.resume_requested",
+        {
+            "notification_id": "n-invalid-2",
+            "checkpoint_id": "checkpoint-3",
+            "checkpoint_version": 0,
+        },
+    )
+    websocket.feed(
+        "agent_loop.resume_requested",
+        {"notification_id": " ", "checkpoint_id": "checkpoint-3", "checkpoint_version": 1},
+    )
+    await wait_until(lambda: len(received) >= 2)
+    await asyncio.sleep(0.02)
+    assert [request.notification_id for request in received] == ["n-equal", "n-bad-date"]
+    acks = [
+        item for item in websocket.sent if item["event"] == "agent_loop.resume_notification_ack"
+    ]
+    assert [(ack["payload"]["notification_id"], ack["payload"]["result"]) for ack in acks] == [
+        ("n-expired", "ignored_expired"),
+        ("n-stale", "ignored_stale"),
+    ]
+    await plugin.aclose()
+
+
+@pytest.mark.asyncio
+async def test_resume_handler_failure_allows_redelivery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    websocket = FakeWebSocket()
+    attempts = 0
+    received: list[ResumeRequest] = []
+
+    async def handler(request: ResumeRequest) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("resume bootstrap failed")
+        received.append(request)
+
+    plugin = await _started_plugin(monkeypatch, websocket)
+    plugin.on_resume_requested(handler)
+    payload = {
+        "notification_id": "n-redeliver",
+        "checkpoint_id": "checkpoint-1",
+        "checkpoint_version": 3,
+        "session_id": "session-1",
+    }
+    websocket.feed("agent_loop.resume_requested", payload)
+    websocket.feed("agent_loop.resume_requested", payload)
+    await wait_until(lambda: len(received) == 1)
+    assert attempts == 2
+    assert not websocket.sent
+    await plugin.aclose()
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_state_merges_max_and_origin_available_passes_through(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    websocket = FakeWebSocket()
+    states: list[dict[str, Any]] = []
+    origins: list[dict[str, Any]] = []
+    received: list[ResumeRequest] = []
+    plugin = await _started_plugin(monkeypatch, websocket)
+    plugin.on_checkpoint_state(states.append)
+    plugin.on_origin_available(origins.append)
+    plugin.on_resume_requested(received.append)
+    websocket.feed("agent_loop.checkpoint_state", {"checkpoint_id": "c-1", "checkpoint_version": 5})
+    websocket.feed("agent_loop.checkpoint_state", {"checkpoint_id": "c-1", "checkpoint_version": 3})
+    websocket.feed("agent_loop.checkpoint_state", {"checkpoint_id": "c-1", "checkpoint_version": 9})
+    websocket.feed("agent_loop.checkpoint_state", {"checkpoint_id": "", "checkpoint_version": 5})
+    websocket.feed("agent_loop.origin_available", {"session_id": "session-1"})
+    await wait_until(lambda: len(states) == 4 and len(origins) == 1)
+    assert plugin._checkpoint_versions == {"c-1": 9}
+    assert origins[0] == {"session_id": "session-1"}
+
+    websocket.feed(
+        "agent_loop.resume_requested",
+        {"notification_id": "n-1", "checkpoint_id": "c-1", "checkpoint_version": 8},
+    )
+    await wait_until(lambda: len(websocket.sent) == 1)
+    assert websocket.sent[0]["payload"]["result"] == "ignored_stale"
+    assert not received
+    await plugin.aclose()
+
+
+@pytest.mark.asyncio
+async def test_resume_ack_requires_ids_and_omits_blank_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    websocket = FakeWebSocket()
+    plugin = await _started_plugin(monkeypatch, websocket)
+    with pytest.raises(ValueError):
+        await plugin.send_resume_notification_ack(" ", "c-1", 1)
+    with pytest.raises(ValueError):
+        await plugin.send_resume_notification_ack("n-1", " ", 1)
+    assert await plugin.send_resume_notification_ack("n-1", "c-1", 2)
+    assert websocket.sent[-1]["payload"] == {
+        "notification_id": "n-1",
+        "checkpoint_id": "c-1",
+        "checkpoint_version": 2,
+    }
+    assert await plugin.send_resume_notification_ack("n-1", "c-1", 2, "  ")
+    assert "result" not in websocket.sent[-1]["payload"]
+    await plugin.aclose()

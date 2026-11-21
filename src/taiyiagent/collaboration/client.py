@@ -6,6 +6,7 @@ import logging
 import random
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
+from datetime import UTC, datetime
 from typing import TypeAlias, cast
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
@@ -14,19 +15,25 @@ from websockets.asyncio.client import ClientConnection, connect
 from ..errors import ConfigurationError, redact
 from ..hooks import maybe_await
 from ..transport.capabilities import JsonObject, JsonValue
-from .models import ReleasePush, TaskCancel, TaskDispatch
+from .models import ReleasePush, ResumeRequest, TaskCancel, TaskDispatch
 
 log = logging.getLogger(__name__)
 
 ROLE_COLLABORATION_WORKER = "collaboration_worker"
 ROLE_PRIMARY_CLI = "primary_cli"
-WORKER_CAPABILITIES = "notification.v1,task.remote_task.v1,task.dialogue_subtask.v1"
+WORKER_CAPABILITIES = (
+    "notification.v1,task.remote_task.v1,task.dialogue_subtask.v1,agent_loop.resume.v1"
+)
 
 TaskHandler: TypeAlias = Callable[[TaskDispatch], Awaitable[None] | None]
 TaskDispatchHandler: TypeAlias = Callable[[TaskDispatch], Awaitable[bool] | bool]
 TaskCancelHandler: TypeAlias = Callable[[TaskCancel], Awaitable[None] | None]
 TaskSnapshotHandler: TypeAlias = Callable[[JsonObject], Awaitable[None] | None]
 ReleaseHandler: TypeAlias = Callable[[ReleasePush], Awaitable[None] | None]
+NotificationHandler: TypeAlias = Callable[[JsonObject], Awaitable[None] | None]
+ResumeRequestHandler: TypeAlias = Callable[[ResumeRequest], Awaitable[None] | None]
+CheckpointStateHandler: TypeAlias = Callable[[JsonObject], Awaitable[None] | None]
+OriginAvailableHandler: TypeAlias = Callable[[JsonObject], Awaitable[None] | None]
 ConnectionReadyHandler: TypeAlias = Callable[[JsonObject], Awaitable[None] | None]
 KickedHandler: TypeAlias = Callable[[str], Awaitable[None] | None]
 
@@ -88,6 +95,9 @@ class CollaborationPlugin:
         self._tasks: set[asyncio.Task[None]] = set()
         self._write_lock = asyncio.Lock()
         self._dispatch_versions: OrderedDict[str, int] = OrderedDict()
+        self._seen_notifications: OrderedDict[str, None] = OrderedDict()
+        self._seen_resume_notifications: OrderedDict[str, None] = OrderedDict()
+        self._checkpoint_versions: dict[str, int] = {}
         self._session_id = ""
         self._last_inbound = 0.0
         self._reconnect_attempts = 0
@@ -96,6 +106,10 @@ class CollaborationPlugin:
         self._task_cancel_handler: TaskCancelHandler | None = None
         self._task_snapshot_handler: TaskSnapshotHandler | None = None
         self._release_handler: ReleaseHandler | None = None
+        self._notification_handler: NotificationHandler | None = None
+        self._resume_requested_handler: ResumeRequestHandler | None = None
+        self._checkpoint_state_handler: CheckpointStateHandler | None = None
+        self._origin_available_handler: OriginAvailableHandler | None = None
         self._connection_ready_handler: ConnectionReadyHandler | None = None
         self._kicked_handler: KickedHandler | None = None
 
@@ -131,6 +145,23 @@ class CollaborationPlugin:
 
     def on_release(self, handler: ReleaseHandler) -> CollaborationPlugin:
         self._release_handler = handler
+        return self
+
+    def on_notification(self, handler: NotificationHandler) -> CollaborationPlugin:
+        """Handle notification.v1 deliveries; each delivery is acknowledged automatically."""
+        self._notification_handler = handler
+        return self
+
+    def on_resume_requested(self, handler: ResumeRequestHandler) -> CollaborationPlugin:
+        self._resume_requested_handler = handler
+        return self
+
+    def on_checkpoint_state(self, handler: CheckpointStateHandler) -> CollaborationPlugin:
+        self._checkpoint_state_handler = handler
+        return self
+
+    def on_origin_available(self, handler: OriginAvailableHandler) -> CollaborationPlugin:
+        self._origin_available_handler = handler
         return self
 
     def on_connection_ready(self, handler: ConnectionReadyHandler) -> CollaborationPlugin:
@@ -183,6 +214,40 @@ class CollaborationPlugin:
         if not self._connected:
             return False
         return await self._send_envelope("session.update", {"session_id": self._session_id})
+
+    async def fetch_recent_notifications(self, limit: int, cursor: str | None = None) -> bool:
+        """Request recent notifications; the platform replies notification.recent."""
+        if not 1 <= limit <= 100:
+            raise ValueError("limit must be within 1..100")
+        payload: JsonObject = {"limit": limit}
+        if cursor is not None and cursor.strip():
+            payload["cursor"] = cursor
+        return await self._send_envelope("notification.fetch_recent", payload)
+
+    async def mark_notification_read(self, delivery_id: str) -> bool:
+        """Mark one delivery read on the platform (WS notification.read uses delivery_id)."""
+        if not delivery_id.strip():
+            raise ValueError("delivery_id is required")
+        return await self._send_envelope("notification.read", {"delivery_id": delivery_id})
+
+    async def send_resume_notification_ack(
+        self,
+        notification_id: str,
+        checkpoint_id: str,
+        checkpoint_version: int,
+        result: str | None = None,
+    ) -> bool:
+        """Acknowledge a resume notification; result mirrors Electron semantics."""
+        if not notification_id.strip() or not checkpoint_id.strip():
+            raise ValueError("notification_id and checkpoint_id are required")
+        payload: JsonObject = {
+            "notification_id": notification_id,
+            "checkpoint_id": checkpoint_id,
+            "checkpoint_version": checkpoint_version,
+        }
+        if result is not None and result.strip():
+            payload["result"] = result
+        return await self._send_envelope("agent_loop.resume_notification_ack", payload)
 
     async def send_task_ack(self, task_id: str, expected_version: int | None = None) -> bool:
         return await self._send_task_envelope("task.ack", task_id, expected_version)
@@ -394,8 +459,27 @@ class CollaborationPlugin:
                 if self._release_handler is not None:
                     version = body.get("version", "")
                     await maybe_await(self._release_handler(ReleasePush(str(version), body)))
+            elif event == "notification.deliver":
+                await self._notification_deliver(body)
+            elif event == "notification.recent":
+                await self._notification_recent(body)
+            elif event == "agent_loop.resume_requested":
+                await self._resume_requested(body)
+            elif event == "agent_loop.checkpoint_state":
+                await self._checkpoint_state(body)
+            elif event == "agent_loop.origin_available":
+                if self._origin_available_handler is not None:
+                    await maybe_await(self._origin_available_handler(body))
+            elif event in {
+                "agent_loop.persistence_activate",
+                "agent_loop.persistence_active",
+                "agent_loop.event",
+            }:
+                log.debug("Ignoring CLI-tunnel agent_loop event: %s", event)
             elif event == "connection.ping":
                 await self._send_envelope("connection.pong", {})
+            else:
+                log.debug("Unhandled collaboration event: %s", event)
         except (json.JSONDecodeError, ValueError, TypeError) as exc:
             log.warning("Invalid collaboration message: %s", redact(exc))
         except Exception:
@@ -474,6 +558,112 @@ class CollaborationPlugin:
         if isinstance(cursor, dict):
             await self._send_envelope("tasks.fetch_recent", {"limit": 20, "cursor": cursor})
 
+    async def _notification_deliver(self, payload: JsonObject) -> None:
+        delivery_id = _text(payload, "delivery_id")
+        if not delivery_id.strip():
+            log.warning("Ignoring notification delivery without delivery_id")
+            return
+        await self._dispatch_notification(payload, delivery_id)
+        # The platform re-delivers until acknowledged; ack is idempotent and unconditional.
+        await self._send_envelope("notification.ack", {"delivery_id": delivery_id})
+
+    async def _notification_recent(self, payload: JsonObject) -> None:
+        items = payload.get("notifications")
+        if not isinstance(items, list):
+            return
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            delivery_id = _text(item, "delivery_id")
+            if not delivery_id.strip():
+                continue
+            await self._dispatch_notification(item, delivery_id)
+            delivery = item.get("delivery")
+            if not (isinstance(delivery, dict) and delivery.get("ack_at") is not None):
+                await self._send_envelope("notification.ack", {"delivery_id": delivery_id})
+
+    async def _dispatch_notification(self, payload: JsonObject, delivery_id: str) -> None:
+        handler = self._notification_handler
+        if handler is None or not self._claim_lru(self._seen_notifications, delivery_id):
+            return
+        try:
+            await maybe_await(handler(payload))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.error("Notification handler failed for delivery %s", delivery_id, exc_info=True)
+
+    async def _resume_requested(self, payload: JsonObject) -> None:
+        notification_id = _text(payload, "notification_id")
+        checkpoint_id = _text(payload, "checkpoint_id")
+        version = payload.get("checkpoint_version")
+        checkpoint_version = (
+            version if isinstance(version, int) and not isinstance(version, bool) else 0
+        )
+        if not notification_id.strip() or not checkpoint_id.strip() or checkpoint_version <= 0:
+            log.warning(
+                "Ignoring resume request with missing required fields for checkpoint %s",
+                checkpoint_id,
+            )
+            return
+        if not self._claim_lru(self._seen_resume_notifications, notification_id):
+            return
+        expires_at = _text(payload, "expires_at")
+        if expires_at and _is_expired(expires_at):
+            await self.send_resume_notification_ack(
+                notification_id, checkpoint_id, checkpoint_version, "ignored_expired"
+            )
+            return
+        known_version = self._checkpoint_versions.get(checkpoint_id)
+        if known_version is not None and checkpoint_version < known_version:
+            await self.send_resume_notification_ack(
+                notification_id, checkpoint_id, checkpoint_version, "ignored_stale"
+            )
+            return
+        self._checkpoint_versions[checkpoint_id] = checkpoint_version
+        handler = self._resume_requested_handler
+        if handler is None:
+            await self.send_resume_notification_ack(
+                notification_id, checkpoint_id, checkpoint_version, "ignored_unsupported"
+            )
+            return
+        try:
+            await maybe_await(handler(ResumeRequest.from_payload(payload)))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Release the claim so platform redelivery is not swallowed: the resume was
+            # never handed off and no ack was sent (Java H2). Downstream gates keep retries safe.
+            self._seen_resume_notifications.pop(notification_id, None)
+            log.error(
+                "Resume request handler failed for checkpoint %s", checkpoint_id, exc_info=True
+            )
+
+    async def _checkpoint_state(self, payload: JsonObject) -> None:
+        checkpoint_id = _text(payload, "checkpoint_id")
+        version = payload.get("checkpoint_version")
+        if (
+            checkpoint_id.strip()
+            and isinstance(version, int)
+            and not isinstance(version, bool)
+            and version > 0
+        ):
+            known = self._checkpoint_versions.get(checkpoint_id)
+            self._checkpoint_versions[checkpoint_id] = (
+                version if known is None else max(known, version)
+            )
+        if self._checkpoint_state_handler is not None:
+            await maybe_await(self._checkpoint_state_handler(payload))
+
+    @staticmethod
+    def _claim_lru(store: OrderedDict[str, None], key: str) -> bool:
+        if key in store:
+            return False
+        store[key] = None
+        while len(store) > 1000:
+            store.popitem(last=False)
+        return True
+
     async def _submit(self, task: TaskDispatch) -> bool:
         dispatch_handler = self._task_dispatch_handler
         if dispatch_handler is not None:
@@ -519,3 +709,13 @@ class CollaborationPlugin:
 def _text(payload: JsonObject, field: str) -> str:
     value = payload.get(field)
     return value if isinstance(value, str) else ""
+
+
+def _is_expired(expires_at: str) -> bool:
+    try:
+        parsed = datetime.fromisoformat(expires_at)
+    except ValueError:
+        return False
+    if parsed.tzinfo is None:
+        return False
+    return parsed <= datetime.now(UTC)

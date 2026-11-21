@@ -10,7 +10,7 @@ from typing import Literal
 
 from ..agent import TaiyiAgent
 from ..browser import BrowserSettings
-from ..collaboration import CollaborationPlugin, TaskCancel, TaskDispatch
+from ..collaboration import CollaborationPlugin, ResumeRequest, TaskCancel, TaskDispatch
 from ..collaboration.client import ROLE_PRIMARY_CLI
 from ..defaults import RequestDefaults
 from ..errors import ConfigurationError
@@ -197,6 +197,8 @@ class DigitalWorker:
         connect_timeout: float = 15.0,
         drain_timeout: float = 30.0,
         request_timeout: float = 30.0,
+        stream_idle_timeout: float = 1200.0,
+        tool_execution_timeout: float | None = None,
         credential_headers: Mapping[str, str] | None = None,
         collaboration: CollaborationPlugin | None = None,
         enable_builtin_tools: bool = False,
@@ -245,6 +247,12 @@ class DigitalWorker:
         self.connect_timeout = connect_timeout
         self.drain_timeout = drain_timeout
         self.request_timeout = request_timeout
+        self.stream_idle_timeout = stream_idle_timeout
+        self.tool_execution_timeout = tool_execution_timeout
+        if stream_idle_timeout < 0:
+            raise ConfigurationError("stream_idle_timeout must be non-negative")
+        if tool_execution_timeout is not None and tool_execution_timeout <= 0:
+            raise ConfigurationError("tool_execution_timeout must be positive")
         self._worker_registrar = worker_registrar
         self._identity_validator = identity_validator
         self._credential_headers = dict(credential_headers or {})
@@ -347,6 +355,7 @@ class DigitalWorker:
             self._collaboration.on_task_dispatch(self._dispatch)
             self._collaboration.on_task_snapshot(self._executor.reconcile)
             self._collaboration.on_task_cancel(self._cancel)
+            self._collaboration.on_resume_requested(self._resume_agent_loop)
             self._collaboration.on_connection_ready(self._connection_ready)
             self._collaboration.on_kicked(self._kicked)
             await self._collaboration.start()
@@ -410,7 +419,7 @@ class DigitalWorker:
     ) -> UploadedFile:
         return await self.files.upload(flow_id, session_id, file)
 
-    def _dispatch(self, task: TaskDispatch) -> bool:
+    async def _dispatch(self, task: TaskDispatch) -> bool:
         if task.task_type == "primary":
             return self._runtime.submit(lambda: self._run_primary(task)) is not None
         reservation = self._executor.prepare(task)
@@ -420,7 +429,7 @@ class DigitalWorker:
         if runner is None:
             self._executor.reject(reservation)
             return False
-        self._executor.attach(reservation, runner)
+        await self._executor.attach(reservation, runner)
         return True
 
     async def _run_primary(self, task: TaskDispatch) -> None:
@@ -447,9 +456,31 @@ class DigitalWorker:
     async def _cancel(self, cancel: TaskCancel) -> None:
         await self._executor.cancel(cancel)
 
-    def _control_changed(self, task: TaskDispatch, control: object, registered: bool) -> None:
+    async def _resume_agent_loop(self, request: ResumeRequest) -> None:
+        collaboration = self._collaboration
+        if collaboration is None:
+            return
+        if self._runtime.state in {WorkerState.PAUSED, WorkerState.OFFLINE}:
+            await collaboration.send_resume_notification_ack(
+                request.notification_id,
+                request.checkpoint_id,
+                request.checkpoint_version,
+                "ignored_stopped",
+            )
+            return
+
+        async def ack(result: str) -> None:
+            await collaboration.send_resume_notification_ack(
+                request.notification_id, request.checkpoint_id, request.checkpoint_version, result
+            )
+
+        # Failures propagate to the plugin so its dedup claim is released and the
+        # platform's redelivery is not swallowed (stricter than Java's catch-all here).
+        await self._session_handler.resume_agent_loop(request, ack)
+
+    async def _control_changed(self, task: TaskDispatch, control: object, registered: bool) -> None:
         if registered:
-            self._executor.register_control(task, control)  # type: ignore[arg-type]
+            await self._executor.register_control(task, control)  # type: ignore[arg-type]
         else:
             self._executor.unregister_control(task, control)  # type: ignore[arg-type]
 
@@ -472,6 +503,8 @@ class DigitalWorker:
             workspace=self.workspace,
             outbox=self._outbox,
             timeout=self.request_timeout,
+            stream_idle_timeout=self.stream_idle_timeout,
+            tool_execution_timeout=self.tool_execution_timeout,
             recovery_policy=self.recovery_policy,
             permission_policy=self.permission_policy,
             permission_hook=self._approval_hook,
@@ -548,7 +581,7 @@ class DigitalWorker:
                 version=task.version,
                 source_principal_type="worker",
                 correlation_id="",
-                cancel_request_id=f"subtask-cancel:{task.task_id}",
+                cancel_request_id=uuid.uuid4().hex,
                 cancel_requested_at="",
                 payload={},
             )

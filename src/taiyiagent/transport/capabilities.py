@@ -445,6 +445,233 @@ class CollaborationTaskClient:
         return f"{self._BASE}/{path_segment(task_id)}"
 
 
+@dataclass(frozen=True, slots=True)
+class ToolCallRecord:
+    call_id: str | None
+    status: str
+    message_id: str | None
+    run_id: str | None
+    raw: JsonObject
+
+    @property
+    def result_received(self) -> bool:
+        return self.status in {"success", "error"}
+
+    @property
+    def frozen_paused(self) -> bool:
+        return self.status == "client_paused"
+
+    @classmethod
+    def from_json(cls, value: JsonObject) -> ToolCallRecord:
+        return cls(
+            call_id=_record_text(value, "call_id"),
+            status=_record_text(value, "status") or "",
+            message_id=_record_text(value, "message_id"),
+            run_id=_record_text(value, "run_id"),
+            raw=value,
+        )
+
+
+def _record_text(value: JsonObject, field: str) -> str | None:
+    item = value.get(field)
+    return item if isinstance(item, str) else None
+
+
+class ToolCallRecordClient:
+    """Platform-authoritative tool call records for one message."""
+
+    MAX_PAGE_SIZE = 1000
+
+    def __init__(self, rest: RestClient) -> None:
+        self._rest = rest
+
+    async def list(
+        self,
+        flow_id: str,
+        session_id: str,
+        message_id: str,
+        *,
+        run_id: str | None = None,
+        tool_type: str | None = None,
+        via_client: bool | None = None,
+        order_by: str | None = None,
+        offset: int = 0,
+        limit: int = 100,
+    ) -> JsonObject:
+        if offset < 0:
+            raise ValueError("offset must be >= 0")
+        if not 1 <= limit <= self.MAX_PAGE_SIZE:
+            raise ValueError(f"limit must be within 1..{self.MAX_PAGE_SIZE}")
+        params: dict[str, object] = {"offset": offset, "limit": limit}
+        if run_id is not None:
+            params["run_id"] = run_id
+        if tool_type is not None:
+            params["tool_type"] = tool_type
+        if via_client is not None:
+            params["via_client"] = via_client
+        if order_by is not None:
+            params["order_by"] = order_by
+        return _object(
+            await self._rest.get(self._base_path(flow_id, session_id, message_id), params=params),
+            "Tool call record list",
+        )
+
+    async def by_call_id(
+        self,
+        flow_id: str,
+        session_id: str,
+        message_id: str,
+        run_id: str | None,
+        *,
+        via_client: bool = True,
+    ) -> dict[str, ToolCallRecord]:
+        records: dict[str, ToolCallRecord] = {}
+        offset = 0
+        while True:
+            page = await self.list(
+                flow_id,
+                session_id,
+                message_id,
+                run_id=run_id,
+                via_client=via_client,
+                order_by="created_at asc",
+                offset=offset,
+                limit=self.MAX_PAGE_SIZE,
+            )
+            data = page.get("data")
+            items = data if isinstance(data, list) else []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                record = ToolCallRecord.from_json(item)
+                if record.call_id is not None and record.call_id not in records:
+                    records[record.call_id] = record
+            offset += len(items)
+            total = page.get("total")
+            if not items or offset >= (total if isinstance(total, int) else 0):
+                return records
+
+    @staticmethod
+    def _base_path(flow_id: str, session_id: str, message_id: str) -> str:
+        return (
+            f"/api/v1/agents/flows/{path_segment(flow_id)}"
+            f"/sessions/{path_segment(session_id)}"
+            f"/messages/{path_segment(message_id)}/tool-calls"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class Delivery:
+    """Notification delivery payload as built by the platform; full record in ``raw``."""
+
+    notification_id: str | None
+    delivery_id: str | None
+    sender_principal_id: str | None
+    target_principal_id: str | None
+    intent: str | None
+    channel_hint: str | None
+    correlation_id: str | None
+    dedup_key: str | None
+    payload: JsonValue | None
+    category: str | None
+    level: str | None
+    title: str | None
+    content: JsonValue | None
+    created_at: str | None
+    expires_at: str | None
+    metadata: JsonValue | None
+    delivery_status: str | None
+    attempt_count: int | None
+    ack_at: str | None
+    read_at: str | None
+    ack_kind: str | None
+    play_at: str | None
+    raw: JsonObject
+
+    @property
+    def acknowledged(self) -> bool:
+        return self.ack_at is not None
+
+    @property
+    def read(self) -> bool:
+        return self.read_at is not None
+
+    @classmethod
+    def from_json(cls, value: JsonObject) -> Delivery:
+        nested = value.get("delivery")
+        delivery = nested if isinstance(nested, dict) else {}
+        attempt_count = delivery.get("attempt_count")
+        return cls(
+            notification_id=_record_text(value, "notification_id"),
+            delivery_id=_record_text(value, "delivery_id"),
+            sender_principal_id=_record_text(value, "sender_principal_id"),
+            target_principal_id=_record_text(value, "target_principal_id"),
+            intent=_record_text(value, "intent"),
+            channel_hint=_record_text(value, "channel_hint"),
+            correlation_id=_record_text(value, "correlation_id"),
+            dedup_key=_record_text(value, "dedup_key"),
+            payload=value.get("payload"),
+            category=_record_text(value, "category"),
+            level=_record_text(value, "level"),
+            title=_record_text(value, "title"),
+            content=value.get("content"),
+            created_at=_record_text(value, "created_at"),
+            expires_at=_record_text(value, "expires_at"),
+            metadata=value.get("metadata"),
+            delivery_status=_record_text(delivery, "status"),
+            attempt_count=(
+                attempt_count
+                if isinstance(attempt_count, int) and not isinstance(attempt_count, bool)
+                else None
+            ),
+            ack_at=_record_text(delivery, "ack_at"),
+            read_at=_record_text(delivery, "read_at"),
+            ack_kind=_record_text(delivery, "ack_kind"),
+            play_at=_record_text(delivery, "play_at"),
+            raw=value,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class NotificationReadResult:
+    notification_id: str
+    read_at: str | None
+
+
+class NotificationClient:
+    """Notification REST fallback for restart unread pull."""
+
+    _BASE = "/api/v1/agents/client/notifications"
+
+    def __init__(self, rest: RestClient) -> None:
+        self._rest = rest
+
+    async def recent(self, limit: int = 100) -> list[Delivery]:
+        if not 1 <= limit <= 100:
+            raise ValueError("limit must be within 1..100")
+        response = _object(
+            await self._rest.get(f"{self._BASE}/recent", params={"limit": limit}),
+            "Notification recent list",
+        )
+        items = response.get("notifications")
+        if not isinstance(items, list):
+            return []
+        return [Delivery.from_json(item) for item in items if isinstance(item, dict)]
+
+    async def mark_read(self, notification_id: str) -> NotificationReadResult:
+        """Mark read by notification_id (not delivery_id); 404 when missing or expired."""
+        if not notification_id.strip():
+            raise ValueError("notification_id is required")
+        response = _object(
+            await self._rest.post(f"{self._BASE}/{path_segment(notification_id)}/read"),
+            "Notification mark read",
+        )
+        return NotificationReadResult(
+            notification_id=_record_text(response, "notification_id") or notification_id,
+            read_at=_record_text(response, "read_at"),
+        )
+
+
 class McpServerClient:
     _BASE = "/api/v1/agents/mcp/servers"
 

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -11,6 +13,8 @@ from ..collaboration import TaskCancel, TaskDispatch
 from ..errors import ConfigurationError, ReportConflictError, redact
 from ..transport import CollaborationTaskClient, JsonObject, JsonValue, RestClient, ScheduleClient
 from .auth import WorkerAuth
+
+log = logging.getLogger(__name__)
 
 
 class TaskExecutionState(StrEnum):
@@ -33,6 +37,8 @@ class TaskControl(Protocol):
     async def resume(self) -> None: ...
 
     async def cancel(self) -> None: ...
+
+    def invalidate(self) -> None: ...
 
 
 ProgressReporter = Callable[[JsonValue], Awaitable[None]]
@@ -104,6 +110,9 @@ class TaskExecutor:
         self._reporter = reporter
         self._registry_capacity = registry_capacity
         self._executions: dict[str, _Execution] = {}
+        # Cancels may arrive before the dispatch is registered; remember them so
+        # prepare() can refuse to start, mirroring the platform cancel registry.
+        self._pending_cancels: OrderedDict[str, TaskCancel] = OrderedDict()
 
     def prepare(self, task: TaskDispatch) -> TaskReservation:
         key = _task_key(task)
@@ -111,17 +120,47 @@ class TaskExecutor:
         current = self._executions.get(key)
         if current is not None and not (current.terminal and task.version > current.task.version):
             return TaskReservation(current, False)
-        if len(self._executions) >= self._registry_capacity:
+        if len(self._executions) >= self._registry_capacity and key not in self._executions:
             return TaskReservation(_Execution(key, task), False)
         execution = _Execution(key, task)
         self._executions[key] = execution
+        self._apply_pending_cancel(execution)
         return TaskReservation(execution, True)
 
-    def attach(self, reservation: TaskReservation, runner: asyncio.Task[None]) -> None:
+    def _apply_pending_cancel(self, execution: _Execution) -> None:
+        pending = self._pending_cancels.pop(execution.key, None)
+        if pending is None:
+            return
+        if (
+            pending.version > 0
+            and execution.task.version > 0
+            and pending.version < execution.task.version
+        ):
+            return
+        if pending.version > execution.task.version:
+            execution.task = replace(execution.task, version=pending.version)
+        execution.cancel_requested = True
+        execution.cancel_request_id = pending.cancel_request_id
+
+    def _put_pending_cancel(self, key: str, cancel: TaskCancel) -> None:
+        self._pending_cancels[key] = cancel
+        while len(self._pending_cancels) > self._registry_capacity:
+            oldest_key, _ = self._pending_cancels.popitem(last=False)
+            log.warning(
+                "Pending cancel registry exceeded capacity %s; evicting oldest cancel for %s "
+                "which may now start unchecked",
+                self._registry_capacity,
+                oldest_key,
+            )
+
+    async def attach(self, reservation: TaskReservation, runner: asyncio.Task[None]) -> None:
         execution = reservation.execution
+        handler_started = execution.handler_started
         execution.runner = runner
         if execution.cancel_requested:
             runner.cancel()
+            if not handler_started:
+                await self._complete_cancellation(execution)
 
     def reject(self, reservation: TaskReservation) -> None:
         if reservation.accepted:
@@ -151,6 +190,10 @@ class TaskExecutor:
                 return await self._complete_cancellation(execution)
             execution.state = TaskExecutionState.REPORT_UNKNOWN
             return execution.state
+        # A cancel may land during the running-report REST window, before the handler
+        # registers its control; never start the handler for an already-cancelled task.
+        if execution.cancel_requested:
+            return await self._complete_cancellation(execution)
         try:
             result = await self._handler.execute(
                 execution.task,
@@ -180,55 +223,93 @@ class TaskExecutor:
             await self.execute(reservation)
 
         runner = asyncio.create_task(run())
-        self.attach(reservation, runner)
-        await runner
+        await self.attach(reservation, runner)
+        try:
+            await runner
+        except asyncio.CancelledError:
+            if not runner.cancelled() or not execution.cancel_requested:
+                raise
         return _execution_result(execution)
 
     def state_of(self, task: TaskDispatch) -> TaskExecutionState | None:
         execution = self._executions.get(_task_key(task))
         return execution.state if execution is not None else None
 
-    def register_control(self, task: TaskDispatch, control: TaskControl) -> None:
+    async def register_control(self, task: TaskDispatch, control: TaskControl) -> None:
         execution = self._executions.get(_task_key(task))
-        if execution is None or execution.task is not task or execution.terminal:
+        if execution is None or execution.task is not task:
+            control.invalidate()
             return
-        execution.control = control
+        async with execution.lock:
+            if execution.terminal:
+                control.invalidate()
+                return
+            previous = execution.control
+            execution.control = control
+            if previous is not None and previous is not control:
+                previous.invalidate()
+            cancel = execution.cancel_requested
+            pause = execution.pause_requested
+        try:
+            if cancel:
+                await control.cancel()
+            elif pause:
+                await control.pause()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            execution.state = TaskExecutionState.REPORT_UNKNOWN
 
     def unregister_control(self, task: TaskDispatch, control: TaskControl) -> None:
         execution = self._executions.get(_task_key(task))
         if execution is not None and execution.control is control:
             execution.control = None
+        control.invalidate()
 
     async def cancel(self, cancel: TaskCancel) -> bool:
         if not cancel.task_id.strip():
             return False
-        execution = self._executions.get(f"task:{cancel.task_id}")
+        key = f"task:{cancel.task_id}"
+        execution = self._executions.get(key)
         if execution is None:
-            return False
-        if (
-            cancel.version > 0
-            and execution.task.version > 0
-            and cancel.version < execution.task.version
-        ):
-            return False
-        if cancel.cancel_request_id and cancel.cancel_request_id == execution.cancel_request_id:
-            return True
-        if execution.state is TaskExecutionState.CANCELLED:
-            return True
-        if execution.terminal:
-            return False
-        if cancel.version > execution.task.version:
-            execution.task = replace(execution.task, version=cancel.version)
-        execution.cancel_requested = True
-        execution.cancel_request_id = cancel.cancel_request_id
-        if execution.runner is not None:
-            execution.runner.cancel()
-        if execution.control is not None:
-            try:
-                await execution.control.cancel()
-            except Exception:
-                execution.state = TaskExecutionState.REPORT_UNKNOWN
+            self._put_pending_cancel(key, cancel)
+            execution = self._executions.get(key)
+            if execution is None:
                 return True
+        self._pending_cancels.pop(key, None)
+        async with execution.lock:
+            if (
+                cancel.version > 0
+                and execution.task.version > 0
+                and cancel.version < execution.task.version
+            ):
+                return False
+            if cancel.cancel_request_id and cancel.cancel_request_id == execution.cancel_request_id:
+                return True
+            if execution.state is TaskExecutionState.CANCELLED:
+                return True
+            if cancel.version > execution.task.version:
+                execution.task = replace(execution.task, version=cancel.version)
+            if execution.terminal:
+                return False
+            execution.cancel_requested = True
+            execution.cancel_request_id = cancel.cancel_request_id
+        if not execution.handler_started:
+            if execution.runner is not None:
+                execution.runner.cancel()
+            await self._complete_cancellation(execution)
+            return True
+        try:
+            if execution.control is not None:
+                await execution.control.cancel()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            execution.state = TaskExecutionState.REPORT_UNKNOWN
+            return True
+        finally:
+            if execution.runner is not None:
+                execution.runner.cancel()
         await self._complete_cancellation(execution)
         return True
 

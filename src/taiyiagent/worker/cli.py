@@ -75,6 +75,8 @@ def build_worker(config: WorkerConfig, secrets: Mapping[str, str]) -> DigitalWor
         connect_timeout=config.execution.connect_timeout,
         drain_timeout=config.execution.drain_timeout,
         request_timeout=config.execution.request_timeout,
+        stream_idle_timeout=config.execution.stream_idle_timeout,
+        tool_execution_timeout=config.execution.tool_execution_timeout,
         enable_builtin_tools=config.tools.builtin_tools,
         allowed_shell_commands=config.tools.allowed_shell_commands,
         enable_media_tools=config.tools.media,

@@ -88,6 +88,38 @@ class ReleasePush:
     payload: JsonObject
 
 
+@dataclass(frozen=True, slots=True)
+class ResumeRequest:
+    """agent_loop.resume_requested payload; notification/checkpoint fields are required."""
+
+    notification_id: str
+    checkpoint_id: str
+    checkpoint_version: int
+    session_id: str
+    run_id: str
+    flow_id: str
+    resume_stage: str
+    reason: str
+    expires_at: str | None
+    payload: JsonObject
+
+    @classmethod
+    def from_payload(cls, payload: JsonObject) -> ResumeRequest:
+        expires_at = _text(payload, "expires_at")
+        return cls(
+            notification_id=_text(payload, "notification_id"),
+            checkpoint_id=_text(payload, "checkpoint_id"),
+            checkpoint_version=_integer(payload.get("checkpoint_version")),
+            session_id=_text(payload, "session_id"),
+            run_id=_text(payload, "run_id"),
+            flow_id=_text(payload, "flow_id"),
+            resume_stage=_text(payload, "resume_stage"),
+            reason=_text(payload, "reason"),
+            expires_at=expires_at or None,
+            payload=payload,
+        )
+
+
 def _text(payload: JsonObject, field: str) -> str:
     value = payload.get(field)
     return value if isinstance(value, str) else ""

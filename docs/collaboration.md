@@ -37,6 +37,10 @@ finally:
 | `on_release` | release push |
 | `on_connection_ready` | 连接 ready |
 | `on_kicked` | 被平台踢出 |
+| `on_notification` | 平台通知投递（`notification.deliver` / `notification.recent`） |
+| `on_resume_requested` | 平台驱动的 checkpoint 恢复请求（`agent_loop.resume_requested`） |
+| `on_checkpoint_state` | checkpoint 版本状态观察 |
+| `on_origin_available` | 源执行可用观察 |
 
 协同封套为 `{type, event, payload}`，握手传 client/device/instance 信息并等待 `connection.ready`，没有额外 register 首帧。
 
@@ -50,6 +54,32 @@ finally:
 - 平台不可达或状态未知时保持不确定，不猜测成功或失败。
 
 大多数常驻数字员工应直接使用 [DigitalWorker](digital-worker.md)，而不是自行重组任务状态机。
+
+## 通知（notification.v1）
+
+入站 `notification.deliver` 按 `delivery_id` 去重（有界 LRU 1000），分发后无条件回 `notification.ack`；`delivery_id` 缺失或空白的投递丢弃并告警。`notification.recent` 回放只对 `delivery.ack_at` 为空的条目补 ack。handler 异常不会释放去重认领，避免重复分发。
+
+出站：
+
+```python
+await collaboration.mark_notification_read(delivery_id)  # WS 用 delivery_id
+await collaboration.fetch_recent_notifications(limit=50, cursor=None)  # limit 1–100
+```
+
+REST 兜底走 `agent.notifications`（`NotificationClient`）：`recent(limit)` 与 `mark_read(notification_id)`。**REST 已读用 notification_id，WS 已读用 delivery_id**，两者不可混用。REST 兜底由调用方按需发起，SDK 不自动切换。
+
+## 平台驱动恢复（agent_loop.resume.v1）
+
+`agent_loop.resume_requested` 要求 `notification_id`、`checkpoint_id` 非空且 `checkpoint_version` 为正整数，否则丢弃。入站按 notification 原子认领（LRU 1000），依次判定：
+
+- `expires_at` 已过期 → `ignored_expired`；
+- 版本低于已知 checkpoint 版本 → `ignored_stale`（相等放行）；
+- 未注册 handler → `ignored_unsupported`；
+- handler 异常 → 移除认领并记录错误，平台重投不被吞。
+
+回执经 `send_resume_notification_ack(notification_id, checkpoint_id, checkpoint_version, result)` 发送；`accepted` 由 Worker 在首个流事件后回执（见 [DigitalWorker](digital-worker.md)）。`checkpoint_state` 合并最大版本并触发观察回调；`origin_available` 纯透传观察。
+
+`agent_loop.persistence_activate` / `persistence_active` / `agent_loop.event` 属 CLI 隧道事件族，插件显式忽略（debug 日志），不进入任务或恢复链路。Worker 角色握手声明 `notification.v1,task.remote_task.v1,task.dialogue_subtask.v1,agent_loop.resume.v1`。
 
 ## 定时任务
 

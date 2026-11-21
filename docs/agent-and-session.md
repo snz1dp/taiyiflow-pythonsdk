@@ -39,10 +39,14 @@ agent = TaiyiAgent(
 | `max_sessions` | 100 | 本地会话上限 |
 | `event_queue_size` | 256 | 单会话有界事件队列容量 |
 | `stream_protocol` | `AUTO` | `AUTO`、`SSE` 或 `WEBSOCKET` |
+| `stream_idle_timeout` | 1200 秒 | 流空闲看门狗；0 关闭空闲检查 |
+| `tool_execution_timeout` | 自动推导 | 工具执行期；仅在大于推导值时生效 |
 | `stream_hooks` | 空 | 全局流 Hook 列表 |
 | `session_hooks` | 空 | 全局会话生命周期 Hook 列表 |
 
 AUTO 读取服务端 `stream_protocol`。WebSocket 建连失败可以回退 SSE；已建立执行不会在活跃流中盲目切换协议并重复启动。
+
+流空闲看门狗按 Java SDK 语义推导工具执行期：`max(31 分钟, 已注册工具最大时长 + 60 秒)`，无注册时长时为 31 分钟。任一入站事件（含心跳）都会重置计时；工具事件分发期间改用工具执行期，结束后回到空闲期。`register_tool(..., max_execution_time=...)` 声明工具时长：媒体理解工具默认文档/图片 29 分钟、音视频 59 分钟，`run_subtask` 默认 1 小时。超时会话进入可恢复错误：`MANUAL` 置为 `ERROR`，`AUTO` 走正常恢复链路。
 
 ### 权限与工具
 
@@ -148,6 +152,8 @@ async for event in stream:
 | `interrupt()` | 只取消本地执行和流资源 |
 | `recover_report(entry)` | 仅重交已保存的检查点结果，不重新执行工具 |
 
+`resume(checkpoint)` 允许 IDLE 会话接管平台检查点（跨实例恢复入口）；无 checkpoint 的 `resume()` 与 `attach()` 仍要求 PAUSED/DISCONNECTED/ERROR。取消、确认暂停与 interrupt 会置位本轮工具取消标记；在途工具的迟到结果按代次、取消标记与会话状态短路丢弃，不回传平台。取消标记在新建流（start/resume/restart）单点重置，工具上下文携带 `task_id=call_id`。
+
 ### 审批、状态与等待
 
 ```python
@@ -207,6 +213,8 @@ async with TaiyiAgent(...) as agent:
 | `mcp_servers` | 平台 MCP server 配置 |
 | `collaboration_tasks` / `schedules` | 协同任务与定时任务 |
 | `execution` | run 执行控制与可恢复 checkpoint |
+| `tool_call_records` | 平台工具调用记录查询（死信对账依据） |
+| `notifications` | 平台通知 REST 兜底：`recent(limit)`、`mark_read(notification_id)` |
 | `rest` | 底层异步 REST 客户端 |
 
 后端没有 Java `ScheduleClient.getRun()` 对应路由，Python SDK 不提供该伪能力。

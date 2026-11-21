@@ -20,6 +20,7 @@ from .hooks import PermissionHook, SessionHook, StreamHook, ToolExecutionHook, m
 from .models import (
     AgentLoopControlResult,
     ChatRequest,
+    EventType,
     RecoveryPolicy,
     ResumableCheckpoint,
     RunContext,
@@ -27,8 +28,15 @@ from .models import (
     StreamEvent,
     normalize_relation_sessions,
 )
-from .tools import CheckpointToolResultsAdapter, OutboxEntry, OutboxStatus, OutboxType
-from .tools.outbox import entry_id
+from .tools import (
+    CheckpointToolResultsAdapter,
+    OutboxEntry,
+    OutboxStatus,
+    OutboxType,
+    PlatformResultReconciler,
+    ReconcileVerdict,
+)
+from .tools.outbox import PreparedToolResults, entry_id
 
 if TYPE_CHECKING:
     from .agent import TaiyiAgent
@@ -152,6 +160,16 @@ class SessionStream(AsyncIterator[StreamEvent]):
         await self._session.interrupt()
 
 
+class _ToolCancellation:
+    __slots__ = ("cancelled",)
+
+    def __init__(self) -> None:
+        self.cancelled = False
+
+    def cancel(self) -> None:
+        self.cancelled = True
+
+
 class AgentSession:
     def __init__(
         self,
@@ -181,6 +199,7 @@ class AgentSession:
         self._active_resume_entry: OutboxEntry | None = None
         self._active_resume_persisted = False
         self._terminal_stream_error: Exception | None = None
+        self._tool_cancellation = _ToolCancellation()
 
     @property
     def session_id(self) -> str:
@@ -242,7 +261,11 @@ class AgentSession:
         return self._start_stream(request, SessionState.RESUMING, notify_start=False)
 
     async def resume(self, checkpoint: ResumableCheckpoint | None = None) -> SessionStream:
-        previous = self._require_recoverable_state()
+        previous = (
+            self._require_checkpoint_resume_state()
+            if checkpoint is not None
+            else self._require_recoverable_state()
+        )
         flow_id = await self._agent.resolve_flow_id()
         if checkpoint is None:
             if self._context.run_id is None and self._context.checkpoint_id is None:
@@ -290,15 +313,24 @@ class AgentSession:
                 (item for item in checkpoints if item.id == entry.checkpoint_id), None
             )
             if checkpoint is None:
+                verdict = await PlatformResultReconciler(
+                    self._agent.tool_call_records
+                ).classify_checkpoint_payload(entry.payload, flow_id, self.session_id, entry.run_id)
+                if verdict is not ReconcileVerdict.UNKNOWN:
+                    self._agent.outbox.delete(entry.id)
+                    self._state = SessionState.DONE
+                    return None
                 self._agent.outbox.mark_dead_letter(entry.id, "checkpoint-not-resumable")
                 raise RecoveryError(f"Checkpoint is not resumable: {entry.checkpoint_id}")
             adapter = CheckpointToolResultsAdapter(self._agent.outbox)
-            adapter.reconcile(entry, checkpoint, flow_id, self.session_id)
+            prepared = await adapter.reconcile_with_records(
+                entry, checkpoint, flow_id, self.session_id, self._agent.tool_call_records
+            )
             if self._agent.outbox.find(entry.id) is None:
                 self._state = SessionState.DONE
                 return None
             self._context.update_checkpoint(checkpoint, generation)
-            request = self._build_resume_request(checkpoint, flow_id)
+            request = self._build_resume_request(checkpoint, flow_id, prepared=prepared)
             return self._start_stream(
                 request, SessionState.RESUMING, notify_start=False, increment_generation=False
             )
@@ -368,11 +400,15 @@ class AgentSession:
                 self._state = previous
             raise
         if self._context.update_control(result, generation) and result.status == "paused":
+            # Unfinished calls are marked cancelled by the server at the pause checkpoint;
+            # in-flight tools must stop and their late results must not be reported.
+            self._tool_cancellation.cancel()
             self._stop_local(SessionState.PAUSED, "Paused")
             await self._notify_stream_close("Paused")
         return result
 
     async def cancel(self) -> AgentLoopControlResult:
+        self._tool_cancellation.cancel()
         current = self._state
         if current not in {
             SessionState.CONNECTING,
@@ -393,6 +429,7 @@ class AgentSession:
         return result
 
     async def interrupt(self) -> None:
+        self._tool_cancellation.cancel()
         if self._terminal_notified:
             return
         self._stop_local(SessionState.INTERRUPTED, "Execution interrupted")
@@ -450,6 +487,7 @@ class AgentSession:
             self._context.next_recovery_generation()
         self._context.last_request = request.model_copy(deep=True)
         self._state = state
+        self._tool_cancellation = _ToolCancellation()
         self._events = SessionEventQueue(self._agent.event_queue_size)
         self._terminal_notified = False
         self._terminal_stream_error = None
@@ -468,6 +506,18 @@ class AgentSession:
         if self._closed:
             raise SessionClosedError("Session has been closed")
         if self._state not in {
+            SessionState.PAUSED,
+            SessionState.DISCONNECTED,
+            SessionState.ERROR,
+        }:
+            raise SessionConflictError(f"Session cannot be recovered: {self._state.value}")
+        return self._state
+
+    def _require_checkpoint_resume_state(self) -> SessionState:
+        if self._closed:
+            raise SessionClosedError("Session has been closed")
+        if self._state not in {
+            SessionState.IDLE,
             SessionState.PAUSED,
             SessionState.DISCONNECTED,
             SessionState.ERROR,
@@ -501,22 +551,35 @@ class AgentSession:
                     if request.execution_mode == "attach":
                         await self._agent.tool_reporter.flush_now()
                         self._prune_acknowledged_results()
-                    events = await self._agent._open_stream(request)
-                    self._state = SessionState.STREAMING
-                    async for event in events:
-                        if self._stream is not stream or self._terminal_notified:
-                            return
-                        self._acknowledge_resume_submission()
-                        self._context.update(event)
-                        await self._notify_stream_event(event)
-                        server_closed = server_closed or event.is_close
-                        if event.is_error:
-                            self._terminal_stream_error = ProtocolError(
-                                f"Agent error: {event.error_message or 'Unknown error'}"
-                            )
-                        await self._events.put_event(event)
-                        await self._agent._dispatch_tool_event(self, event)
-
+                    watchdog = self._agent._new_stream_watchdog()
+                    async with asyncio.timeout(watchdog.initial_timeout()) as stream_timeout:
+                        events = await self._agent._open_stream(request)
+                        self._state = SessionState.STREAMING
+                        async for event in events:
+                            if self._stream is not stream or self._terminal_notified:
+                                return
+                            watchdog.activity(stream_timeout)
+                            self._acknowledge_resume_submission()
+                            self._context.update(event)
+                            await self._notify_stream_event(event)
+                            server_closed = server_closed or event.is_close
+                            if event.is_error:
+                                self._terminal_stream_error = ProtocolError(
+                                    f"Agent error: {event.error_message or 'Unknown error'}"
+                                )
+                            await self._events.put_event(event)
+                            is_tool = event.event in {
+                                EventType.CLIENT_TOOL,
+                                EventType.MCP_TOOL,
+                                EventType.BUILT_IN,
+                            }
+                            if is_tool:
+                                watchdog.tool_started(stream_timeout)
+                            try:
+                                await self._agent._dispatch_tool_event(self, event)
+                            finally:
+                                if is_tool:
+                                    watchdog.tool_finished(stream_timeout)
                     if self._stream is not stream or self._terminal_notified:
                         return
                     if self._terminal_stream_error is not None:
@@ -665,25 +728,36 @@ class AgentSession:
         request.subscription_id = str(uuid.uuid4())
         return request
 
-    def _build_resume_request(self, checkpoint: ResumableCheckpoint, flow_id: str) -> ChatRequest:
+    def _build_resume_request(
+        self,
+        checkpoint: ResumableCheckpoint,
+        flow_id: str,
+        *,
+        prepared: PreparedToolResults | None = None,
+    ) -> ChatRequest:
         request = self._recovery_request("resume")
         request.checkpoint_id = checkpoint.id
         request.checkpoint_version = checkpoint.version
-        adapter = CheckpointToolResultsAdapter(self._agent.outbox)
-        try:
-            prepared = adapter.prepare(
-                checkpoint, flow_id, self.session_id, self._pending_tool_results
-            )
+        if prepared is None:
+            adapter = CheckpointToolResultsAdapter(self._agent.outbox)
+            try:
+                prepared = adapter.prepare(
+                    checkpoint, flow_id, self.session_id, self._pending_tool_results
+                )
+                self._active_resume_persisted = True
+            except ReportConflictError:
+                self._active_resume_entry = None
+                raise
+            except Exception:
+                prepared = adapter.direct(
+                    checkpoint, flow_id, self.session_id, self._pending_tool_results
+                )
+                self._active_resume_persisted = False
+                log.error(
+                    "Unable to persist checkpoint tool results for session %s", self.session_id
+                )
+        else:
             self._active_resume_persisted = True
-        except ReportConflictError:
-            self._active_resume_entry = None
-            raise
-        except Exception:
-            prepared = adapter.direct(
-                checkpoint, flow_id, self.session_id, self._pending_tool_results
-            )
-            self._active_resume_persisted = False
-            log.error("Unable to persist checkpoint tool results for session %s", self.session_id)
         self._active_resume_entry = prepared.entry
         if prepared.has_results:
             request.tool_results = prepared.tool_results

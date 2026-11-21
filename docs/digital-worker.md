@@ -27,8 +27,10 @@ sequenceDiagram
 
 - 自定义 task handler 优先；默认任务路由到 Flow 会话，同 flow + session 串行。
 - `concurrency` 限制同时执行的操作数，超出并发的已接任务进入有界队列。
+- `execution.stream-idle-timeout`（默认 1200 秒，0 关闭空闲检查）与 `execution.tool-execution-timeout`（可选，仅大于推导值时生效）透传给每个 Flow 会话的流空闲看门狗；工具执行期按 `max(31 分钟, 注册工具最大时长 + 60 秒)` 推导，见 [Agent 与 Session](agent-and-session.md)。
 - 任务必须先成功回报 running 才执行。
-- 连接 ready 后先补传 Outbox 与死信对账，再上线接任务。
+- 取消契约：取消先于派单到达时进入有界 pending-cancel 登记（超容量驱逐最旧并告警），派单登记时应用；启动入口、running 回报成功后开流前、success 回报前三处复查取消标记；控制注册时同步重放已登记的取消/暂停，注册失效或终态时使控制失效。重复 cancel_request_id 幂等，版本回退拒绝，终态不再取消。
+- 平台驱动恢复：`agent_loop.resume_requested` 经 per-session 闸门串行处理；执行中回 `already_running`，无匹配检查点或 run 不符回 `ignored_stale`，Worker PAUSED/OFFLINE 回 `ignored_stopped`；`accepted` 仅在首个流事件后回执。恢复流由会话执行持有的后台任务消费，关闭时统一取消。
 - 重连只自动执行平台明确 pending 且未取消的任务；其他状态只对账，不重放。
 - 终态回报失败进入不确定状态，不通过重跑任务修复。
 - 任务、结果、产物、checkpoint 和记忆以平台为权威。
@@ -72,6 +74,8 @@ execution:
   connect-timeout: PT15S
   drain-timeout: PT30S
   request-timeout: PT30S
+  stream-idle-timeout: 1200
+  # tool-execution-timeout: PT40M
 recovery-policy: auto
 permission-policy: confirm
 approval:
@@ -182,4 +186,4 @@ persistentToken 使用 `/xeai/sso` 外部身份服务，该服务不在 `taiyifl
 
 ## 受控子任务
 
-`run_subtask` 仅支持等待完成。子任务 request mode 只能持平或降级，能力快照冻结，MCP 敏感配置不进入快照。创建响应丢失后按 idempotency key 或 child IDs 查询对账，不直接重建；取消或超时不会伪报成功。
+`run_subtask` 仅支持等待完成。子任务 request mode 只能持平或降级，能力快照冻结，MCP 敏感配置不进入快照。创建响应丢失后按 idempotency key 或 child IDs 查询对账，不直接重建；取消或超时不会伪报成功。每个子任务取消只发起一次（CAS 认领），平台取消响应中的版本号回写后再触发本地取消；取消失败只记录日志，平台保持权威。

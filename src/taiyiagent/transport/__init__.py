@@ -1,6 +1,7 @@
 from .capabilities import (
     CollaborationTaskClient,
     ConfigClient,
+    Delivery,
     FileClient,
     FlowMetadataClient,
     JsonObject,
@@ -8,10 +9,14 @@ from .capabilities import (
     McpServerClient,
     MemoryClient,
     ModelsClient,
+    NotificationClient,
+    NotificationReadResult,
     ScheduleClient,
     SessionClient,
     SessionGroupClient,
     SkillClient,
+    ToolCallRecord,
+    ToolCallRecordClient,
     UploadedFile,
 )
 from .config import FlowMetadata, ServiceConfig
@@ -32,6 +37,7 @@ from .websocket import StreamConnectionError, WebSocketStreamClient
 __all__ = [
     "CollaborationTaskClient",
     "ConfigClient",
+    "Delivery",
     "ExecutionController",
     "FileClient",
     "FlowMetadata",
@@ -47,6 +53,8 @@ __all__ = [
     "McpServerClient",
     "MemoryClient",
     "ModelsClient",
+    "NotificationClient",
+    "NotificationReadResult",
     "RestClient",
     "ScheduleClient",
     "ServiceConfig",
@@ -57,6 +65,8 @@ __all__ = [
     "StreamConnectionError",
     "StreamProtocolResolver",
     "SubmissionUnknownError",
+    "ToolCallRecord",
+    "ToolCallRecordClient",
     "UploadedFile",
     "WebSocketStreamClient",
     "append_query",

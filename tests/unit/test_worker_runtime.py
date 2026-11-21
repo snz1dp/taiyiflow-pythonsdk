@@ -97,6 +97,7 @@ class FakeCollaboration:
         self.snapshot_handler: object = None
         self.ready_handler: object = None
         self.kicked_handler: object = None
+        self.resume_handler: object = None
         self.closed = False
 
     def on_task_dispatch(self, handler: object) -> FakeCollaboration:
@@ -117,6 +118,10 @@ class FakeCollaboration:
 
     def on_kicked(self, handler: object) -> FakeCollaboration:
         self.kicked_handler = handler
+        return self
+
+    def on_resume_requested(self, handler: object) -> FakeCollaboration:
+        self.resume_handler = handler
         return self
 
     async def start(self) -> None:
@@ -182,7 +187,7 @@ async def test_cancellation_is_idempotent_and_reports_cancelled() -> None:
     executor = TaskExecutor(handler, reporter)
     reservation = executor.prepare(task())
     runner = asyncio.create_task(executor.execute(reservation))
-    executor.attach(reservation, runner)
+    await executor.attach(reservation, runner)
     await handler.started.wait()
     cancel = TaskCancel(
         task_id="task-1",
@@ -278,7 +283,7 @@ async def test_queued_task_cancellation_never_starts_handler() -> None:
     reservation = executor.prepare(task())
     assert reservation is not None
     runner = asyncio.create_task(executor.execute(reservation))
-    executor.attach(reservation, runner)
+    await executor.attach(reservation, runner)
 
     cancel = TaskCancel(
         task_id="task-1",
@@ -331,7 +336,7 @@ async def test_default_session_handler_serializes_same_flow_and_session() -> Non
     session.state = SessionState.DONE
 
     class FakeAgent:
-        def session(self, session_id: str | None = None) -> FakeSession:
+        def session(self, session_id: str | None = None, **hooks: object) -> FakeSession:
             return session
 
         async def aclose(self) -> None:

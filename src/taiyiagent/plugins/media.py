@@ -231,33 +231,41 @@ class MediaUnderstandingPlugin:
             "input_type": {"type": "string"},
             "working_directory": {"type": "string"},
         }
+        image_timeout = max(plugin.synchronous_timeout, plugin.image_poll_options.overall_timeout)
+        media_timeout = max(
+            plugin.synchronous_timeout, plugin.audio_video_poll_options.overall_timeout
+        )
         definitions = (
             (
                 "document_unstructured",
                 "Upload documents to the server document flow.",
                 "document_understanding",
                 plugin.document,
+                plugin.synchronous_timeout,
             ),
             (
                 "image_understanding",
                 "Upload images to the server image understanding flow.",
                 "image_understanding",
                 plugin.image,
+                image_timeout,
             ),
             (
                 "audio_understanding",
                 "Upload audio to the server audio understanding flow.",
                 "audio_understanding",
                 plugin.audio,
+                media_timeout,
             ),
             (
                 "video_understanding",
                 "Upload video to the server video understanding flow.",
                 "video_understanding",
                 plugin.video,
+                media_timeout,
             ),
         )
-        for name, description, feature, handler in definitions:
+        for name, description, feature, handler, duration in definitions:
             properties = dict(common)
             if name == "document_unstructured":
                 properties["output_type"] = {"type": "string"}
@@ -265,6 +273,7 @@ class MediaUnderstandingPlugin:
                 name,
                 handler,
                 definition=tool_definition(name, description, properties, feature=feature),
+                max_execution_time=duration,
             )
         manager.register_closeable(plugin)
         return plugin

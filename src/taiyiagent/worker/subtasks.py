@@ -3,15 +3,18 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import logging
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Protocol, TypeAlias
 
 from ..errors import redact
 from ..models import ChatRequest, ToolCall
 from ..plugins import PluginManager, ToolExecutionContext
 from ..transport import CollaborationTaskClient, RestClient
+
+log = logging.getLogger(__name__)
 
 JsonObject: TypeAlias = dict[str, Any]
 SubtaskDispatcher: TypeAlias = Callable[["SubtaskTask"], Awaitable[JsonObject]]
@@ -160,6 +163,12 @@ class _SubtaskSpec:
     child_run_id: str
 
 
+@dataclass(slots=True)
+class _CreatedTask:
+    task: SubtaskTask
+    cancel_requested: bool = False
+
+
 class SubtaskOrchestrator:
     def __init__(
         self,
@@ -186,7 +195,7 @@ class SubtaskOrchestrator:
         self.max_parallelism = min(max_parallelism, max_tasks)
         self.timeout = timeout
         self.poll_interval = poll_interval
-        plugins.register("run_subtask", self.execute)
+        plugins.register("run_subtask", self.execute, max_execution_time=self.timeout)
 
     async def execute(self, context: ToolExecutionContext, call: ToolCall) -> JsonObject:
         try:
@@ -196,7 +205,7 @@ class SubtaskOrchestrator:
         except ValueError as exc:
             return {"results": [], "count": 0, "successful": 0, "error": str(exc)}
         semaphore = asyncio.Semaphore(parallelism)
-        created: list[SubtaskTask] = []
+        created: list[_CreatedTask] = []
         runners = [
             asyncio.create_task(self._run_one(context, call, spec, created, semaphore))
             for spec in specs
@@ -291,7 +300,7 @@ class SubtaskOrchestrator:
         context: ToolExecutionContext,
         call: ToolCall,
         spec: _SubtaskSpec,
-        created: list[SubtaskTask],
+        created: list[_CreatedTask],
         semaphore: asyncio.Semaphore,
     ) -> JsonObject:
         async with semaphore:
@@ -324,25 +333,29 @@ class SubtaskOrchestrator:
                 }
             )
             task = SubtaskTask.from_platform(local_payload)
-            created.append(task)
+            holder = _CreatedTask(task)
+            created.append(holder)
             try:
                 async with asyncio.timeout(spec.timeout):
                     if self._is_local(spec):
                         if self.dispatcher is None:
                             raise ValueError("No local subtask executor is configured")
-                        result = await self.dispatcher(task)
+                        result = await self.dispatcher(holder.task)
                     else:
-                        result = await self._await_remote(task)
+                        result = await self._await_remote(holder.task)
             except TimeoutError:
-                await self._cancel(task)
+                await self._cancel(holder)
                 return _failure(
-                    spec.index, "timeout", "Subtask did not finish before its deadline", task=task
+                    spec.index,
+                    "timeout",
+                    "Subtask did not finish before its deadline",
+                    task=holder.task,
                 )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                await self._cancel(task)
-                return _failure(spec.index, "failed", redact(exc), task=task)
+                await self._cancel(holder)
+                return _failure(spec.index, "failed", redact(exc), task=holder.task)
             result.setdefault("index", spec.index)
             result.setdefault("task_id", task.task_id)
             return result
@@ -441,25 +454,39 @@ class SubtaskOrchestrator:
     async def _stop(
         self,
         runners: list[asyncio.Task[JsonObject]],
-        created: list[SubtaskTask],
+        created: list[_CreatedTask],
     ) -> None:
         for runner in runners:
             runner.cancel()
         await asyncio.gather(*runners, return_exceptions=True)
         if created:
-            await asyncio.gather(*(self._cancel(task) for task in created), return_exceptions=True)
+            await asyncio.gather(*(self._cancel(item) for item in created), return_exceptions=True)
 
-    async def _cancel(self, task: SubtaskTask) -> None:
-        operations: list[Awaitable[Any]] = [
-            self._tasks.cancel(
+    async def _cancel(self, created: _CreatedTask) -> None:
+        if created.cancel_requested:
+            return
+        created.cancel_requested = True
+        task = created.task
+        try:
+            response = await self._tasks.cancel(
                 task.task_id,
                 uuid.uuid4().hex,
                 expected_version=task.version or None,
             )
-        ]
+        except Exception:
+            # The platform remains authoritative; a failed cancellation is not reported
+            # as successful.
+            log.debug("Subtask platform cancellation failed for %s", task.task_id, exc_info=True)
+        else:
+            if isinstance(response, Mapping):
+                version = response.get("version")
+                if isinstance(version, int) and not isinstance(version, bool):
+                    created.task = replace(task, version=version)
         if self.canceller is not None:
-            operations.append(self.canceller(task))
-        await asyncio.gather(*operations, return_exceptions=True)
+            try:
+                await self.canceller(created.task)
+            except Exception:
+                log.debug("Subtask local cancellation failed for %s", task.task_id, exc_info=True)
 
 
 def _task_list(response: Any) -> list[JsonObject]:

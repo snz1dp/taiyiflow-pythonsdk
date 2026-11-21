@@ -4,7 +4,7 @@ from .client import (
     WORKER_CAPABILITIES,
     CollaborationPlugin,
 )
-from .models import ReleasePush, TaskCancel, TaskDispatch
+from .models import ReleasePush, ResumeRequest, TaskCancel, TaskDispatch
 from .schedule import SchedulePlugin
 
 __all__ = [
@@ -13,6 +13,7 @@ __all__ = [
     "WORKER_CAPABILITIES",
     "CollaborationPlugin",
     "ReleasePush",
+    "ResumeRequest",
     "SchedulePlugin",
     "TaskCancel",
     "TaskDispatch",

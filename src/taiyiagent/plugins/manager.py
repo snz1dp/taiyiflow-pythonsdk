@@ -67,6 +67,7 @@ class PluginManager:
     def __init__(self) -> None:
         self._handlers: dict[str, ToolHandler] = {}
         self._definitions: dict[str, ToolDefinition] = {}
+        self._tool_timeouts: dict[str, float] = {}
         self._closeables: list[CloseablePlugin] = []
         self._session_cleanups: list[SessionCleanup] = []
 
@@ -76,16 +77,26 @@ class PluginManager:
         handler: ToolHandler,
         *,
         definition: ToolDefinition | None = None,
+        max_execution_time: float | None = None,
     ) -> None:
         if not tool_name.strip():
             raise ValueError("tool_name is required")
         if definition is not None and definition.name != tool_name:
             raise ValueError("Tool definition name must match tool_name")
+        if max_execution_time is not None and max_execution_time <= 0:
+            raise ValueError("max_execution_time must be positive")
         self._handlers[tool_name] = handler
         if definition is None:
             self._definitions.pop(tool_name, None)
         else:
             self._definitions[tool_name] = definition
+        if max_execution_time is None:
+            self._tool_timeouts.pop(tool_name, None)
+        else:
+            self._tool_timeouts[tool_name] = max_execution_time
+
+    def max_tool_execution_time(self) -> float | None:
+        return max(self._tool_timeouts.values(), default=None)
 
     def get_definition(self, tool_name: str) -> ToolDefinition | None:
         return self._definitions.get(tool_name)
@@ -150,6 +161,7 @@ class PluginManager:
     def unregister(self, tool_name: str) -> None:
         self._handlers.pop(tool_name, None)
         self._definitions.pop(tool_name, None)
+        self._tool_timeouts.pop(tool_name, None)
 
     def has_handler(self, tool_name: str) -> bool:
         return tool_name in self._handlers

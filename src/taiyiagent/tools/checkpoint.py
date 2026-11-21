@@ -5,6 +5,7 @@ from typing import Any
 
 from ..errors import ApiError, ReportConflictError
 from ..models import ResumableCheckpoint
+from ..transport import ToolCallRecordClient
 from .outbox import (
     InMemoryReportOutbox,
     OutboxEntry,
@@ -16,6 +17,7 @@ from .outbox import (
     entry_id,
     new_submission_id,
 )
+from .reconciler import PlatformResultReconciler, ReconcileVerdict
 
 
 class CheckpointToolResultsAdapter:
@@ -77,6 +79,58 @@ class CheckpointToolResultsAdapter:
         flow_id: str,
         session_id: str,
     ) -> PreparedToolResults:
+        short_circuit = self._base_checks(entry, checkpoint, flow_id, session_id)
+        if short_circuit is not None:
+            return short_circuit
+        outstanding = self._outstanding(checkpoint)
+        for result in entry.payload:
+            if not isinstance(result, dict) or result.get("call_id") not in outstanding:
+                self._conflict(entry, "call-not-waiting-or-uncertain")
+        return PreparedToolResults(entry, canonical(entry.payload), True)
+
+    async def reconcile_with_records(
+        self,
+        entry: OutboxEntry,
+        checkpoint: ResumableCheckpoint,
+        flow_id: str,
+        session_id: str,
+        records: ToolCallRecordClient,
+    ) -> PreparedToolResults:
+        short_circuit = self._base_checks(entry, checkpoint, flow_id, session_id)
+        if short_circuit is not None:
+            return short_circuit
+        outstanding = self._outstanding(checkpoint)
+        not_waiting = {
+            result.get("call_id")
+            for result in entry.payload
+            if isinstance(result, dict) and result.get("call_id") not in outstanding
+        }
+        if not_waiting:
+            call_ids = {call_id for call_id in not_waiting if isinstance(call_id, str)}
+            if len(call_ids) != len(not_waiting):
+                self._conflict(entry, "call-not-waiting-or-uncertain")
+            verdict = await PlatformResultReconciler(records).classify_checkpoint_calls(
+                entry.payload, flow_id, session_id, checkpoint.run_id, call_ids
+            )
+            if verdict is ReconcileVerdict.UNKNOWN:
+                self._conflict(entry, "call-not-waiting-or-uncertain")
+            if not outstanding:
+                self._outbox.delete(entry.id)
+                return PreparedToolResults(None, [], True)
+        replay = [
+            result
+            for result in entry.payload
+            if isinstance(result, dict) and result.get("call_id") in outstanding
+        ]
+        return PreparedToolResults(entry, canonical(replay), True)
+
+    def _base_checks(
+        self,
+        entry: OutboxEntry,
+        checkpoint: ResumableCheckpoint,
+        flow_id: str,
+        session_id: str,
+    ) -> PreparedToolResults | None:
         if (
             entry.flow_id != flow_id
             or entry.session_id != session_id
@@ -93,11 +147,7 @@ class CheckpointToolResultsAdapter:
             self._conflict(entry, "checkpoint-version-conflict")
         if checkpoint.status in {"cancelled", "expired"}:
             self._conflict(entry, "checkpoint-archive-requires-reconciliation")
-        outstanding = self._outstanding(checkpoint)
-        for result in entry.payload:
-            if not isinstance(result, dict) or result.get("call_id") not in outstanding:
-                self._conflict(entry, "call-not-waiting-or-uncertain")
-        return PreparedToolResults(entry, canonical(entry.payload), True)
+        return None
 
     def accepted(self, entry: OutboxEntry | None) -> None:
         if entry is None:

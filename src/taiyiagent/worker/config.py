@@ -132,6 +132,8 @@ class WorkerExecutionConfig:
     connect_timeout: float = 15.0
     drain_timeout: float = 30.0
     request_timeout: float = 30.0
+    stream_idle_timeout: float = 1200.0
+    tool_execution_timeout: float | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -139,6 +141,10 @@ class WorkerExecutionConfig:
             or min(self.connect_timeout, self.drain_timeout, self.request_timeout) <= 0
         ):
             raise ConfigurationError("Worker concurrency and timeouts must be positive")
+        if self.stream_idle_timeout < 0:
+            raise ConfigurationError("execution.stream-idle-timeout must be non-negative")
+        if self.tool_execution_timeout is not None and self.tool_execution_timeout <= 0:
+            raise ConfigurationError("execution.tool-execution-timeout must be positive")
 
 
 @dataclass(frozen=True)
@@ -476,11 +482,16 @@ def _request(values: dict[str, object]) -> WorkerRequestConfig:
 
 def _execution(values: dict[str, object]) -> WorkerExecutionConfig:
     section = _section(values, "execution")
+    tool_timeout = section.get("tool_execution_timeout")
     return WorkerExecutionConfig(
         concurrency=_integer(section.get("concurrency"), 3),
         connect_timeout=_number(section, "connect_timeout", 15.0),
         drain_timeout=_number(section, "drain_timeout", 30.0),
         request_timeout=_number(section, "request_timeout", 30.0),
+        stream_idle_timeout=_number(section, "stream_idle_timeout", 1200.0),
+        tool_execution_timeout=(
+            None if tool_timeout is None else _number(section, "tool_execution_timeout", 0.0)
+        ),
     )
 
 

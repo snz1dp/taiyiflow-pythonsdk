@@ -14,6 +14,8 @@
 | `retry()` | 是 | 是 | 按平台持久化状态续做或重发输入 |
 | `repeat()` | 是 | 是 | 复用上一轮输入模板 |
 
+取消、确认暂停与 interrupt 置位本轮工具取消标记后，在途工具的迟到结果按代次 + 取消标记 + 会话状态（PAUSING/PAUSED/CANCELLED/INTERRUPTED）短路丢弃，不再 REST 回传——服务端会在取消/暂停检查点把未完成调用标记为 cancelled。取消标记在新建流时单点重置，旧轮工具上下文仍持有已取消的旧标记。
+
 ```python
 stream = await session.attach()
 stream = await session.resume()
@@ -79,6 +81,8 @@ agent = TaiyiAgent(..., state_dir="./agent-state")
 重启后的 IDLE 会话可通过 `recover_report(entry)` 重新对账并提交保存的 checkpoint 结果。已持久化不等于平台已接收。
 
 Outbox 有单条字节、条目数、总字节和重试上限；损坏记录隔离。workspace/state 不保存权威业务结果或长期任务历史。
+
+死信不是终局：`agent.reconcile_dead_letters()` 用 `agent.tool_call_records` 查询平台工具调用记录，按三裁决分类——平台全部接收（RECEIVED）删除本地死信、平台暂停冻结（DISCARD_PAUSED）丢弃、缺记录或状态未知（UNKNOWN）保留人工对账。只分类不重放，不重新执行工具；检查点补传只重放 outstanding（waiting/uncertain）条目，剔除已接收与暂停冻结的 call_id。
 
 ## 异步 FlowRun 的不确定性
 

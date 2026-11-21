@@ -9,6 +9,11 @@ from .outbox import (
     OutboxStatus,
     OutboxType,
 )
+from .reconciler import (
+    PlatformResultReconciler,
+    ReconcileVerdict,
+    reconcile_outbox_dead_letters,
+)
 from .reporter import ReportOutcome, ReportStatus, ToolResultReporter
 
 __all__ = [
@@ -21,8 +26,11 @@ __all__ = [
     "OutboxLimits",
     "OutboxStatus",
     "OutboxType",
+    "PlatformResultReconciler",
+    "ReconcileVerdict",
     "ReportOutcome",
     "ReportStatus",
     "ToolDispatcher",
     "ToolResultReporter",
+    "reconcile_outbox_dead_letters",
 ]
