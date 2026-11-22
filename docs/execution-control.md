@@ -83,6 +83,8 @@ RESUMING 建流后 `resume_establish_timeout`（默认 60 秒，0 禁用）内�
 - 4003 关闭码兜底（error 事件推送失败时）映射为 `StreamClosedError(close_code=4003)`，同样不可恢复。4003 同时覆盖权限、配额与模型 key 拒绝，这些入口拒绝一律不自动重试。
 - REST 403 无法与其他 403 结构化区分，SDK **不依赖本地化文案分支**；建议使用方以 `/api/v1/config` 的 license 摘要预检。
 - `LicenseError`（`LicenseExpiredError`/`LicenseTerminalLimitError` 的基类）属于不可恢复错误：不触发自动重试、换牌重试或恢复 start。
+- **门控只拦新执行入口**：授权到期不阻断在途执行的 attach/resume、执行控制与工具结果回报；执行丢失后的安全 start 会命中 403 并失败关闭。到期时平台可能在已生成回答尾部追加警示文本（普通 message 文本，不是 error 事件），SDK 按正常文本透传。
+- `probes.version()` 返回的 `support`/`end` 字段携带授权信息与服务截止时间，可作为 `/config` license 摘要之外的预检来源。
 
 ### 授权摘要预检
 

@@ -440,6 +440,7 @@ async def main() -> None:
   3. **协同分级处置**：`license_terminal_limit` 停止重连（置 closed，同 kicked 语义）并经 `on_connection_error` 回调 `LicenseTerminalLimitError`；其他 `connection.error`（如每用户终端上限，无 error_code）回调 `TransportError` 但保留既有重连行为，不扩大范围。
   4. **异常层级**：`LicenseError(TransportError)` 携带 code/detail，子类 `LicenseExpiredError`/`LicenseTerminalLimitError`；REST 403 保持 `ApiError`（无结构化 code，不做本地化文案分支），文档建议 /config license 预检。
   5. **websockets 13.1 弃用修正**：`ConnectionClosed.reason` 改读 `exc.rcvd.reason`（测试暴露的 DeprecationWarning）。
+  6. **拦截点全量核查（2026-11-22，对照 taiyiflow-dev）**：`verify_license_active` 仅挂 `/run/{flow}`、`/run/{flow}/stream` 与两个 `/build` composer 端点（SDK 不调用 /build，命中亦为通用 ApiError 403）；attach/resume、执行控制、工具结果回报、协同任务回报无授权门控，在途执行可完成与回报；到期时 LLM 回答尾部追加警示文本（openai_wrapper，普通 message 文本非 error 事件）；`/version` 返回 `support`/`end` 授权字段（probes.version() 原样透传）；语音 dialogue 链路（dialogue/service.py 的 error_code + 普通 close）与新建用户配额 403 不在 SDK 范围。结论：SDK 相关拦截点已全部覆盖，无代码缺口。
 
 ## 6. 里程碑与优先级
 
