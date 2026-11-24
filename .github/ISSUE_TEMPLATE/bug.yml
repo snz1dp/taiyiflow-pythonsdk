@@ -1,0 +1,46 @@
+name: 缺陷报告
+description: 报告 SDK 的行为与文档或协议不一致的问题
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        安全问题请不要在此公开，按仓库 SECURITY.md 报告。请勿附上真实的 API Key、JWT 或 persistentToken。
+  - type: input
+    id: version
+    attributes:
+      label: SDK 版本
+      description: pip show taiyiflow-sdk 的版本或提交号
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 运行环境
+      description: Python 版本与操作系统
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 期望行为与实际行为；请说明依据（文档、协议、Java SDK 行为）
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 最小代码片段或命令；配置只写环境变量名称，不写真实值
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志与错误输出
+      description: 脱敏后的输出
+  - type: textarea
+    id: context
+    attributes:
+      label: 补充信息
+      description: 平台后端版本、Flow 配置、是否只在真实后端出现

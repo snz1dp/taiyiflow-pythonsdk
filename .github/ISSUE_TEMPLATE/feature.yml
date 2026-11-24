@@ -1,0 +1,28 @@
+name: 能力需求
+description: 提出新的能力或对现有行为的调整
+labels: [enhancement]
+body:
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 使用场景
+      description: 要解决的业务问题，而不是实现方式
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的能力
+      description: 期望的公共 API 或配置形态
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 已考虑的替代方案
+      description: 现有 API 能否满足，为什么不够
+  - type: textarea
+    id: references
+    attributes:
+      label: 参考
+      description: Java SDK 或平台后端的对应实现（文件路径或提交号）

@@ -31,6 +31,14 @@ make audit
 make sbom
 ```
 
+## 发布流程
+
+1. 在 main 分支、工作区干净时执行 `PYTHON=.venv/bin/python scripts/release.sh <版本号>`。脚本依次完成：更新 `pyproject.toml` 与 `__version__` → 在 `CHANGELOG.md` 的 `[Unreleased]` 下建立版本小节并填写日期 → Ruff、Mypy 与覆盖率门禁测试 → 构建 wheel 与 sdist → 两个干净虚拟环境分别安装并校验版本 → 生成 `dist/sbom.cdx.json`。演练模式下版本文件会还原，只保留 `dist/`。
+2. 确认后执行 `scripts/release.sh <版本号> --tag`：重复上述步骤，提交版本文件并创建注解标签 `v<版本号>`。脚本不推送。
+3. 手动推送提交与标签，触发 `build.yml`。本地直接上传使用 `--tag --upload`（需安装 twine）。
+
+发布前应完成[质量验证与验收](verification.md)中的真实环境联调；0.x 版本的破坏性变更须在 `CHANGELOG.md` 中标注。
+
 ## 文档站点
 
 文档使用 VitePress、本地搜索与 Mermaid，界面文案和导航为中文。
