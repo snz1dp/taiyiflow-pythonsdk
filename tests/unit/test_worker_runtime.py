@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,6 +25,7 @@ from taiyiagent.worker import (
     TaskExecutor,
     WorkerApprovalHook,
     WorkerAuth,
+    WorkerHook,
     WorkerIdentity,
     WorkerRegistrationResult,
     WorkerRole,
@@ -547,3 +549,143 @@ async def _maybe_await(value: object) -> bool:
     if isinstance(value, bool):
         return value
     return bool(await value)  # type: ignore[misc]
+
+
+class Trace:
+    def __init__(self) -> None:
+        self.events: list[str] = []
+        self.errors: list[tuple[str, BaseException]] = []
+
+
+class TracingCollaboration(FakeCollaboration):
+    def __init__(self, trace: Trace) -> None:
+        super().__init__()
+        self._trace = trace
+
+    async def aclose(self) -> None:
+        self._trace.events.append("connection-closed")
+        await super().aclose()
+
+
+class TracingHandler(Handler):
+    def __init__(self, trace: Trace) -> None:
+        super().__init__({"done": True})
+        self._trace = trace
+
+    async def execute(self, task: TaskDispatch, progress: object) -> JsonValue:
+        self._trace.events.append("execute")
+        return await super().execute(task, progress)
+
+
+class TracingReporter(Reporter):
+    def __init__(self, trace: Trace) -> None:
+        super().__init__()
+        self._trace = trace
+
+    async def running(self, task: TaskDispatch, progress: JsonValue = None) -> None:
+        self._trace.events.append("running")
+        await super().running(task, progress)
+
+    async def success(self, task: TaskDispatch, result: JsonValue) -> None:
+        self._trace.events.append("success")
+        await super().success(task, result)
+
+    async def cancelled(self, task: TaskDispatch, cancel_request_id: str) -> None:
+        self._trace.events.append("cancelled")
+        await super().cancelled(task, cancel_request_id)
+
+
+class StopHook(WorkerHook):
+    def __init__(self, trace: Trace) -> None:
+        self._trace = trace
+
+    async def on_error(self, stage: str, error: BaseException) -> None:
+        self._trace.errors.append((stage, error))
+
+    async def on_stop(self) -> None:
+        self._trace.events.append("resources-released")
+
+
+async def _worker_with_inflight_task(
+    tmp_path: Path, trace: Trace, **options: object
+) -> tuple[DigitalWorker, TracingCollaboration, TracingHandler]:
+    collaboration = TracingCollaboration(trace)
+    handler = TracingHandler(trace)
+    worker = DigitalWorker(
+        base_url="https://example.test",
+        auth=WorkerAuth.api_key("secret"),
+        workspace=tmp_path / "workspace",
+        identity=WorkerIdentity("worker-1", "Worker"),
+        identity_validator=IdentityValidator(),
+        task_handler=handler,
+        task_reporter=TracingReporter(trace),
+        worker_hooks=[StopHook(trace)],
+        collaboration=collaboration,  # type: ignore[arg-type]
+        **options,  # type: ignore[arg-type]
+    )
+    await worker.start()
+    assert await collaboration.dispatch(task()) is True
+    await asyncio.wait_for(handler.started.wait(), 1)
+    return worker, collaboration, handler
+
+
+@pytest.mark.asyncio
+async def test_shutdown_drains_inflight_tasks_before_closing_the_connection(tmp_path: Path) -> None:
+    trace = Trace()
+    worker, collaboration, handler = await _worker_with_inflight_task(tmp_path, trace)
+    health = json.dumps(worker.health_status())
+    assert '"status": "ok"' in health and "secret" not in health
+
+    closing = asyncio.create_task(worker.aclose())
+    await asyncio.sleep(0)
+    assert worker.state is WorkerState.PAUSED
+    assert await collaboration.dispatch(task("late-task")) is False
+    assert not collaboration.closed
+
+    handler.release.set()
+    await asyncio.wait_for(closing, 5)
+    assert trace.errors == []
+    assert trace.events == [
+        "running",
+        "execute",
+        "success",
+        "connection-closed",
+        "resources-released",
+    ]
+    assert worker.health_status()["status"] == "stopping"
+
+
+@pytest.mark.asyncio
+async def test_reconnect_during_shutdown_does_not_resume_accepting_tasks(tmp_path: Path) -> None:
+    trace = Trace()
+    worker, collaboration, handler = await _worker_with_inflight_task(tmp_path, trace)
+    closing = asyncio.create_task(worker.aclose())
+    await asyncio.sleep(0)
+
+    await collaboration.ready_handler({})
+    assert worker.state is WorkerState.PAUSED
+    assert await collaboration.dispatch(task("late-task")) is False
+
+    handler.release.set()
+    await asyncio.wait_for(closing, 5)
+    assert trace.events.count("execute") == 1
+
+
+@pytest.mark.asyncio
+async def test_drain_timeout_cancels_and_reports_before_closing_the_connection(
+    tmp_path: Path,
+) -> None:
+    trace = Trace()
+    worker, collaboration, _ = await _worker_with_inflight_task(tmp_path, trace, drain_timeout=0.05)
+
+    await asyncio.wait_for(worker.aclose(), 5)
+    assert collaboration.closed
+    assert [stage for stage, _ in trace.errors] == ["drain"]
+    assert isinstance(trace.errors[0][1], TimeoutError)
+    assert trace.events == [
+        "running",
+        "execute",
+        "cancelled",
+        "connection-closed",
+        "resources-released",
+    ]

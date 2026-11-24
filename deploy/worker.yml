@@ -1,0 +1,67 @@
+base-url: http://taiyiflow-platform:8080
+workspace: /var/lib/taiyiflow/worker
+state-dir: /var/lib/taiyiflow/state
+client-id: python-worker-1
+auth:
+  type: api_key
+  # Name of the environment variable that holds the key, never the key itself.
+  token-secret: TAIYIFLOW_API_KEY
+identity:
+  worker-id: python-worker-1
+  display-name: Python Digital Worker
+  role: collaboration_worker
+  # Declare only abilities implemented by the configured task handler or extensions.
+  abilities: []
+recovery-policy: auto
+permission-policy: confirm
+approval:
+  channel: platform
+execution:
+  concurrency: 3
+  connect-timeout: PT15S
+  # Keep the container stop grace period and systemd TimeoutStopSec above this value.
+  drain-timeout: PT30S
+  request-timeout: PT30S
+  stream-idle-timeout: PT20M
+outbox:
+  max-entries: 1000
+  max-entry-bytes: 1048576
+  max-total-bytes: 16777216
+  max-retries: 32
+request:
+  input-type: chat
+  output-type: chat
+  auto-loop-enabled: false
+  image-generation: auto
+tools:
+  builtin-tools: false
+  allowed-shell-commands: []
+  media: false
+  skills:
+    enabled: false
+    platform-enabled: false
+    default-names: []
+    sync-mode: DISABLED
+  browser:
+    mode: DISABLED
+health_check:
+  # Port 0 disables the endpoint. Inside a container the default 127.0.0.1 is not
+  # reachable through a published port, so bind all interfaces and restrict exposure
+  # in the orchestration layer instead.
+  port: 8081
+  host: 0.0.0.0
+extensions:
+  # Python import paths mounted read-only at /extensions (module:attribute or module.attribute).
+  identity-validator: worker_extensions:identity_validator
+  # task-handler: worker_extensions.tasks:EchoHandler
+  # approval-handler: worker_extensions.approvals:PlatformApprovalHandler
+  # approval-audit: worker_extensions.approvals:PlatformApprovalAudit
+  hooks: []
+
+# Persistent-token authentication keeps the encrypted store outside workspace and state:
+# auth:
+#   type: persistent_token
+#   token-secret: TAIYIFLOW_PERSISTENT_TOKEN
+#   device-id: python-worker-device-1
+#   credential-file: /var/lib/taiyiflow-credentials/credentials.json
+#   key-file: /var/lib/taiyiflow-credentials/encryption.key

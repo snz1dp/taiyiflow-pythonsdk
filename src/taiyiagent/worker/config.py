@@ -200,6 +200,20 @@ class WorkerExecutionConfig:
 
 
 @dataclass(frozen=True)
+class WorkerHealthCheckConfig:
+    """Local liveness endpoint (worker.yml ``health_check:``); port 0 disables it."""
+
+    port: int = 0
+    host: str = "127.0.0.1"
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.port <= 65535:
+            raise ConfigurationError("health_check.port must be between 0 and 65535")
+        if not self.host.strip():
+            raise ConfigurationError("health_check.host must not be blank")
+
+
+@dataclass(frozen=True)
 class WorkerExtensionsConfig:
     identity_validator: str = ""
     worker_registrar: str = ""
@@ -330,6 +344,7 @@ class WorkerConfig:
     request: WorkerRequestConfig = field(default_factory=WorkerRequestConfig)
     execution: WorkerExecutionConfig = field(default_factory=WorkerExecutionConfig)
     extensions: WorkerExtensionsConfig = field(default_factory=WorkerExtensionsConfig)
+    health_check: WorkerHealthCheckConfig = field(default_factory=WorkerHealthCheckConfig)
     state_dir: Path | None = None
     outbox: WorkerOutboxConfig = field(default_factory=WorkerOutboxConfig)
     tools: WorkerToolsConfig = field(default_factory=WorkerToolsConfig)
@@ -400,6 +415,7 @@ class WorkerConfig:
                 request=_request(values),
                 execution=_execution(values),
                 extensions=_extensions(values),
+                health_check=_health_check(values),
                 state_dir=_path(values.get("state_dir")),
                 outbox=_outbox(values),
                 tools=_tools(values),
@@ -583,6 +599,14 @@ def _extensions(values: dict[str, object]) -> WorkerExtensionsConfig:
         approval_audit=_text(section, "approval_audit"),
         subtask_mcp_resolver=_text(section, "subtask_mcp_resolver"),
         hooks=_strings(section.get("hooks")),
+    )
+
+
+def _health_check(values: dict[str, object]) -> WorkerHealthCheckConfig:
+    section = _section(values, "health_check")
+    return WorkerHealthCheckConfig(
+        port=_integer(section.get("port"), 0),
+        host=_text(section, "host", "127.0.0.1"),
     )
 
 

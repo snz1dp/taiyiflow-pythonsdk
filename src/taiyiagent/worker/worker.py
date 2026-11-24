@@ -422,15 +422,39 @@ class DigitalWorker:
     async def wait(self) -> None:
         await self._runtime.wait()
 
+    def health_status(self) -> JsonObject:
+        """Operational snapshot for local health probes; carries no credentials."""
+        outbox = self._outbox
+        collaboration = self._collaboration
+        if self._closed:
+            status = "stopping"
+        else:
+            status = "ok" if self.is_connected else "degraded"
+        return {
+            "status": status,
+            "state": self.state.value,
+            "connected": self.is_connected,
+            "active_tasks": self.active_task_count,
+            "outbox_pending": len(outbox.list_all()) if outbox is not None else 0,
+            "last_heartbeat_at": (
+                collaboration.last_heartbeat_at
+                if isinstance(collaboration, CollaborationPlugin)
+                else None
+            ),
+        }
+
     async def aclose(self) -> None:
         if self._closed:
             return
         self._closed = True
         try:
-            if self._collaboration is not None:
-                await self._collaboration.aclose()
+            # In-flight tasks report their terminal state while the collaboration link is
+            # still up; the link is closed only after they have settled.
             if not await self._runtime.drain(self.drain_timeout):
                 await self._notify_error("drain", TimeoutError("Worker drain timed out"))
+                await self._executor.cancel_all("worker-stop")
+            if self._collaboration is not None:
+                await self._collaboration.aclose()
         finally:
             await self._executor.cancel_all("worker-stop")
             await self._runtime.aclose()
@@ -538,7 +562,8 @@ class DigitalWorker:
         except Exception as exc:
             await self._notify_error("report-outbox", exc)
         await self._session_handler.recover_disconnected_sessions()
-        self._runtime.online()
+        if not self._closed:
+            self._runtime.online()
         if self._ready is not None:
             self._ready.set()
 

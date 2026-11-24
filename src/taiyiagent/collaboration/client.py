@@ -101,6 +101,7 @@ class CollaborationPlugin:
         self._checkpoint_versions: dict[str, int] = {}
         self._session_id = ""
         self._last_inbound = 0.0
+        self._last_inbound_wall = 0.0
         self._reconnect_attempts = 0
         self._task_handler: TaskHandler | None = None
         self._task_dispatch_handler: TaskDispatchHandler | None = None
@@ -122,6 +123,19 @@ class CollaborationPlugin:
     @property
     def is_running(self) -> bool:
         return self._running
+
+    @property
+    def last_heartbeat_at(self) -> str | None:
+        """UTC time of the last connect success or inbound frame; None before the first one."""
+        if not self._last_inbound_wall:
+            return None
+        return datetime.fromtimestamp(self._last_inbound_wall, UTC).isoformat(
+            timespec="milliseconds"
+        )
+
+    def _touch_inbound(self) -> None:
+        self._last_inbound = asyncio.get_running_loop().time()
+        self._last_inbound_wall = datetime.now(UTC).timestamp()
 
     @property
     def task_count(self) -> int:
@@ -185,6 +199,7 @@ class CollaborationPlugin:
         if self._running:
             return
         self._running = True
+        # Seed only the monotonic silence clock: no frame has arrived yet.
         self._last_inbound = asyncio.get_running_loop().time()
         self._runner = asyncio.create_task(self._run())
         self._heartbeat = asyncio.create_task(self._heartbeat_loop())
@@ -384,9 +399,9 @@ class CollaborationPlugin:
                     await websocket.close()
                     break
                 self._websocket = websocket
-                self._last_inbound = asyncio.get_running_loop().time()
+                self._touch_inbound()
                 async for message in websocket:
-                    self._last_inbound = asyncio.get_running_loop().time()
+                    self._touch_inbound()
                     if isinstance(message, str):
                         await self._handle_message(message)
                     if not self._running:
@@ -518,7 +533,7 @@ class CollaborationPlugin:
             return
         self._connected = True
         self._reconnect_attempts = 0
-        self._last_inbound = asyncio.get_running_loop().time()
+        self._touch_inbound()
         if self._session_id:
             await self.send_session_update(self._session_id)
         if self._role == ROLE_COLLABORATION_WORKER:

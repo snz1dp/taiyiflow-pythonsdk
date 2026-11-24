@@ -10,3 +10,6 @@ build/
 dist/
 .venv/
 .env
+
+# Local Worker secrets copied from deploy/worker.env.example
+deploy/worker.env

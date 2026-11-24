@@ -40,7 +40,7 @@ integration = [
 ]
 
 [project.scripts]
-taiyiagent-worker = "taiyiagent.worker.cli:main"
+taiyiagent-worker = "taiyiagent.worker_entry:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/taiyiagent"]

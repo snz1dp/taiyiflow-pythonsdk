@@ -1,0 +1,10 @@
+# Allow-list: anything added to the repository later is kept out of the image by default.
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!src
+!src/**
+src/**/__pycache__
+!deploy
+!deploy/worker.yml

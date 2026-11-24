@@ -45,6 +45,8 @@ export TAIYIFLOW_API_KEY=your-api-key
 taiyiagent-worker --config worker.yml
 ```
 
+命令行日志为每行一个 JSON 对象，级别由 `LOG_LEVEL` 控制；配置路径也可用 `TAIYIFLOW_WORKER_CONFIG` 指定。容器、systemd、健康检查与停止顺序见[构建与部署](deployment.md#worker-健康检查)。
+
 嵌入已有 asyncio 应用：
 
 ```python
@@ -128,6 +130,10 @@ extensions:
   # approval-audit: your_package.approvals:PlatformApprovalAudit
   # subtask-mcp-resolver: your_package.mcp:Resolver
   hooks: []
+health_check:
+  # 0 为禁用；启用后 GET /health 返回连接状态、在途任务数、Outbox 深度与最近心跳时间。
+  port: 0
+  host: 127.0.0.1
 outbox:
   max-entries: 1000
   max-entry-bytes: 1048576

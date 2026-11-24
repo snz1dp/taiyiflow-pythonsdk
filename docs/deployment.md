@@ -72,6 +72,81 @@ npm --prefix docs run docs:build:gh
 | `gateway_dashserv_access_algorithm` | `RS256` | 管理令牌签名算法；配置私钥后以 `iss`/`exp` claims 签发 JWT |
 | `gateway_dashserv_token_expires` | `600` | 管理令牌有效期（秒） |
 
+## Worker 健康检查
+
+健康检查端点默认关闭，由 `worker.yml` 的 `health_check` 段启用：
+
+```yaml
+health_check:
+  port: 8081          # 0 为禁用（默认）
+  host: 127.0.0.1     # 默认仅监听本机回环地址
+```
+
+- 只响应 `GET /health`（含 `/health/`），其他路径或方法返回 404；请求头超过 8 KiB 或 10 秒内未发完的连接直接断开。
+- 进程存活期间始终返回 200，平台不可达时为 `degraded`。它只表示进程存活，不表示可以接任务；就绪状态以 `connected` 为 `true` 和平台 presence 为准。
+- 响应为 JSON，不含令牌与凭证：
+
+| 字段 | 说明 |
+|------|------|
+| `status` | `ok`（协同连接在线）、`degraded`（未连接）、`stopping`（正在关闭） |
+| `state` | Worker 状态机状态，例如 `online`、`offline` |
+| `connected` | 协同连接是否在线 |
+| `active_tasks` | 在途任务数 |
+| `outbox_pending` | 待补传的 Outbox 记录数 |
+| `last_heartbeat_at` | 最近一次建连成功或收到协同数据的 UTC 时间；从未连上时为 `null` |
+
+容器内默认的 `127.0.0.1` 无法经端口映射访问，需改为 `host: 0.0.0.0` 并只在编排层限制暴露范围（示例见 `deploy/worker.yml`）。
+
+## Worker 日志
+
+`taiyiagent-worker` 命令把 `taiyiagent` 下的日志以每行一个 JSON 对象输出到 stdout；作为库嵌入时 SDK 不配置全局 logging，由调用方自行决定输出。
+
+| 字段 | 说明 |
+|------|------|
+| `time` | UTC ISO 8601 时间（毫秒） |
+| `level` | `DEBUG`、`INFO`、`WARNING`、`ERROR`、`CRITICAL` |
+| `logger` | logger 名称，Worker 主流程为 `taiyiagent.worker` |
+| `message` | 已脱敏的日志文本 |
+| `exception` | 仅异常记录出现，已脱敏的堆栈 |
+
+日志级别由环境变量 `LOG_LEVEL` 控制，默认 `INFO`，取值非法时进程以退出码 2 结束。脱敏覆盖 `__TOKEN__=` 查询参数值、`Authorization: Bearer` 凭证和 `api_key=` / `api-key:` 形式的键值；其他自由文本中出现的密钥不会被识别，业务扩展与 Hook 不得把令牌写入日志。
+
+## Worker 停止顺序
+
+SIGTERM/SIGINT 之后的顺序固定为：停止接收新任务 → 等待在途任务（上限 `execution.drain-timeout`，默认 30 秒）并回报终态 → 关闭协同连接 → 释放资源。drain 超时会触发 `on_error("drain", TimeoutError)` 诊断事件，其余任务被取消并回报 cancelled。启动阶段收到停止信号会取消连接等待并正常退出（退出码 0）；平台在 `execution.connect-timeout` 内不可达时以退出码 2 结束。
+
+容器停止宽限期（`stop_grace_period`）与 systemd `TimeoutStopSec` 必须大于 `execution.drain-timeout` 加上回报终态所需的时间，否则进程会被强杀，在途任务只能等待重启后的对账。
+
+## Worker 容器与进程管理
+
+仓库提供 `Dockerfile`、`docker-compose.yml`、`deploy/worker.yml`、`deploy/worker.env.example` 与 `deploy/taiyiflow-worker@.service`。镜像为两阶段构建：`python:3.12-slim` 中构建 wheel，运行阶段只安装 `taiyiflow-sdk[worker]`，以非 root 用户 `taiyiflow`（uid 10001）运行，`SIGTERM` 为停止信号。`docker.io` 不可达时通过 `--build-arg BASE_IMAGE=<镜像仓库>/python:3.12-slim` 指定基础镜像。
+
+身份校验适配器必须由使用方实现（见[数字员工](digital-worker.md#身份与扩展-spi)）。镜像把 `/extensions` 加入 `PYTHONPATH`，把业务适配器只读挂载到该目录，并在 `worker.yml` 的 `extensions` 中按 `module:attribute` 引用。
+
+```bash
+cp deploy/worker.env.example deploy/worker.env   # 填入密钥，该文件已被 Git 忽略
+docker build -t taiyiflow-worker:local .
+docker compose up -d
+docker compose stop                              # 等待 drain 后停止
+```
+
+systemd 使用模板单元，每个 workerId 一个实例，例如 `taiyiflow-worker@python-worker-1`：
+
+```bash
+sudo useradd --system --home-dir /var/lib/taiyiflow-worker --shell /usr/sbin/nologin taiyiflow
+sudo mkdir -p /opt/taiyiflow-worker /var/lib/taiyiflow-worker /var/lib/taiyiflow-worker-state /etc/taiyiflow-worker
+sudo python3 -m venv /opt/taiyiflow-worker
+sudo /opt/taiyiflow-worker/bin/pip install 'taiyiflow-sdk[worker]'
+sudo cp deploy/taiyiflow-worker@.service /etc/systemd/system/
+# /etc/taiyiflow-worker/<实例>.yml 与 <实例>.env 的属主为 taiyiflow，权限 0600
+sudo systemctl daemon-reload
+sudo systemctl enable --now taiyiflow-worker@python-worker-1
+```
+
+单元启用了 `ProtectSystem=strict`：使用 Shell、MCP 工作目录或技能目录时，需要把相应目录加入 `ReadWritePaths`；使用本机 Chromium 时还需要放宽 `PrivateDevices` 等隔离项。
+
+容器与 systemd 样例已在本地完成构建与停机冒烟（平台不可达场景）；接入真实平台后的 drain、回报与恢复仍待联调，见[质量验证与验收](verification.md)。
+
 ## 文档部署边界
 
-本仓库当前提供文档构建脚本，不复制 Java SDK 的 Spring Boot、Dockerfile、Nginx 或单实例容器配置。目标部署拓扑与运维策略应由使用方根据实际平台确定。
+本仓库提供文档构建脚本与 Worker 容器、进程管理样例，不包含 Java SDK 的 Spring Boot、Nginx 或文档站点容器配置。目标部署拓扑与运维策略应由使用方根据实际平台确定。

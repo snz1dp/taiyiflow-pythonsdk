@@ -3,10 +3,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import importlib
+import json
+import logging
 import os
 import signal
 import sys
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -15,10 +18,49 @@ from ..hooks import PermissionHook
 from ..tools import OutboxLimits
 from .approvals import ApprovalAudit
 from .config import WorkerConfig
+from .health import HealthServer
 from .identity import Ability, WorkerIdentity, WorkerIdentityValidator, WorkerRegistrar
 from .subtasks import SubtaskMcpResolver
 from .tasks import TaskReporter, WorkerTaskHandler
 from .worker import DigitalWorker, WorkerHook
+
+log = logging.getLogger("taiyiagent.worker")
+
+_LOG_LEVELS = {
+    "DEBUG": logging.DEBUG,
+    "INFO": logging.INFO,
+    "WARNING": logging.WARNING,
+    "ERROR": logging.ERROR,
+    "CRITICAL": logging.CRITICAL,
+}
+
+
+class _JsonLogFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        payload: dict[str, object] = {
+            "time": datetime.fromtimestamp(record.created, UTC).isoformat(timespec="milliseconds"),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": redact(record.getMessage()),
+        }
+        if record.exc_info is not None:
+            payload["exception"] = redact(self.formatException(record.exc_info))
+        return json.dumps(payload, ensure_ascii=False)
+
+
+def configure_logging(level: str = "INFO") -> None:
+    """Route every ``taiyiagent`` log record to stdout as JSON; the library never does this."""
+    numeric = _LOG_LEVELS.get(level.strip().upper())
+    if numeric is None:
+        raise ConfigurationError(f"Unsupported LOG_LEVEL: {level}")
+    logger = logging.getLogger("taiyiagent")
+    logger.setLevel(numeric)
+    logger.propagate = False
+    for handler in logger.handlers[:]:
+        logger.removeHandler(handler)
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(_JsonLogFormatter())
+    logger.addHandler(handler)
 
 
 def build_worker(config: WorkerConfig, secrets: Mapping[str, str]) -> DigitalWorker:
@@ -98,7 +140,15 @@ def build_worker(config: WorkerConfig, secrets: Mapping[str, str]) -> DigitalWor
 
 
 async def run_worker(config_path: str | Path) -> None:
-    worker = build_worker(WorkerConfig.load(config_path), dict(os.environ))
+    config = WorkerConfig.load(config_path)
+    worker = build_worker(config, dict(os.environ))
+    health = (
+        HealthServer(
+            worker.health_status, host=config.health_check.host, port=config.health_check.port
+        )
+        if config.health_check.port
+        else None
+    )
     stopped = asyncio.Event()
     loop = asyncio.get_running_loop()
     for signal_name in (signal.SIGINT, signal.SIGTERM):
@@ -107,7 +157,14 @@ async def run_worker(config_path: str | Path) -> None:
         except (NotImplementedError, RuntimeError):
             pass
     try:
-        await worker.start()
+        if health is not None:
+            await health.start()
+        if await _start_unless_stopped(worker, stopped):
+            log.info(
+                "Worker started: worker_id=%s client_id=%s",
+                worker.identity.worker_id if worker.identity else None,
+                worker.client_id,
+            )
         stop_waiter = asyncio.create_task(stopped.wait())
         offline_waiter = asyncio.create_task(worker.wait())
         try:
@@ -119,8 +176,36 @@ async def run_worker(config_path: str | Path) -> None:
             for waiter in (stop_waiter, offline_waiter):
                 waiter.cancel()
             await asyncio.gather(stop_waiter, offline_waiter, return_exceptions=True)
+        log.info(
+            "Worker stopping: %s",
+            "signal received" if stopped.is_set() else "worker went offline",
+        )
     finally:
-        await worker.aclose()
+        try:
+            await worker.aclose()
+            log.info("Worker stopped: state=%s", worker.state.value)
+        finally:
+            if health is not None:
+                await health.aclose()
+
+
+async def _start_unless_stopped(worker: DigitalWorker, stopped: asyncio.Event) -> bool:
+    """Return False when a stop signal cancelled the start before it completed."""
+    start_task = asyncio.create_task(worker.start())
+    stop_task = asyncio.create_task(stopped.wait())
+    try:
+        await asyncio.wait({start_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+        if stop_task.done() and not start_task.done():
+            start_task.cancel()
+        await asyncio.gather(start_task, return_exceptions=True)
+        if start_task.cancelled():
+            return False
+        start_task.result()
+        return True
+    finally:
+        for task in (start_task, stop_task):
+            task.cancel()
+        await asyncio.gather(start_task, stop_task, return_exceptions=True)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -132,9 +217,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     arguments = parser.parse_args(argv)
     try:
+        configure_logging(os.environ.get("LOG_LEVEL", "INFO"))
+    except ConfigurationError as exc:
+        print(f"Worker failed: {exc}", file=sys.stderr)
+        return 2
+    try:
         asyncio.run(run_worker(arguments.config))
-    except (ConfigurationError, OSError) as exc:
-        print(f"Worker failed: {redact(exc)}", file=sys.stderr)
+    except ConfigurationError as exc:
+        log.error("Worker failed: %s", exc)
+        return 2
+    except TimeoutError:
+        log.error("Worker failed: timed out connecting to the platform")
+        return 2
+    except OSError as exc:
+        log.error("Worker failed: %s", redact(exc))
         return 2
     except KeyboardInterrupt:
         return 130

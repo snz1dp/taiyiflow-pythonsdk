@@ -1,0 +1,38 @@
+# Template unit: one instance per workerId, e.g. systemctl enable taiyiflow-worker@python-worker-1
+# /etc/taiyiflow-worker/<instance>.yml   worker.yml
+# /etc/taiyiflow-worker/<instance>.env   secret names referenced by token-secret
+[Unit]
+Description=TaiyiFlow Digital Worker (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=taiyiflow
+Group=taiyiflow
+WorkingDirectory=/var/lib/taiyiflow-worker
+Environment=TAIYIFLOW_WORKER_CONFIG=/etc/taiyiflow-worker/%i.yml
+Environment=LOG_LEVEL=INFO
+EnvironmentFile=/etc/taiyiflow-worker/%i.env
+ExecStart=/opt/taiyiflow-worker/bin/taiyiagent-worker
+Restart=on-failure
+RestartSec=5
+# Must exceed execution.drain-timeout plus time to report task results.
+TimeoutStopSec=45
+KillSignal=SIGTERM
+KillMode=mixed
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+# Shell/MCP working directories and skill directories must be added here when used.
+ReadWritePaths=/var/lib/taiyiflow-worker /var/lib/taiyiflow-worker-state
+
+[Install]
+WantedBy=multi-user.target
