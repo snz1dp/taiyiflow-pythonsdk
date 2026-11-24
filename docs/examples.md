@@ -20,6 +20,11 @@ export TAIYIFLOW_FLOW_ID=your-flow-id  # 部分示例允许省略
 | `examples/execution_control.py` | 暂停、checkpoint 恢复 | `python examples/execution_control.py` |
 | `examples/skills.py` | 本地 workspace 技能供应 | `python examples/skills.py` |
 | `examples/browser.py` | HEADLESS 或 REMOTE_CDP 浏览器 | `python examples/browser.py` |
+| `examples/media.py` | 文档与图片理解 | `python examples/media.py` |
+| `examples/mcp_http.py` | Streamable HTTP MCP | `python examples/mcp_http.py` |
+| `examples/collaboration.py` | 底层协同连接与手动回报 | `python examples/collaboration.py` |
+| `examples/recovery.py` | 断线对账后的 attach 与 AUTO 对账 | `python examples/recovery.py` |
+| `examples/worker_with_tasks.py` | 自定义 task handler | `python examples/worker_with_tasks.py` |
 | `examples/worker.py` | 在现有 asyncio 应用中启动 Worker | `python examples/worker.py` |
 
 ## 执行控制示例
@@ -60,6 +65,58 @@ python examples/browser.py
 ```
 
 Authorization 只通过环境变量注入。HEADLESS 需要自行准备 Playwright Chromium；真实 Chromium/CDP 行为仍待使用方验收。
+
+## 媒体理解示例
+
+```bash
+export TAIYIFLOW_WORKSPACE=./workspace
+export TAIYIFLOW_MEDIA_DOCUMENT=/path/to/report.pdf    # 可选
+export TAIYIFLOW_MEDIA_IMAGE=/path/to/diagram.png      # 可选
+python examples/media.py
+```
+
+两个变量至少设置一个。示例把文件复制进会话 workspace，再直接调用 `document_unstructured` 或 `image_understanding` 插件；对话中由模型发起的调用走同一条权限、Hook 与结果回报链。文档扩展名、平台是否开放以及媒体 Flow 的真实行为仍待使用方验收。
+
+## MCP 示例
+
+```bash
+export TAIYIFLOW_MCP_URL=https://mcp.example.com/mcp
+export TAIYIFLOW_MCP_TOKEN=your-mcp-token        # 可选，以 Bearer 头发送
+export TAIYIFLOW_MCP_NAME=business                # 可选，默认 mcp
+export TAIYIFLOW_MCP_PROMPT='查询今天的待办并发送摘要'  # 可选
+python examples/mcp_http.py
+```
+
+服务端的工具注册为 `c_{TAIYIFLOW_MCP_NAME}_{tool}`，随首帧提供给模型。权限策略默认是 `CONFIRM`，模型发起调用后需要按 [Hooks](hooks.md) 裁决。
+
+## 协同连接示例
+
+```bash
+export TAIYIFLOW_CLIENT_ID=client-1
+python examples/collaboration.py
+```
+
+示例接收任务后回报 `running` 与结果，收到取消、踢下线或连接拒绝时打印原因，Ctrl+C 退出。它不包含任务状态机与重连对账，常驻数字员工请用 `DigitalWorker`。
+
+## 断线恢复示例
+
+```bash
+export TAIYIFLOW_RECOVERY_POLICY=manual   # 默认 manual，可设为 auto
+python examples/recovery.py
+```
+
+`manual`：连接中断后查询平台会话状态，只有平台确认原 run 仍在执行才 `attach()`，否则列出可恢复 checkpoint 数量并交由调用方处理，不新建执行。`auto`：SDK 按 attach → checkpoint resume → 安全 start 的顺序对账，示例在结束后报告是否发生过恢复。要主动触发断线，可在运行中断开本机网络。暂停后的 checkpoint 恢复见 `execution_control.py`。
+
+## 自定义任务示例
+
+```bash
+python -m pip install -e '.[worker]'
+export TAIYIFLOW_WORKER_ID=registered-worker-id
+export TAIYIFLOW_WORKER_STATE_DIR=./worker-state   # 可选
+python examples/worker_with_tasks.py
+```
+
+`task_handler` 接管该 Worker 收到的全部任务，返回值作为任务结果回报平台；SDK 先回报 `running` 再调用 handler。`identity_validator` 由使用方实现，示例只接受与配置一致的 workerId，不替代平台的身份治理。
 
 ## Worker 示例
 
