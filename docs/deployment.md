@@ -11,6 +11,26 @@ python -m build
 
 构建产物位于 `dist/`。发布前应在干净虚拟环境分别安装并检查 wheel 与 sdist，不要把当前开发环境测试通过等同于目标部署平台验收。
 
+## 持续集成
+
+`.github/workflows/` 提供三条流水线：
+
+| 工作流 | 触发 | 内容 |
+|--------|------|------|
+| `ci.yml` | 推送 main、拉取请求 | Python 3.12/3.13 × Ubuntu/macOS 矩阵：Ruff、Mypy、离线测试与 82% 覆盖率门禁；另有提交历史密钥扫描（gitleaks）与依赖漏洞审计（critical 阻断，其余列出） |
+| `build.yml` | 推送 `v*` 标签、手动 | 校验标签与包版本一致，构建 wheel 与 sdist，在干净虚拟环境安装校验，生成 CycloneDX SBOM 并上传产物；发布 PyPI 为可选步骤 |
+| `docs.yml` | 推送 main 的 `docs/**`、涉及 `docs/**` 的拉取请求、手动 | 构建文档；只有非拉取请求触发时部署到 GitHub Pages |
+
+发布到 PyPI 需要仓库变量 `PUBLISH_TO_PYPI` 为 `true`、secret `PYPI_API_TOKEN` 与 `pypi` 环境，默认关闭。组织仓库使用 gitleaks 需要配置 `GITLEAKS_LICENSE` secret。仓库镜像到其他托管平台时，GitHub 工作流不会随之运行，流水线状态以实际运行结果为准。
+
+本地依赖审计与 SBOM：
+
+```bash
+python -m pip install -e '.[audit]'
+make audit
+make sbom
+```
+
 ## 文档站点
 
 文档使用 VitePress、本地搜索与 Mermaid，界面文案和导航为中文。

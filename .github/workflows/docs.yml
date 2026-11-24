@@ -3,9 +3,11 @@ name: Deploy docs to GitHub Pages
 on:
   push:
     branches: [main]
-    paths:
+    paths: &docs-paths
       - 'docs/**'
       - '.github/workflows/docs.yml'
+  pull_request:
+    paths: *docs-paths
   workflow_dispatch:
 
 permissions:
@@ -51,6 +53,7 @@ jobs:
 
   deploy:
     needs: build
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
