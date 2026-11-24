@@ -2,7 +2,7 @@
 
 > 面向 Python 后台、CLI 与服务的 TaiyiFlow SDK：通过 `TaiyiAgent` 主动驱动平台智能体，通过 `DigitalWorker` 构建可接活、请示、回报和恢复的数字员工。
 
-**当前状态：Phase 0–10 离线实现完成，真实平台与目标部署环境仍待使用方验收。** 自动化测试、契约 fixtures 和本地假服务不能替代真实对话、媒体 Flow、平台技能、Chromium/CDP、MCP 服务端、协同 Worker、第三方身份与 SSO 验收。
+**当前状态：Phase 0–12 离线实现完成，真实平台与目标部署环境仍待使用方验收。** 自动化测试、契约 fixtures 和本地假服务不能替代真实对话、媒体 Flow、平台技能、Chromium/CDP、MCP 服务端、协同 Worker、第三方身份与 SSO 验收。
 
 ## 特性
 

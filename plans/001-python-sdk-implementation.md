@@ -1,7 +1,7 @@
 # TaiyiFlow Python SDK 实施计划
 
-> 状态：待联调（Phase 0–12 离线实现与验证完成：Phase 11 全部批次 11.1–11.5 与 Phase 12 license 适配已于 2026-11-22 完成离线实施；真实环境验收继续待使用方执行）  
-> 制定日期：2026-11-13（2026-11-21 新增 Phase 11–12 规划）  
+> 状态：待联调（Phase 0–12 离线实现与验证完成：Phase 11 全部批次 11.1–11.5 与 Phase 12 license 适配已于 2026-11-22 完成离线实施；真实环境验收继续待使用方执行。工程化缺口修复 Phase 13–16 已于 2026-11-24 定案，待实施）  
+> 制定日期：2026-11-13（2026-11-21 新增 Phase 11–12 规划；2026-11-24 并入工程化缺口修复 Phase 13–16）  
 > 参考实现：`../taiyiflow-javasdk`，Phase 11 对齐目标 `9f2ebf35a6c1ac822d06975ffe917701ae1eb71b`（AH–AL）；Phase 10 基线 `1a3fcfa5423649fe22e1f1210ddd321a5f3914ba`；此前基线 `cb9b303a6fadaa4d8869d773931b5242831c37f8`  
 > 协议权威：`../taiyiflow-dev` 后端实现；Java SDK 用于功能与行为对照；Electron 用于语义仲裁  
 > 本文档是 Python SDK 当前唯一权威实施计划，范围或进度变化应同步更新本文档。
@@ -105,7 +105,7 @@ taiyiflow-pythonsdk/
 
 ## 3. 公共 API 草案
 
-Phase 1 冻结签名后再实现后续模块；如后端协议要求调整，应记录原因并同步 README 示例。
+Phase 1 冻结签名后再实现后续模块；如后端协议要求调整，应记录原因并同步 README 示例。以下为 Phase 1 冻结后的实际签名（2026-11-24 按代码校正早先草案中的 `new_session()`/`on_tool_execution()`/`on_lifecycle()` 等名称）。
 
 ### 3.1 最小流式对话
 
@@ -121,7 +121,7 @@ async def main() -> None:
         api_key=os.environ["TAIYIFLOW_API_KEY"],
         flow_id=os.environ["TAIYIFLOW_FLOW_ID"],
     ) as agent:
-        session = agent.new_session()
+        session = agent.session()
         async for event in session.chat("你好，请介绍一下你自己"):
             if event.message_text is not None:
                 print(event.message_text, end="", flush=True)
@@ -134,16 +134,16 @@ async def main() -> None:
 | Java | Python 目标 API | 语义 |
 |------|-----------------|------|
 | `TaiyiAgent.builder().build()` | `TaiyiAgent(...)` | 构造时校验必填配置 |
-| `newSession()` | `new_session()` | 新建隔离会话，可指定 `session_id` |
-| `chat(...)` | `chat(...)` | 返回 `AsyncIterator[StreamEvent]` |
+| `newSession()` | `session(session_id=None)` | 新建隔离会话，可指定 `session_id` |
+| `chat(...)` | `chat(...)` | 返回异步事件流（`SessionStream`） |
 | `onStream()` | `on_stream()` | 注册流 Hook |
-| `onToolExecution()` | `on_tool_execution()` | 注册工具 Hook |
+| `onToolExecution()` | `on_tool()` | 注册工具 Hook |
 | `onPermission()` | `on_permission()` | 注册权限 Hook |
-| `onLifecycle()` | `on_lifecycle()` | 注册会话 Hook |
+| `onLifecycle()` | `on_session()` | 注册会话 Hook |
 | `pause()` / `cancel()` | 同名异步方法 | 服务端执行控制 |
 | `attach()` / `resume()` | 同名方法，返回事件流 | 重接原执行或检查点，不主动新建 run |
 | `retry()` / `repeat()` | 同名方法，返回事件流 | 明确创建新 run |
-| `approve()` / `deny()` | 同名异步方法 | 裁决本地待审批工具 |
+| `approve()` / `deny()` | 同名同步方法，返回 `bool` | 裁决本地待审批工具；未知或重复回执返回 `False` |
 | `interrupt()` | 同名异步方法 | 仅取消本地执行与流资源 |
 | `await()` | `wait(timeout=None)` | 避免 Python 关键字冲突 |
 | `shutdown()` | `aclose()` / `async with` | 幂等释放会话、插件、MCP 与传输资源 |
@@ -154,7 +154,7 @@ async def main() -> None:
 - 模型至少覆盖 `ChatRequest`、`StreamEvent`、`ToolCall`、`ToolResult`、`RunContext`、`ResumableCheckpoint`、`AgentLoopControlResult`、Worker 任务与身份模型。
 - Python 属性使用 `snake_case`，JSON 严格使用 `input_value`、`session_id`、`run_id` 等线上名称；未知入站字段保留前向兼容性，出站请求不得静默拼错字段。
 - `StreamEvent.message_text` 只读取文本型 `data.chunk`；错误信息读取 `data.error`。
-- 异常层级规划为 `TaiyiFlowError` 下的 `ConfigurationError`、`TransportError`、`ProtocolError`、`AuthenticationError`、`ApiError`、`SessionClosedError`、`ToolExecutionError`、`ApprovalTimeoutError` 和 `RecoveryError`。
+- 异常层级为 `TaiyiFlowError` 下的 `ConfigurationError`、`TransportError`（含 `AuthenticationError`、`ApiError`、Phase 12 新增的 `LicenseError` 及其子类 `LicenseExpiredError`/`LicenseTerminalLimitError`，以及 transport 层导出的 `StreamClosedError`）、`ProtocolError`、`SessionClosedError`、`SessionConflictError`、`ToolExecutionError`（含 `ApprovalTimeoutError`）、`RecoveryError`（含 `OutboxError`、`ReportConflictError`）；早先草案未列 `SessionConflictError` 与授权类异常。
 - `ApiError` 保留 HTTP 状态码及结构化 `detail/code`；异常字符串默认不包含 Authorization、WS `__TOKEN__` 或敏感环境变量。
 
 ## 4. 协议与行为对齐清单
@@ -211,7 +211,7 @@ async def main() -> None:
 
 ## 5. 分阶段实施
 
-状态取值：待实施 / 进行中 / 待联调 / 已完成。只有代码、测试和文档均达到退出条件才可标记已完成。
+状态取值：待实施 / 进行中 / 待联调 / 已完成；「离线完成」与「待联调」同义（离线退出条件已满足，真实平台验收项待使用方执行），Phase 4/5 保留既有措辞。只有代码、测试和文档均达到退出条件才可标记已完成。
 
 ### Phase 0 — 协议核查与工程骨架
 
@@ -322,15 +322,15 @@ async def main() -> None:
 
 ### Phase 11 — Java AH–AL 能力对齐复刻
 
-- 状态：已完成（2026-11-21 完成三方调研与决策定案，见第 10 节；2026-11-22 全部批次 11.1–11.5 完成离线实施与验证）；依赖 Phase 0–10。
+- 状态：待联调（2026-11-21 完成三方调研与决策定案，见第 10 节；2026-11-22 全部批次 11.1–11.5 完成离线实施与验证，真实环境验收待使用方执行）；依赖 Phase 0–10。
 - 对齐目标：Java `1a3fcfa..9f2ebf3` 的 AH–AL 五阶段及其实施缺陷修复（Java 计划 §十二，3 高/11 中/约 12 低）。直接对照 Java 代码，语义争议以 Electron 行为仲裁；Java 刻意严于 Electron 的加固项跟随 Java（决策 P4）。
-- 配置入口：Java 三层（Builder/worker.yml/starter）映射为 Python **两层**——`TaiyiAgent`/`DigitalWorker` 构造参数 + worker YAML；同一配置项两层同时暴露，默认值与安全语义一致，安全相关项默认取更严格一侧（决策 P3）。Python 无 Spring starter 等价物，不虚构第三层。
+- 配置入口：Java 三层（Builder/worker.yml/starter）映射为 Python **两层**——`TaiyiAgent`/`DigitalWorker` 构造参数 + worker YAML；同一配置项两层同时暴露，默认值与安全语义一致，安全相关项默认取更严格一侧（决策 P4）。Python 无 Spring starter 等价物，不虚构第三层。
 - 继承 Java 决策点 10–16（决策 P1）：auto-loop 默认关闭按任务显式开启；watchdog idle 1200s（0=禁用）+ 工具期按注册表自动推导；notification.v1 最小实现 + REST 兜底，禁止"声明而不处理"；input/output_type 会话默认 chat/chat；文档工具按后端完整语义门控；取消契约落地后启用远程 detached、本地恒等待。
 - 实施顺序：11.1（AH）→ 11.2（AI）→ 11.3（AJ）→ 11.4（AK）→ 11.5（AL）。AI 取消契约先于 AK detached；AH 请求快照先于其余批次的快照复用。每批独立验收，不以文件数量判断完成。
 
 #### 11.1 首帧请求默认值与项目指令（对照 Java AH）
 
-- 状态：已完成（2026-11-21 离线实施与验证；真实 Flow 字段行为验证待联调）。
+- 状态：待联调（2026-11-21 离线实施与验证完成；真实 Flow 字段行为验证待联调）。
 - Python `ChatRequest` 字段已在 Phase 0 按后端补齐（含 `model` wire alias、relation_sessions、auto-loop、image_generation、group_id、agent_app_id、client_context_dir 等），本批不新增字段，聚焦默认值语义与规范化：
   - 新增 `RequestDefaults` 不可变值对象：请求级默认（request_type/reasoning/model/internet_search/knowledge_scopes/knowledge_docs/image_generation AUTO|ON|OFF/auto_loop/group_id/agent_app），fill-only-null 逐次覆盖；auto-loop 缺省显式 `false`；image AUTO 不下发字段；input/output_type 缺省 fill `chat`/`chat`。
   - `relation_sessions` 双轨语义对照 Java：会话级 API 规范化（strip 空白、保序去重、上限 5 截断、空收敛省略字段）；配置层默认值非法（空白项/超 5）fail-fast。
@@ -343,7 +343,7 @@ async def main() -> None:
 
 #### 11.2 执行可靠性与平台对账（对照 Java AI）
 
-- 状态：已完成（2026-11-21 离线实施与验证，分 A–E 五个子批；真实通知投递、跨实例 resume 与长时长工具验收待联调）。
+- 状态：待联调（2026-11-21 离线实施与验证完成，分 A–E 五个子批；真实通知投递、跨实例 resume 与长时长工具验收待联调）。
 - **watchdog**：新增流空闲 watchdog，`stream_idle_timeout` 默认 1200s（0=禁用）；`tool_execution_timeout` 缺省自动推导 = 注册工具最大时长 + 60s 且 ≥31min，显式配置仅当更大才覆盖；工具注册声明最大时长（媒体 document/image 29min、audio/video 59min、子任务同步等待 1h）。两层可配，保留代次守卫。
 - **平台死信对账**：`ToolCallRecordClient`（GET /agents/flows/{flow}/sessions/{sid}/messages/{mid}/tool-calls，run_id/via_client=true/order_by=created_at asc 过滤，limit 1000 分页）+ `PlatformResultReconciler` 三裁决：RECEIVED（全部 status∈{success,error}）删除、DISCARD_PAUSED（任一 client_paused）丢弃、UNKNOWN（缺记录/其他状态/查询异常）保留人工对账；混合场景只重放 outstanding（waiting+uncertain）条目，剔除已接收/暂停冻结 call_id；只分类不重放，状态未知不补报。
 - **notification.v1 诚信**：消除当前"声明而不处理"虚标。实现最小 WS 事件集：deliver（delivery_id 去重 LRU 1000 后无条件自动 ack）、ack、read（**WS 用 delivery_id**）、fetch_recent（limit 1–100 + 可选 cursor）、recent 回放（仅 ack_at 为空才 ack）；`NotificationClient` REST 兜底 recent/markRead（**REST 用 notification_id**，易错点须有对照测试）。
@@ -360,7 +360,7 @@ async def main() -> None:
 
 #### 11.3 恢复并行化与权限语义（对照 Java AJ）
 
-- 状态：已完成（2026-11-21 离线实施与验证，分 A–C 三个子批；真实高危命令矩阵与跨实例恢复验收待联调）。
+- 状态：待联调（2026-11-21 离线实施与验证完成，分 A–C 三个子批；真实高危命令矩阵与跨实例恢复验收待联调）。
 - **恢复并行化**：`ResumeLeaseRegistry` per-checkpoint 进程内租约（键 session_id/checkpoint_id、默认 5min、原子获取/持有者释放/过期接管）；租约**贯穿整个恢复执行期**，流活动续租，终态/暂停/断连释放（对照 Java H1，不得获取后立即释放）；三条恢复路径（AUTO 对账、resume(checkpoint)、resume() 发现）统一受保护；RESUMING 建流 60s 无首个流事件按可恢复错误退避重试。
 - Worker connection.ready 后先补传报告，再单飞并行恢复轮：每会话独立任务、单会话失败计 pending 不中断整轮，MANUAL 策略下同样生效（不改变 MANUAL 不自动 start 的边界）。
 - 回调补偿口径：400 确定性拒绝不重试、tool_call_paused 丢弃。
@@ -382,7 +382,7 @@ async def main() -> None:
 
 #### 11.4 工具契约兼容与技能过滤（对照 Java AK）
 
-- 状态：已完成（2026-11-21 离线实施与验证；真实 Electron schema 对照与 detached 平台续跑验收待联调）。
+- 状态：待联调（2026-11-21 离线实施与验证完成；真实 Electron schema 对照与 detached 平台续跑验收待联调）。
 - **浏览器参数别名**：type append/press_enter↔clear/submit、select_option text↔label、read_text max_chars↔max_characters、screenshot input_value↔input；`path` **显式拒绝并提示**（会话 workspace 收紧维持，不静默忽略）；兼容层只做参数名映射，不放宽 URL/网络/execute_js 安全策略。
 - `set_browser_type` 返回明确"不支持（Chromium-only）"结果，替代泛化未知工具错误，避免模型反复重试。
 - **search_files 完整契约（纯 Python 实现，不依赖 rg）**：pattern 必填、caseSensitive 默认 true、isRegexp 默认 false（字面量）、includeHidden 默认 false、outputMode content/files_with_matches/count、offset 分页、maxResults 默认与上限 200、has_more/total_matches 窗口停数语义（非全量精确值，文档化）；SKIP_DIRS、隐藏文件、二进制扩展名 + 前 512 字节 NUL 探测、不跟随符号链接；自研 glob 翻译（`**/` 零目录匹配 + 花括号展开 + Java 式转义偏差跟随）；不解析 .gitignore（偏差记录）；输出沙盒相对路径；复用既有 Search handler 与权限链。
@@ -404,7 +404,7 @@ async def main() -> None:
 
 #### 11.5 配置矩阵收尾与生态配套（对照 Java AL）
 
-- 状态：已完成（2026-11-22 离线实施与验证；真实配额预检、网关 401 矩阵与探针验收待联调）。
+- 状态：待联调（2026-11-22 离线实施与验证完成；真实配额预检、网关 401 矩阵与探针验收待联调）。
 - **/config 配额消费**：max_parallelism_subtask（缺失→本地 4、0→禁用 run_subtask 供应、其余 min 且上限 32）、client_max_session_concurrency（缺省 3、显式 0 保留、**拉取失败回落 -1 不限**——跟随 Java 文档化偏差，不阻断后台任务）、agent_auto_loop_max_rounds（开启且未显式指定时回落）、max_input_tokens（服务端权威仅访问器不下发）、ontology（非布尔容忍）；FlowMetadata features graph_search/ontology 解析容忍，未知键不报错。
 - **会话并发守卫**：仅在 chat() 新执行入口计数（CONNECTING/STREAMING/TOOL_CALLING/PAUSING/PAUSED/RESUMING/RESTARTING，DISCONNECTED 不算）+ 原子预留，达上限抛异常；resume/attach/retry/repeat 豁免。
 - **/config 缓存**：一次失败不再永久缓存——失败负缓存 ~30s 后重试，成功永久缓存。
@@ -426,11 +426,11 @@ async def main() -> None:
 
 ### Phase 12 — 后端 license 授权硬限制适配
 
-- 状态：已完成（2026-11-22 离线实施与验证；真实授权环境拒绝矩阵验收待使用方执行）。此项为后端 `af3825849a..HEAD` 新增，Java SDK 尚未适配，Python 按后端权威独立补齐；依赖 Phase 2、6。
-- 后端事实（taiyiflow-dev）：`/config` 新增 `license` 摘要（start_time/end_time、user_limit/user_count、terminal_limit=user_limit×3、expired、licensed）；授权到期硬阻断 REST run/SSE 返回 **403**（detail 为中文文案、无结构化 code），对话 WS 先发 `error_type="license_expired"` 错误事件再 **close 4003**；协同 WS 全局终端数超限发 `error_code="license_terminal_limit"` 连接错误事件后关闭；用户数上限仅拦新建用户入口，与 SDK 无关。
+- 状态：待联调（2026-11-22 离线实施与验证完成；真实授权环境拒绝矩阵验收待使用方执行）。此项为后端 `af3825849a..HEAD` 新增，Java SDK 尚未适配，Python 按后端权威独立补齐；依赖 Phase 2、6。
+- 后端事实（taiyiflow-dev）：`/config` 新增 `license` 摘要（start_time/end_time、user_limit/user_count、terminal_limit=user_limit×3、expired、licensed）；授权到期硬阻断 REST run/SSE 返回 **403**（detail 为中文文案、无结构化 code），对话 WS 先发 `data.type="license_expired"` 错误事件（线上字段为 `data.type`，非 `error_type`，见本节偏差 1）再 **close 4003**；协同 WS 全局终端数超限发 `error_code="license_terminal_limit"` 连接错误事件后关闭；用户数上限仅拦新建用户入口，与 SDK 无关。
 - 实现：
   - Config 模型新增可选 `license` 字段（前向兼容，缺失不报错），提供授权摘要访问器供使用方预检。
-  - 错误识别按结构化信号：WS `error_type=license_expired` + 关闭码 4003、协同 `error_code=license_terminal_limit` 映射为明确的授权类错误（公共异常层级内扩展，保留 detail/code）；REST 403 无结构化 code，按状态码映射 ApiError 并文档化"不依赖本地化文案分支"的识别边界，建议使用方以 /config license 摘要预检。
+  - 错误识别按结构化信号：WS `data.type=license_expired`（SDK 经 `StreamEvent.error_type` 读取）+ 关闭码 4003、协同 `error_code=license_terminal_limit` 映射为明确的授权类错误（公共异常层级内扩展，保留 detail/code）；REST 403 无结构化 code，按状态码映射 ApiError 并文档化"不依赖本地化文案分支"的识别边界，建议使用方以 /config license 摘要预检。
   - 授权拒绝不得触发自动重试、换牌重试或恢复 start；文档说明授权到期/终端超限的运维处置。
 - 退出条件：license 字段解析与缺失容忍测试；三类拒绝信号的错误映射测试；授权拒绝不重试/不恢复回归；文档同步。真实授权环境验收待使用方执行。
 - 验证记录（2026-11-22）：Python 3.13.7 全量 560 个离线测试通过（本阶段新增 11 项：LicenseSummary 解析/缺失/容忍 3、error_type 解析 1、license error 事件 AUTO 不恢复且零 REST 调用 1、通用 error 事件回归 1、REST 403 不重试 1、不可恢复分类 1、WS close 4003 兜底 1、协同终端超限停止重连 1、协同通用 connection.error 1）；Ruff check/format（136 文件）与 70 个源码文件 Mypy strict 通过。docs/execution-control.md（License 授权硬限制 + 预检 + 运维处置）、agent-and-session.md（license() 访问器）、collaboration.md（on_connection_error）、digital-worker.md（授权拒绝不重连）已同步。
@@ -442,6 +442,150 @@ async def main() -> None:
   5. **websockets 13.1 弃用修正**：`ConnectionClosed.reason` 改读 `exc.rcvd.reason`（测试暴露的 DeprecationWarning）。
   6. **拦截点全量核查（2026-11-22，对照 taiyiflow-dev）**：`verify_license_active` 仅挂 `/run/{flow}`、`/run/{flow}/stream` 与两个 `/build` composer 端点（SDK 不调用 /build，命中亦为通用 ApiError 403）；attach/resume、执行控制、工具结果回报、协同任务回报无授权门控，在途执行可完成与回报；到期时 LLM 回答尾部追加警示文本（openai_wrapper，普通 message 文本非 error 事件）；`/version` 返回 `support`/`end` 授权字段（probes.version() 原样透传）；语音 dialogue 链路（dialogue/service.py 的 error_code + 普通 close）与新建用户配额 403 不在 SDK 范围。结论：SDK 相关拦截点已全部覆盖，无代码缺口。
 
+### Phase 13 — 发布阻断项（P0）
+
+- 状态：待实施；不依赖其他未完成阶段，可在 Phase 0–12 离线实现之上直接开始。
+- 范围：2026-11-23 全面审查发现的工程、测试、文档、部署与安全缺口中「不修复不能交付使用方」的部分。Phase 13–16 的优先级定义：**P0** 发布阻断（联调前必须完成）、**P1** 生产就绪（Worker 部署前必须完成）、**P2** 质量提升（0.1.0 发布后 1–2 周）、**P3** 生态扩展（0.2.0 规划）。决策见第 11 节。
+
+#### 13.1 Python 下界收尾（D4）
+
+- 状态：进行中（文档口径已同步；Ruff 配置与产物重建待实施）。
+- 事实：2026-11-22 提交 `1a3c48a` 按 D4（任务服务计划 2026-11-21 拍板：SDK 仓与任务服务同升 3.12）把 `requires-python`、Ruff `target-version` 与 Mypy `python_version` 升到 3.12，仅改 `pyproject.toml`。代码没有 3.12 专属语法（3.11 可编译），升版动因是两仓一致。
+- 遗留一（Ruff 门禁变红）：21 项 UP040（`TypeAlias` 未用 PEP 695 `type` 语法）与 2 项 UP047，分布在 `collaboration/client.py` 12、`transport/capabilities.py` 4、`worker/subtasks.py` 3、`skills/models.py` 2、`worker/config.py` 1、`agent.py` 1。按决策 Q2 在 Ruff 配置中忽略这两条规则，不改源码。
+- 遗留二（产物过期）：`dist/` 为 2026-11-22 00:27 构建，wheel 元数据仍为 `Requires-Python: >=3.11`，此前 Python 3.11 的安装冒烟不再代表当前下界。需重建 wheel 与 sdist，并在 Python 3.12 干净虚拟环境完成安装、导入与 Worker CLI 冒烟（与 13.3 一并重建）。
+- 已完成（2026-11-24）：AGENTS.md、README、docs/getting-started.md 与本文档基线表统一为 3.12+。
+- 验证记录（2026-11-24）：Python 3.13.7（开发 `.venv`）与 3.12.13（uv 临时环境）各 560 个离线测试通过，Mypy strict 70 个源码文件通过，含分支覆盖率 82%；`ruff check .` 两个版本均为上述 23 项，`ruff format --check .` 对源码与测试全部通过。
+- 退出条件：两个版本 `ruff check .` 与 `ruff format --check .` 全绿；重建产物元数据为 `>=3.12`；3.12 干净环境安装冒烟通过。预估 0.5h。
+
+#### 13.2 License 文件
+
+- 状态：待实施。
+- 现状：README 写 `License: TBD`，仓库无 `LICENSE`，`pyproject.toml` 无 `license` 字段与 classifier。
+- 方案（决策 Q3）：MIT，与 `../taiyiflow-javasdk` 的 LICENSE 一致；新增 `LICENSE`，补 `pyproject.toml` 的 `license` 字段与 `License :: OSI Approved :: MIT License` classifier，更新 README。
+- 退出条件：`pip show taiyiflow-sdk` 显示 License，wheel 与 sdist 元数据一致。预估 0.5h。
+
+#### 13.3 sdist 内容治理
+
+- 状态：待实施。
+- 事实（2026-11-24 实测）：`taiyiflow_sdk-0.1.0.tar.gz` 压缩后 20.8MB，含 `docs/node_modules` 5823 个文件（49MB，含 darwin-arm64 的 esbuild 二进制）、`docs/.vitepress` 缓存、`plans/` 与 AGENTS.md。这些路径只被 `docs/` 下的嵌套 `.gitignore` 排除，hatchling 默认打包仓库内未被根 `.gitignore` 排除的全部文件。
+- 方案（决策 Q11）：在 `pyproject.toml` 配置 sdist 排除 `docs/node_modules`、`docs/.vitepress`、`plans/` 与 `AGENTS.md`；`docs/*.md`、`examples/`、`Makefile` 与测试保留。
+- 退出条件：重建后 sdist 不含 `node_modules`、二进制与缓存；干净环境从 sdist 安装通过。预估 0.5h。
+
+#### 13.4 真实联调脚本
+
+- 状态：待实施。
+- 现状：`tests/integration/` 为空。`integration` marker 已注册、`integration` extra 已声明、`Makefile` 已有 `test-integration` 目标，但「默认跳过」尚无落地机制：`tests/conftest.py` 只做代理环境隔离，`make check` 运行全量 pytest。
+- 方案：在 `tests/integration/` 新增脚本，与第 7.2 节检查项一一对应（清单见该表）。每个脚本使用 `@pytest.mark.integration`；`TAIYIFLOW_BASE_URL`、`TAIYIFLOW_API_KEY`、`TAIYIFLOW_FLOW_ID` 任一缺失时在用例内 `pytest.skip`，保证 `pytest` 与 `make check` 默认不访问真实网络；头部注释写明前置条件（环境变量、后端版本、Flow 配置）；只从环境变量读取配置，不输出凭证。
+- 入口：沿用 `make test-integration`；单项用 `pytest -m integration -k minimal_chat`。不新增重复的 Makefile 目标。
+- 退出条件：`pytest -m integration --collect-only` 列出全部脚本；未配置环境变量时全量 pytest 仍为跳过且不触网；真实后端上最小对话脚本通过后，在第 7.2 节对应行记录结论。预估 2–3 天。
+
+#### 13.5 核心示例
+
+- 状态：待实施。
+- 现状：`examples/` 已有 minimal、multi_session、tool_takeover、execution_control（含 pause 与 `resume(checkpoint)`）、skills、browser、worker。
+- 方案：新增 `media.py`（文档/图片理解）、`mcp_http.py`（Streamable HTTP MCP）、`collaboration.py`（启用协同连接、接收任务）、`recovery.py`（断线对账后的 attach 与 AUTO 对账，不重复 execution_control.py 已覆盖的 pause/resume）、`worker_with_tasks.py`（自定义 task handler）；同步 docs/examples.md。
+- 退出条件：示例通过 Ruff 与 Mypy，只依赖环境变量；真实后端运行纳入第 7.2 节联调。预估 1 天。
+
+### Phase 14 — 生产就绪项（P1）
+
+- 状态：待实施；可与 13.4/13.5 并行。
+
+#### 14.1 Worker 部署
+
+- 现状（2026-11-24 核实）：`worker/cli.py` 已注册 SIGINT/SIGTERM 并在 `finally` 调用 `worker.aclose()`；`DigitalWorker` 已有 `drain_timeout`（默认 30 秒），`aclose()` 先 drain 再关闭。缺健康检查、容器与进程管理样例、结构化日志。
+- 关闭顺序验证：以测试证明「停止接收新任务 → drain 等待在途任务 → 回报终态 → 关闭连接 → 清理资源」，drain 超时经既有诊断事件上报；不重复新增信号处理。
+- 健康检查（可选，默认关闭）：`GET /health` 返回 200 与 JSON 状态（连接状态、在途任务数、Outbox 深度、最近心跳时间）；配置项 `health_check.port`（0 为禁用），默认仅监听本机回环地址，响应不含令牌与凭证。
+- 容器与进程管理：`Dockerfile`（`python:3.12-slim`、安装 worker extra、非 root 用户）、`docker-compose.yml` 示例、systemd unit 示例；可参照 `../taiyiflow-javasdk` 的 Dockerfile 与 deploy 目录。
+- 日志：由 Worker CLI 配置结构化 JSON 日志输出到 stdout，支持 `LOG_LEVEL`；库代码不配置全局 logging，logger 名 `taiyiagent.worker`；令牌与 credential 字段脱敏。格式化辅助函数归 15.3。
+- 退出条件：`docker build` 成功且容器 `/health` 返回 200；`SIGTERM` 后 Worker 在超时内退出、无孤儿进程；日志为合法 JSON 且无敏感信息。预估 2–3 天。
+
+#### 14.2 CI/CD 流水线
+
+- 现状：`.github/workflows/` 只有 `docs.yml`（push main 的 `docs/**` 变更与手动触发，不覆盖 PR）。
+- `ci.yml`（push main 与 PR）：矩阵 Python 3.12/3.13（决策 Q6）× macOS、Ubuntu；步骤为安装 `.[dev]` → `ruff check . && ruff format --check .` → `mypy src` → `pytest -m 'not integration' --cov` → 覆盖率门禁（含分支覆盖率不低于当前实测 82%）→ `pip-audit`。
+- `build.yml`（tag `v*`）：安装依赖 → `python -m build` → 干净虚拟环境安装 wheel 并导入 → 上传 artifact；发布到 PyPI 为可选步骤，凭证使用 GitHub Actions secret，不写入仓库。
+- `docs.yml` 增加 PR 触发（只构建，不部署）。
+- 退出条件：PR 提交后 CI 自动运行；tag 触发构建。新增或修改流水线须用户明确指令。预估 1 天。
+
+#### 14.3 安全合规基线
+
+- `SECURITY.md`：漏洞报告渠道、响应时限、安全边界声明。
+- `pip-audit`：与 14.2 的 CI 步骤共用，critical 阻断；本地提供 `make audit`；可选以 `safety` 作为补充。
+- 构建时生成 CycloneDX SBOM（`cyclonedx-py`），随发布物归档。
+- CI 用 `gitleaks` 扫描提交历史，防止密钥泄露。
+- 对权限链、凭证存储、路径沙盒做一次独立审计并记录结论。
+- 退出条件：上述文件与 CI 步骤就位，审计结论记入本文档。预估 1–2 天。
+
+#### 14.4 工程化（决策 Q8，整体 P1）
+
+- `scripts/release.sh`：检查 main 分支与干净工作区 → 更新 `pyproject.toml` 版本 → 更新 `CHANGELOG.md` → 完整质量门禁 → 构建 wheel、sdist 与 SBOM → 干净虚拟环境安装验证 → 创建 tag `v{version}` → （可选）`twine upload`；发布流程写入 docs/deployment.md。
+- `CHANGELOG.md`（Keep a Changelog 格式，记录 0.1.0）、`CONTRIBUTING.md`（开发环境、代码风格、PR 流程、测试要求）、`.github/ISSUE_TEMPLATE/bug.yml` 与 `feature.yml`、`.github/PULL_REQUEST_TEMPLATE.md`。
+- `SECURITY.md` 与 `pip-audit` 只在 14.3 登记，不重复。
+- 退出条件：发布脚本在本地走通到「创建 tag」之前的各步（不发布）；工程文件齐备。预估 1 天。
+
+### Phase 15 — 质量提升项（P2）
+
+- 状态：待实施；0.1.0 发布后 1–2 周窗口。
+
+#### 15.1 测试基础设施
+
+- Golden fixtures：`tests/fixtures/` 目前为空，契约数据内联在 `tests/contract/`。提取 `chat_request_full.json`、`stream_events/`（11 类事件各一个样本）、`tool_call_result.json`、`collaboration_envelope.json`、`config_full.json`（含 license），契约测试改为从文件加载，并提供 `tests/fixtures/README.md`。Java SDK 当前没有 JSON fixture 文件，「与 Java 共享」不作为前提，README 只约定后端协议变更时的更新方式。预估 1 天。
+- 协议鲁棒性测试：Phase 2 已声明覆盖 WS 分片文本、错误 JSON 与 SSE 多行 data；2026-11-24 检索未见 BOM、CRLF 与非法 UTF-8 相关用例。补齐 SSE 帧解析（空 event、超长帧、非法 UTF-8、BOM、CRLF 与 LF）、WS 分片（超大文本分片、二进制帧、空帧、乱序关闭）、JSON 容错（未知字段、null、类型错误、嵌套深度），用参数化测试覆盖。预估 1–2 天。
+- 覆盖率提升：含分支覆盖率从当前 82% 提升到 85% 以上。重点按实测补齐 `worker/cli.py` 58%、`skills/archives.py` 60%、`skills/tools.py` 60%、`worker/tasks.py` 63%、`browser/runtime.py` 66%、`skills/manager.py` 66%、`plugins/runtime.py` 66%；`errors.py`（97%）与 `tools/outbox.py`（87%）已达标，不列为重点。预估 2–3 天。
+
+#### 15.2 文档补齐
+
+- API 参考：用 `pdoc` 生成并在 CI 部署，`docs/api.md` 作为入口。预估 0.5 天。
+- Java→Python 迁移指南 `docs/migration-from-java.md`：命名映射（扩展第 3.2 节）、API 差异（Builder→构造参数、同步→异步）、配置映射（Java 三层→Python 两层）、迁移陷阱（`await` 与 `wait`、`shutdown` 与 `aclose`、异常层级差异）、代码示例对照。预估 1 天。
+- 故障排查 `docs/troubleshooting.md`：连接、审批、恢复、工具、Worker、授权六类问题，每项含症状、可能原因、诊断与处置。预估 1 天。
+- 部署运维：扩展 docs/deployment.md（systemd、Docker、K8s 探针、日志收集、监控告警、升级与回滚）。预估 1 天。
+
+#### 15.3 可观测性（决策 Q9：日志与事件回调留 P2，OTel 移至 16.6）
+
+- 结构化日志辅助：`taiyiagent/observability.py` 提供 `setup_json_logging(level, stream)`（决策 Q12，避免与标准库 `logging` 同名），只能由调用方或 Worker CLI 显式调用，库代码不配置全局 logging；字段为 `timestamp`、`level`、`logger`、`message`、`session_id`、`run_id`、`tool_name`、`duration_ms`；敏感字段复用既有脱敏逻辑。
+- Worker `on_event` 回调：连接状态变化、任务状态变化、Outbox 事件、错误事件，供使用方实现告警。属新增公共 API，实施时在第 3 节登记。
+- 预估：原含 OTel 合计 2–3 天，OTel 移出后在实施时重估。
+
+#### 15.4 性能基准
+
+- `benchmarks/`：`bench_event_throughput.py`（1000 事件/秒的流式消费延迟分布）、`bench_tool_dispatch.py`（100 个并发工具调用的调度延迟）、`bench_session_concurrency.py`（50/100/200 会话并行的内存与 CPU）、`bench_outbox.py`（10000 条 Outbox 记录的写入与补传）。
+- 使用 `pytest-benchmark` 或 `asv`；结果记入 `benchmarks/RESULTS.md`，标注硬件、OS 与 Python 版本，只做趋势参考，不做绝对门禁。预估 2 天。
+
+#### 15.5 长期运行测试
+
+- `tests/unit/test_long_running.py`，标记 `slow`：1000 次会话创建/关闭循环（`tracemalloc` 查内存泄漏）、100 次 WS 连接/断开/重连、10000 条 Outbox 写入后的容量控制、30 分钟模拟持续事件流；全部使用本地假服务。
+- `slow` marker 须注册并默认排除，`pytest` 与 `make check` 不运行，`make stress` 触发。预估 1–2 天。
+
+### Phase 16 — 生态扩展项（P3）
+
+- 状态：待实施；0.2.0 规划。
+
+#### 16.1 Windows（决策 Q7：实验性支持）
+
+- 现状：Shell 与进程管理已有 `os.name` 分支兜底；Windows 下进程清理只 `process.kill()` 主进程，不杀进程树；CLI 的 `add_signal_handler` 在 Windows 不可用，只能靠 `KeyboardInterrupt` 退出。未做任何验证。
+- 方案：在 README 与 docs/deployment.md 标注「Linux/macOS 优先，Windows 实验性支持」并写明上述差异；不进 CI 必过矩阵，不做专门改造。
+
+#### 16.2 Jupyter / Notebook
+
+- 提供 `examples/jupyter_notebook.ipynb`；文档说明 Notebook 中直接使用 `async for`，无需 `asyncio.run`；如有需要再提供 `display_events(session)` 渲染辅助。预估 0.5 天。
+
+#### 16.3 同步用法
+
+- 文档给出「最小同步包装」模式：外层普通函数用 `asyncio.run` 驱动，内部 `async with TaiyiAgent(...)` 与 `agent.session()`。是否提供 `taiyiagent.sync` 模块留待 0.2.0 评估，当前不实现。
+
+#### 16.4 协议版本说明
+
+- 短期方案：文档说明 SDK 0.1.x 对应的后端版本，后端出现不兼容变更时更新文档。`/config` 的 `protocol_version` 与 `/api/v1/version` 的 `sdk_min_version` 需后端配合，不作为 SDK 侧承诺。预估 0.5 天。
+
+#### 16.5 版本策略
+
+- `docs/versioning.md`：遵循 SemVer 2.0.0；0.x 阶段 minor 版本可含破坏性变更并在 CHANGELOG 标注；1.0 后严格 SemVer；废弃 API 予以标记并至少保留一个 minor 版本。CHANGELOG 本体见 14.4。预估 0.5 天。
+
+#### 16.6 OpenTelemetry（自 15.3 移入）
+
+- 可选 extra `otel`；`TaiyiAgent(otel_tracer=...)` 或 `taiyiagent.otel.setup(agent)` 集成。
+- 关键 span：`session.chat`、`tool.execute`、`ws.connect`、`mcp.call`、`worker.task`；关键 metric：`chat_duration`、`tool_duration`、`ws_reconnect_count`、`outbox_depth`。核心包不引入相关依赖。
+
 ## 6. 里程碑与优先级
 
 | 里程碑 | 包含阶段 | 可交付能力 |
@@ -451,8 +595,12 @@ async def main() -> None:
 | M3 数字员工 | 8 | Worker、认证、任务对账、受控子任务、CLI |
 | M4 发布候选 | 9 | 全量质量门禁、真实联调记录、可安装发布物 |
 | M5 能力对齐更新 | 11–12 | AH–AL 复刻（请求默认值/可靠性对账/恢复与权限/工具契约/配置生态）、license 适配 |
+| M6 可联调 | 13 | Python 下界收尾、License、sdist 治理、联调脚本与记录表、核心示例；使用方可按脚本执行真实联调 |
+| M7 可部署 | 14 | Worker 容器化与健康检查、CI/CD、安全合规基线、发布脚本与工程文件 |
+| M8 可维护 | 15 | fixtures 与鲁棒性测试、覆盖率 85% 以上、文档四件、日志与事件回调、基准与长期运行 |
+| M9 可扩展 | 16 | Windows 实验性标注、Notebook、同步用法说明、版本策略、OTel |
 
-实施顺序默认 M1 → M2 → M3 → M4；M5 在既有离线实现之上按 11.1→11.5→12 增量推进，每批独立验收。每个里程碑先交付可验证闭环，再扩展下一层；不在核心会话尚未稳定时并行堆叠 Worker 功能。
+实施顺序默认 M1 → M2 → M3 → M4；M5 在既有离线实现之上按 11.1→11.5→12 增量推进，每批独立验收。M6–M9 对应工程化缺口修复：13.1–13.3 先行，14 可与 13.4/13.5 并行，15、16 依次推进。每个里程碑先交付可验证闭环，再扩展下一层；不在核心会话尚未稳定时并行堆叠 Worker 功能。
 
 ## 7. 测试与验收策略
 
@@ -468,19 +616,24 @@ async def main() -> None:
 
 ### 7.2 真实环境联调
 
-真实后端和第三方系统联调由使用方执行，SDK 仓库不额外搭建持久测试服务。提供可复现示例和检查项：
+真实后端和第三方系统联调由使用方执行，SDK 仓库不额外搭建持久测试服务。检查项、对应联调脚本与记录表如下（决策 Q10）；脚本规范见 13.4，执行步骤与前置条件写在各脚本头部注释。联调完成后在表内填写实际结果与结论，并将对应阶段状态改为「已完成」。
 
-1. 最小 WS 对话与 SSE 强制模式。
-2. 多会话并行和单会话取消。
-3. 工具接管、写操作审批、拒绝和超时。
-4. pause/attach/resume/retry/repeat，确认无意外新 run 或重复工具。
-5. 协同任务接收、running/终态回报、断线重连与平台状态对账。
-6. Worker 身份、认证换牌、审批审计、产物上传与重启恢复。
-7. （Phase 11）真实 Flow 上验证首帧新默认值字段实际生效（后端 extra="allow" 不报错，须以行为验证）；项目指令注入与桌面端同工作区行为一致。
-8. （Phase 11）平台通知投递与已读同步、跨实例 agent_loop.resume 通知与接管、媒体 29/59min 与子任务 1h 长工具不误判断流、死信平台对账闭环。
-9. （Phase 11）高危命令矩阵与 opaque 策略、细粒度权限规则、并行恢复与租约；detached 远程子任务平台续跑与对账、白板开关联动、Electron schema 参数生成对照。
-10. （Phase 11）配额/积分预检、会话并发守卫、Dashserv 网关 401 矩阵与免鉴权探针。
-11. （Phase 12）授权到期/未生效的 REST 403、对话 WS license_expired+4003、协同终端超限拒绝的识别与运维处置；确认授权拒绝不触发重试或恢复 start。
+| # | 检查项 | 联调脚本 | 预期结果 | 实际结果 | 结论 |
+|---|--------|----------|----------|----------|------|
+| 1 | 最小 WS 对话与 SSE 强制模式 | `test_minimal_chat.py` | 两种协议均收到文本与 close，无意外重试 | 待执行 | 待执行 |
+| 2 | 多会话并行和单会话取消 | `test_multi_session.py` | 事件不串流；取消一个会话不影响其他会话 | 待执行 | 待执行 |
+| 3 | 工具接管、写操作审批、拒绝和超时 | `test_tool_approval.py` | 结果经 REST 回报；拒绝或超时形成失败结果 | 待执行 | 待执行 |
+| 4 | pause/attach/resume/retry/repeat | `test_execution_control.py` | 无意外新 run，无重复工具执行 | 待执行 | 待执行 |
+| 5 | 协同任务接收、running/终态回报、断线重连与平台状态对账 | `test_collaboration.py` | 先回报 running 再执行；仅 pending 任务自动执行 | 待执行 | 待执行 |
+| 6 | Worker 身份、认证换牌、审批审计、产物上传与重启恢复 | `test_worker_lifecycle.py` | 认证换牌最多重试一次；恢复不重放已完成任务 | 待执行 | 待执行 |
+| 7 | （Phase 11）真实 Flow 上验证首帧新默认值字段实际生效（后端 extra="allow" 不报错，须以行为验证）；项目指令注入与桌面端同工作区行为一致 | `test_request_defaults.py` | 字段不报错且以行为验证；指令注入与桌面端一致 | 待执行 | 待执行 |
+| 8 | （Phase 11）平台通知投递与已读同步、跨实例 agent_loop.resume 通知与接管、媒体 29/59min 与子任务 1h 长工具不误判断流、死信平台对账闭环 | `test_notifications.py` | 首个流事件后回执；长工具不被 watchdog 误判；死信按三裁决分类 | 待执行 | 待执行 |
+| 9 | （Phase 11）高危命令矩阵与 opaque 策略、细粒度权限规则、并行恢复与租约；detached 远程子任务平台续跑与对账、白板开关联动、Electron schema 参数生成对照 | `test_permissions_subtasks.py` | 高危命令被拒绝；同一 checkpoint 不并行重入；detached 创建后立即返回且平台续跑 | 待执行 | 待执行 |
+| 10 | （Phase 11）配额/积分预检、会话并发守卫、Dashserv 网关 401 矩阵与免鉴权探针 | `test_quotas_probes.py` | 配额按服务端值合并；401 矩阵符合 docs/deployment.md；探针免鉴权可达 | 待执行 | 待执行 |
+| 11 | （Phase 12）授权到期/未生效的 REST 403、对话 WS license_expired+4003、协同终端超限拒绝的识别与运维处置；确认授权拒绝不触发重试或恢复 start | `test_license_rejection.py` | 三类拒绝识别为授权类异常或 `ApiError(403)`，且不触发重试、换牌或恢复 start | 待执行 | 待执行 |
+| 12 | 媒体 Flow：文档/图片理解 | `test_media_understanding.py` | 上传与理解结果正常返回 | 待执行 | 待执行 |
+| 13 | 浏览器：Chromium 基础操作 | `test_browser_tools.py` | 导航、读取与截图可用；网络策略生效 | 待执行 | 待执行 |
+| 14 | Streamable HTTP MCP | `test_mcp_http.py` | initialize 单次执行，工具调用与取消不重放 | 待执行 | 待执行 |
 
 联调通过前，对应阶段标记“待联调”，不得仅凭单元测试宣称完整兼容。
 
@@ -495,6 +648,12 @@ async def main() -> None:
 | 凭证写入 URL、日志或普通状态目录 | 统一脱敏；独立加密凭证存储；测试扫描异常和日志 |
 | 一次移植范围过大 | 按 M1–M4 闭环；各阶段独立验收，不以文件数量判断完成度 |
 | 文档宣称超过实际能力 | README 标注当前状态；阶段完成后按实证更新，不预先勾选 |
+| 联调发现协议偏差需回改代码 | 联调脚本独立于单元测试；偏差按本文档流程修复并更新阶段状态 |
+| 构建产物夹带无关文件 | hatchling 默认打包未被根 `.gitignore` 排除的全部文件；13.3 显式排除，发布前在干净环境从 sdist 安装 |
+| Windows 支持成本高 | 定位为实验性支持，文档标注差异，不进 CI 必过矩阵 |
+| 可观测性引入额外依赖 | OTel 放可选 extra 且归 P3；核心包不引入 |
+| 性能基准环境差异大 | 结果标注硬件、OS 与 Python 版本，只做趋势参考 |
+| 发布流水线涉及 PyPI 凭证 | 使用 GitHub Actions secret，不写入仓库 |
 
 ## 9. 当前完成项与下一步
 
@@ -516,8 +675,10 @@ async def main() -> None:
 - 2026-11-21 按用户指令完成 11.1（AH）与 11.2（AI，A–E 五子批）离线实施：全量 297 个离线测试通过，Ruff/Mypy strict 门禁绿；11.2 验证记录与 Java 刻意偏差见对应小节。
 - 2026-11-21–22 按用户指令完成 11.3（AJ）、11.4（AK）、11.5（AL）离线实施：全量 549 个离线测试通过，Ruff check/format（135 文件）与 70 个源码文件 Mypy strict 门禁绿；各批验证记录与文档化偏差见对应小节。
 - 2026-11-22 按用户指令完成 Phase 12（license 授权硬限制适配）离线实施：全量 560 个离线测试通过，Ruff check/format（136 文件）与 70 个源码文件 Mypy strict 门禁绿；wheel 与 sdist 构建成功并在 Python 3.11 干净虚拟环境安装冒烟通过（包导入、license 新导出、Worker CLI）。验证记录与偏差见 Phase 12 小节。
+- 2026-11-22 提交 `1a3c48a` 按 D4 将 Python 下界与工具链目标升为 3.12（仅 `pyproject.toml`）。此前各阶段的 Python 3.11.18 验证记录保留为历史事实，3.11 不再受支持。
+- 2026-11-24 完成计划闭环核查与决策 Q1–Q12 定案（第 11 节），工程化缺口修复作为 Phase 13–16 并入本文档。核查确认：Ruff 门禁因 py312 目标报 23 项；`dist/` 产物早于 D4、元数据仍为 `>=3.11`；sdist 夹带 `docs/node_modules`。同日复跑：Python 3.13.7 与 3.12.13 各 560 个离线测试通过，Mypy strict 70 个源码文件通过，含分支覆盖率 82%。
 
-下一步：全部计划阶段（Phase 0–12）离线实施已完成，剩余为使用方真实环境联调（第 7.2 节及 AH–AL 新增验收项：通知投递、跨实例 resume、长时长工具、高危命令矩阵、detached 续跑、配额预检、网关 401、授权拒绝）与目标部署平台验收；联调通过前保持“待联调”，不宣称完整发布验收完成。联调发现问题时按批次修复并同步本文档状态。
+下一步：13.1–13.3（Ruff 配置、License、sdist 治理与产物重建）先行，13.4/13.5（联调脚本与示例）与 Phase 14 并行；随后由使用方按第 7.2 节执行真实环境联调并回填记录表，再推进 Phase 15、16。Phase 0–12 离线实施已完成，但目标部署平台与真实环境验收未完成，联调通过前保持“待联调”，不宣称完整发布验收完成。联调发现问题时按批次修复并同步本文档状态。
 
 ## 10. Phase 11–12 审查决策点（2026-11-21 定案）
 
@@ -529,3 +690,22 @@ async def main() -> None:
 - **P4（配置与偏差，已定案：两层 + 跟随 Java）**：Java 三层配置映射为 Python 两层（构造参数 + worker YAML），不虚构 starter 等价层；Java 刻意严于 Electron 的加固项全部跟随——H3 高危守卫六类绕过加固、search_files glob 转义偏差、READONLY 浏览器写 DENY、/config 失败并发回落 -1 不限；偏差在文档逐项记录。search_files 纯 Python 实现不依赖 rg（对照 Java 纯 Java 实现）。
 
 其他跟随 Java 的已记录偏差：relation_sessions 配置层 fail-fast 与会话 API 截断双轨；search_files has_more/total_matches 为窗口停数语义非全量精确值；不解析 .gitignore；release.push 收而不报；knowledge retry/parse-record 不封装；output_language 服务端无消费点不设字段（如需透传走 tweaks）；扫描 edit 归属过滤因 Python 无扫描补报链路不适用；OS 沙盒不伪装支持。
+
+## 11. 工程化缺口修复决策点（2026-11-24 定案）
+
+2026-11-23 全面审查形成的缺口修复计划（原独立草稿 `plans/002-gap-remediation.md`，未提交）经 2026-11-24 逐条核查后并入本文档 Phase 13–16。核查修正：Python 下界已由 D4 定案而非待确认；Worker 信号处理与 drain 超时已存在；含分支覆盖率为 82% 而非 78%；Java SDK 无 JSON fixture；Windows 已有部分分支兜底。以下决策均已拍板：
+
+| 决策 | 议题 | 结论 |
+|------|------|------|
+| Q1 | Python 下界 | 3.12，按 D4（任务服务计划 2026-11-21 拍板，两仓下界统一）；文档统一为 3.12+，验证记录改为 3.12.13 与 3.13.7（13.1） |
+| Q2 | Ruff 23 项（UP040/UP047） | 在 Ruff 配置中忽略这两条规则，不改源码（13.1） |
+| Q3 | 仓库 License | MIT，跟随 `../taiyiflow-javasdk`（13.2） |
+| Q4 | 计划结构 | 缺口修复并入本文档，不保留独立计划文件；AGENTS.md 仍只指向一份权威计划 |
+| Q5 | 11.x 与 Phase 12 状态口径 | 统一为「待联调（离线实施与验证完成）」；「离线完成」与「待联调」同义（第 5 节词表） |
+| Q6 | CI 测试矩阵 | Python 3.12 与 3.13，macOS 与 Ubuntu；不含 3.11（14.2） |
+| Q7 | Windows 档位 | 实验性支持：文档标注差异，不进 CI 必过矩阵，不做专门改造（16.1） |
+| Q8 | 工程化项优先级 | 发布流水线、CHANGELOG、CONTRIBUTING、issue/PR 模板整体归 P1（14.4） |
+| Q9 | 可观测性范围 | JSON 日志辅助与 Worker `on_event` 留 P2（15.3）；OpenTelemetry 移至 P3（16.6） |
+| Q10 | 联调检查清单与记录模板 | 并入第 7.2 节，每个脚本对应一项检查 |
+| Q11 | sdist 夹带 `docs/node_modules` | 列为 P0（13.3） |
+| Q12 | JSON 日志辅助函数模块名 | `taiyiagent/observability.py`，避免与标准库 `logging` 同名（15.3） |
