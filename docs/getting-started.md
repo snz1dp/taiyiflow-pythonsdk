@@ -6,7 +6,7 @@
 
 | 项 | 要求 |
 |----|------|
-| Python | 3.11+ |
+| Python | 3.12+ |
 | 包管理 | 支持 PEP 517/518 的 pip 环境 |
 | 后端 | 可访问的 TaiyiFlow 平台服务，以及有效 API Key |
 | Flow | 可显式指定；省略时使用 `/api/v1/config` 的服务端默认 Flow |

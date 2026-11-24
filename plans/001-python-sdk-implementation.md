@@ -27,7 +27,7 @@
 
 | 项目 | 决策 |
 |------|------|
-| Python | 3.11+ |
+| Python | 3.12+（2026-11-22 按 D4 与任务服务两仓下界统一，提交 `1a3c48a`；此前为 3.11+） |
 | 分发名 / 导入名 | `taiyiflow-sdk` / `taiyiagent` |
 | 构建 | PEP 517/518，`pyproject.toml`，`src` 布局 |
 | 并发 | `asyncio`、`TaskGroup`、有界异步队列 |
@@ -221,7 +221,7 @@ async def main() -> None:
 - Phase 6 补充差异：技能 ZIP 上传以后端 `agent_skill.py` 的 multipart 字段 `package_file` 为准，不复制 Java 当前的 `file`；后端不存在 Java `ScheduleClient.getRun()` 对应的 `GET /api/v1/agents/client/schedules/runs/{run_record_id}` 路由，Python 不提供该伪能力，仅实现已有的 runs 列表与 report 路由。
 - 建立 `pyproject.toml`、src 布局、依赖 extras、Ruff/Mypy/Pytest 配置、包版本和 `__init__.py` 公共出口。
 - 准备测试 fixtures、环境变量约定和默认跳过的 integration marker。
-- 退出条件：包可在 3.11+ 安装；空实现不伪装成功；质量命令可执行；协议差异已记录并消除歧义。
+- 退出条件：包可在 3.12+ 安装（原为 3.11+，随 D4 调整）；空实现不伪装成功；质量命令可执行；协议差异已记录并消除歧义。
 
 ### Phase 1 — 模型、异常、配置与 Hook 契约
 

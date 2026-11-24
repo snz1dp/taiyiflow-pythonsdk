@@ -25,7 +25,7 @@
 
 ## 目标技术栈
 
-- Python 3.11+；分发名 `taiyiflow-sdk`，导入名 `taiyiagent`。
+- Python 3.12+（2026-11-22 起与任务服务两仓下界统一）；分发名 `taiyiflow-sdk`，导入名 `taiyiagent`。
 - PEP 517/518 + `pyproject.toml` + `src/taiyiagent` 布局。
 - `asyncio`；HTTP/SSE 使用 `httpx`；WS 使用 `websockets`；模型使用 Pydantic v2。
 - Pytest、pytest-asyncio、respx、本地假 WS/SSE 服务；Ruff、Mypy、Coverage、build。

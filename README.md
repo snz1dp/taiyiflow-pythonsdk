@@ -6,7 +6,7 @@
 
 ## 特性
 
-- Python 3.11+、`asyncio`、异步迭代器与异步上下文管理器。
+- Python 3.12+、`asyncio`、异步迭代器与异步上下文管理器。
 - 一个 `TaiyiAgent` 绑定一个 Flow，多会话并行且独立取消、审批和恢复。
 - WebSocket/SSE 流式对话、REST 能力面与四类 Hook。
 - File/Search/Shell、媒体理解、SKILL、可选 Chromium、Streamable HTTP/stdio MCP。
