@@ -103,4 +103,4 @@ make docs-dev
 
 ## License
 
-TBD
+[MIT](LICENSE)
