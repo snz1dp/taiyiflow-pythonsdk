@@ -1,7 +1,7 @@
 # TaiyiFlow Python SDK 实施计划
 
-> 状态：待联调（Phase 0–12 离线实现与验证完成：Phase 11 全部批次 11.1–11.5 与 Phase 12 license 适配已于 2026-11-22 完成离线实施；真实环境验收继续待使用方执行。工程化缺口修复 Phase 13–16 已于 2026-11-24 定案，待实施）  
-> 制定日期：2026-11-13（2026-11-21 新增 Phase 11–12 规划；2026-11-24 并入工程化缺口修复 Phase 13–16）  
+> 状态：待联调（Phase 0–12 离线实现与验证完成：Phase 11 全部批次 11.1–11.5 与 Phase 12 license 适配已于 2026-11-22 完成离线实施；真实环境验收继续待使用方执行。工程化缺口修复 Phase 13（13.1–13.5）与 Phase 14（14.1–14.4）已于 2026-11-24 完成离线实施与本地验证；真实环境验收继续待使用方执行。Phase 15–16 待实施）  
+> 制定日期：2026-11-13（2026-11-21 新增 Phase 11–12 规划；2026-11-24 并入工程化缺口修复 Phase 13–16；同日完成 Phase 13–14 离线实施）  
 > 参考实现：`../taiyiflow-javasdk`，Phase 11 对齐目标 `9f2ebf35a6c1ac822d06975ffe917701ae1eb71b`（AH–AL）；Phase 10 基线 `1a3fcfa5423649fe22e1f1210ddd321a5f3914ba`；此前基线 `cb9b303a6fadaa4d8869d773931b5242831c37f8`  
 > 协议权威：`../taiyiflow-dev` 后端实现；Java SDK 用于功能与行为对照；Electron 用于语义仲裁  
 > 本文档是 Python SDK 当前唯一权威实施计划，范围或进度变化应同步更新本文档。
@@ -444,51 +444,55 @@ async def main() -> None:
 
 ### Phase 13 — 发布阻断项（P0）
 
-- 状态：待实施；不依赖其他未完成阶段，可在 Phase 0–12 离线实现之上直接开始。
+- 状态：13.1–13.5 已完成离线实施（2026-11-24）；13.4/13.5 的真实后端运行待使用方联调，见第 7.2 节。
 - 范围：2026-11-23 全面审查发现的工程、测试、文档、部署与安全缺口中「不修复不能交付使用方」的部分。Phase 13–16 的优先级定义：**P0** 发布阻断（联调前必须完成）、**P1** 生产就绪（Worker 部署前必须完成）、**P2** 质量提升（0.1.0 发布后 1–2 周）、**P3** 生态扩展（0.2.0 规划）。决策见第 11 节。
 
 #### 13.1 Python 下界收尾（D4）
 
-- 状态：进行中（文档口径已同步；Ruff 配置与产物重建待实施）。
+- 状态：已完成（2026-11-24）。
 - 事实：2026-11-22 提交 `1a3c48a` 按 D4（任务服务计划 2026-11-21 拍板：SDK 仓与任务服务同升 3.12）把 `requires-python`、Ruff `target-version` 与 Mypy `python_version` 升到 3.12，仅改 `pyproject.toml`。代码没有 3.12 专属语法（3.11 可编译），升版动因是两仓一致。
 - 遗留一（Ruff 门禁变红）：21 项 UP040（`TypeAlias` 未用 PEP 695 `type` 语法）与 2 项 UP047，分布在 `collaboration/client.py` 12、`transport/capabilities.py` 4、`worker/subtasks.py` 3、`skills/models.py` 2、`worker/config.py` 1、`agent.py` 1。按决策 Q2 在 Ruff 配置中忽略这两条规则，不改源码。
 - 遗留二（产物过期）：`dist/` 为 2026-11-22 00:27 构建，wheel 元数据仍为 `Requires-Python: >=3.11`，此前 Python 3.11 的安装冒烟不再代表当前下界。需重建 wheel 与 sdist，并在 Python 3.12 干净虚拟环境完成安装、导入与 Worker CLI 冒烟（与 13.3 一并重建）。
 - 已完成（2026-11-24）：AGENTS.md、README、docs/getting-started.md 与本文档基线表统一为 3.12+。
 - 验证记录（2026-11-24）：Python 3.13.7（开发 `.venv`）与 3.12.13（uv 临时环境）各 560 个离线测试通过，Mypy strict 70 个源码文件通过，含分支覆盖率 82%；`ruff check .` 两个版本均为上述 23 项，`ruff format --check .` 对源码与测试全部通过。
+- 实施记录（2026-11-24）：`[tool.ruff.lint]` 的 `ignore` 追加 `UP040`/`UP047`，源码未改；`dist/` 与 13.3 一并重建，wheel 元数据为 `Requires-Python: >=3.12`；Python 3.12.13 干净虚拟环境安装 wheel 后完成包导入与 Worker CLI 冒烟。
 - 退出条件：两个版本 `ruff check .` 与 `ruff format --check .` 全绿；重建产物元数据为 `>=3.12`；3.12 干净环境安装冒烟通过。预估 0.5h。
 
 #### 13.2 License 文件
 
-- 状态：待实施。
+- 状态：已完成（2026-11-24）。
 - 现状：README 写 `License: TBD`，仓库无 `LICENSE`，`pyproject.toml` 无 `license` 字段与 classifier。
 - 方案（决策 Q3）：MIT，与 `../taiyiflow-javasdk` 的 LICENSE 一致；新增 `LICENSE`，补 `pyproject.toml` 的 `license` 字段与 `License :: OSI Approved :: MIT License` classifier，更新 README。
+- 实施记录（2026-11-24）：新增 `LICENSE`（MIT）；`pyproject.toml` 使用 PEP 639 的 `license = "MIT"` 与 `license-files`，README 已更新。
+- 偏差：未添加 `License :: OSI Approved :: MIT License` classifier。PEP 639 下以 SPDX `license` 字段为准，wheel 元数据输出 `License-Expression: MIT`；`pip show` 的 License 字段取自同一来源。
 - 退出条件：`pip show taiyiflow-sdk` 显示 License，wheel 与 sdist 元数据一致。预估 0.5h。
 
 #### 13.3 sdist 内容治理
 
-- 状态：待实施。
+- 状态：已完成（2026-11-24）。
 - 事实（2026-11-24 实测）：`taiyiflow_sdk-0.1.0.tar.gz` 压缩后 20.8MB，含 `docs/node_modules` 5823 个文件（49MB，含 darwin-arm64 的 esbuild 二进制）、`docs/.vitepress` 缓存、`plans/` 与 AGENTS.md。这些路径只被 `docs/` 下的嵌套 `.gitignore` 排除，hatchling 默认打包仓库内未被根 `.gitignore` 排除的全部文件。
 - 方案（决策 Q11）：在 `pyproject.toml` 配置 sdist 排除 `docs/node_modules`、`docs/.vitepress`、`plans/` 与 `AGENTS.md`；`docs/*.md`、`examples/`、`Makefile` 与测试保留。
+- 实施记录（2026-11-24）：`[tool.hatch.build.targets.sdist]` 配置上述四项 `exclude`。重建后 sdist 为 356074 字节、187 个条目，不含 `node_modules`、`__pycache__`、`plans/` 与 AGENTS.md；Python 3.12.13 干净虚拟环境从 sdist 安装通过。
 - 退出条件：重建后 sdist 不含 `node_modules`、二进制与缓存；干净环境从 sdist 安装通过。预估 0.5h。
 
 #### 13.4 真实联调脚本
 
-- 状态：待实施。
-- 现状：`tests/integration/` 为空。`integration` marker 已注册、`integration` extra 已声明、`Makefile` 已有 `test-integration` 目标，但「默认跳过」尚无落地机制：`tests/conftest.py` 只做代理环境隔离，`make check` 运行全量 pytest。
+- 状态：脚本已完成（2026-11-24）；真实后端运行待联调，第 7.2 节记录表待回填。`integration` marker 已注册、`integration` extra 已声明、`Makefile` 已有 `test-integration` 目标，但「默认跳过」尚无落地机制：`tests/conftest.py` 只做代理环境隔离，`make check` 运行全量 pytest。
 - 方案：在 `tests/integration/` 新增脚本，与第 7.2 节检查项一一对应（清单见该表）。每个脚本使用 `@pytest.mark.integration`；`TAIYIFLOW_BASE_URL`、`TAIYIFLOW_API_KEY`、`TAIYIFLOW_FLOW_ID` 任一缺失时在用例内 `pytest.skip`，保证 `pytest` 与 `make check` 默认不访问真实网络；头部注释写明前置条件（环境变量、后端版本、Flow 配置）；只从环境变量读取配置，不输出凭证。
 - 入口：沿用 `make test-integration`；单项用 `pytest -m integration -k minimal_chat`。不新增重复的 Makefile 目标。
+- 实施记录（2026-11-24）：`tests/integration/` 新增 14 个脚本（minimal_chat、multi_session、media_understanding、tool_approval、execution_control、request_defaults、mcp_http、browser_tools、collaboration、worker_lifecycle、permissions_subtasks、notifications、quotas_probes、license_rejection），公共部分在 `support.py`，统一由 `conftest.py` 在环境变量缺失时跳过。`tests/`、`tests/unit/`、`tests/contract/`、`tests/integration/` 各新增空 `__init__.py` 作为包标记，使联调脚本可与单测同名。
 - 退出条件：`pytest -m integration --collect-only` 列出全部脚本；未配置环境变量时全量 pytest 仍为跳过且不触网；真实后端上最小对话脚本通过后，在第 7.2 节对应行记录结论。预估 2–3 天。
 
 #### 13.5 核心示例
 
-- 状态：待实施。
-- 现状：`examples/` 已有 minimal、multi_session、tool_takeover、execution_control（含 pause 与 `resume(checkpoint)`）、skills、browser、worker。
+- 状态：已完成离线实施（2026-11-24）；真实后端运行待联调。、multi_session、tool_takeover、execution_control（含 pause 与 `resume(checkpoint)`）、skills、browser、worker。
 - 方案：新增 `media.py`（文档/图片理解）、`mcp_http.py`（Streamable HTTP MCP）、`collaboration.py`（启用协同连接、接收任务）、`recovery.py`（断线对账后的 attach 与 AUTO 对账，不重复 execution_control.py 已覆盖的 pause/resume）、`worker_with_tasks.py`（自定义 task handler）；同步 docs/examples.md。
+- 实施记录（2026-11-24）：新增 5 个示例（`media.py`、`mcp_http.py`、`collaboration.py`、`recovery.py`、`worker_with_tasks.py`），docs/examples.md 已同步；`mypy examples` 12 个文件通过。
 - 退出条件：示例通过 Ruff 与 Mypy，只依赖环境变量；真实后端运行纳入第 7.2 节联调。预估 1 天。
 
 ### Phase 14 — 生产就绪项（P1）
 
-- 状态：待实施；可与 13.4/13.5 并行。
+- 状态：14.1–14.4 已完成离线实施与本地验证（2026-11-24）；CI 实际运行待仓库推送后确认，容器接入真实平台后的停机行为待联调。
 
 #### 14.1 Worker 部署
 
@@ -497,6 +501,16 @@ async def main() -> None:
 - 健康检查（可选，默认关闭）：`GET /health` 返回 200 与 JSON 状态（连接状态、在途任务数、Outbox 深度、最近心跳时间）；配置项 `health_check.port`（0 为禁用），默认仅监听本机回环地址，响应不含令牌与凭证。
 - 容器与进程管理：`Dockerfile`（`python:3.12-slim`、安装 worker extra、非 root 用户）、`docker-compose.yml` 示例、systemd unit 示例；可参照 `../taiyiflow-javasdk` 的 Dockerfile 与 deploy 目录。
 - 日志：由 Worker CLI 配置结构化 JSON 日志输出到 stdout，支持 `LOG_LEVEL`；库代码不配置全局 logging，logger 名 `taiyiagent.worker`；令牌与 credential 字段脱敏。格式化辅助函数归 15.3。
+- 实施记录（2026-11-24）：
+  - 关闭顺序：`aclose()` 调整为「停止接收 → drain → 关闭协同连接」，`_connection_ready` 在已关闭时不再重新上线；顺序用例在 `tests/unit/test_worker_runtime.py`。
+  - 启动期停止：`run_worker` 此前在启动连接期间不响应停止信号，SIGTERM 要等到连接超时才生效。现启动与停止信号并行等待，信号先到即取消连接并以状态 offline 退出。
+  - 健康检查：新增 `worker/health.py` 的 `HealthServer` 与配置 `health_check.port`（默认 0 为禁用）/`health_check.host`（默认仅回环地址）；`GET /health` 固定返回 200 与 `status`（ok/degraded/stopping）、连接状态、在途任务数、Outbox 深度、`last_heartbeat_at`，响应不含令牌与凭证。`last_heartbeat_at` 此前在 `start()` 时即被置为当前时间，现仅在连接成功或收到入站帧后更新。
+  - 日志：CLI 入口统一配置 JSON 行输出到 stdout，级别由 `LOG_LEVEL` 控制，logger 名 `taiyiagent.worker`；库代码不配置全局 logging。
+  - 入口偏差：`taiyiagent-worker` 改为 `taiyiagent.worker_entry:main`（薄包装，内部仍调用 `worker.cli:main`）。原入口在未安装 `worker` extra 时抛 `ModuleNotFoundError: cryptography`，现输出安装提示并以状态码 2 退出。
+  - 部署样例：`Dockerfile`（多阶段、`python:3.12-slim`、uid/gid 10001 非 root 用户）、`.dockerignore`、`docker-compose.yml`（健康检查、SIGTERM、45 秒停止宽限期）、`deploy/worker.yml`、`deploy/worker.env.example`、`deploy/taiyiflow-worker@.service`；`deploy/worker.env` 加入 `.gitignore`。
+- 验证记录（2026-11-24）：Podman 构建镜像并运行容器，进程以 uid 10001 运行，回环地址发布端口的 `/health` 返回 200、其他路径 404，`podman stop` 后容器退出码为 0，日志为 JSON 且不含 API Key；本机进程冒烟：启动期 SIGTERM 约 0.05 秒后以状态码 0 退出，平台不可达时约 15 秒后以状态码 2 退出并报告连接超时。以上均为平台不可达场景。
+- 未验证：带在途任务的 drain 与终态回报（仅单测覆盖）、systemd 单元在真实 systemd 上的运行、compose 实际启动（仅 `docker-compose config` 校验）、编排平台对 `/health` 固定 200 的就绪探测用法。
+- 发现（未修改）：Worker 处于 PAUSED 时若协同连接稍后就绪，`_connection_ready` 会调用 `online()` 覆盖暂停状态；是否与 Java SDK 一致尚未对照。
 - 退出条件：`docker build` 成功且容器 `/health` 返回 200；`SIGTERM` 后 Worker 在超时内退出、无孤儿进程；日志为合法 JSON 且无敏感信息。预估 2–3 天。
 
 #### 14.2 CI/CD 流水线
@@ -505,6 +519,9 @@ async def main() -> None:
 - `ci.yml`（push main 与 PR）：矩阵 Python 3.12/3.13（决策 Q6）× macOS、Ubuntu；步骤为安装 `.[dev]` → `ruff check . && ruff format --check .` → `mypy src` → `pytest -m 'not integration' --cov` → 覆盖率门禁（含分支覆盖率不低于当前实测 82%）→ `pip-audit`。
 - `build.yml`（tag `v*`）：安装依赖 → `python -m build` → 干净虚拟环境安装 wheel 并导入 → 上传 artifact；发布到 PyPI 为可选步骤，凭证使用 GitHub Actions secret，不写入仓库。
 - `docs.yml` 增加 PR 触发（只构建，不部署）。
+- 实施记录（2026-11-24，用户指令范围「Phase 13+14 含 CI」）：新增 `ci.yml`（push main、PR、手动触发；`test` 作业为 Python 3.12/3.13 × Ubuntu/macOS 矩阵，依次执行 Ruff check/format、`mypy src`、`pytest -m 'not integration' --cov --cov-fail-under=82`；`audit` 作业执行 gitleaks 与 `scripts/audit_dependencies.py`）、`build.yml`（tag `v*` 与手动触发；版本一致性检查、构建、干净虚拟环境安装 wheel 与 sdist、SBOM、上传 artifact；`publish` 作业仅在 tag 推送且仓库变量 `PUBLISH_TO_PYPI == 'true'` 时发布）；`docs.yml` 增加 PR 触发，只构建不部署。
+- 验证记录：三个 workflow 通过 YAML 解析检查，本地已逐一执行其中的 Ruff、Mypy、pytest、构建、安装与审计步骤；workflow 本身尚未在 GitHub Actions 上运行，推送后首次运行结果待确认。
+- 使用方配置：PyPI 发布需仓库变量 `PUBLISH_TO_PYPI`、`PYPI_API_TOKEN` secret 与 `pypi` environment；gitleaks action 用于组织仓库需 `GITLEAKS_LICENSE`；GitLab 远端不执行这些 workflow。
 - 退出条件：PR 提交后 CI 自动运行；tag 触发构建。新增或修改流水线须用户明确指令。预估 1 天。
 
 #### 14.3 安全合规基线
@@ -514,6 +531,18 @@ async def main() -> None:
 - 构建时生成 CycloneDX SBOM（`cyclonedx-py`），随发布物归档。
 - CI 用 `gitleaks` 扫描提交历史，防止密钥泄露。
 - 对权限链、凭证存储、路径沙盒做一次独立审计并记录结论。
+- 实施记录（2026-11-24）：新增 `SECURITY.md`（报告渠道为 GitHub Security Advisory 私密漏洞报告，需仓库管理员开启「Private vulnerability reporting」；确认 3 个工作日、评估 10 个工作日、修复 90 天）；新增 `audit` extra 与 `scripts/audit_dependencies.py`（`pip-audit`，仅 CRITICAL 使退出码非 0），`make audit` 与 `make sbom`；`build.yml` 在构建时生成 CycloneDX SBOM；本地 2026-11-24 审计 Python 3.12 环境（dev + audit）无已知漏洞。`gitleaks` 未在本地运行。
+- 独立审计结论（权限链、凭证存储、路径沙盒，2026-11-24）：
+  - 已确认符合设计：File/Search 经 `resolve()` 后做根目录包含判断，拒绝符号链接逃逸；Shell 不使用 `shell=True`；stdio MCP 默认拒绝；后台进程句柄为私有注册表；凭证存储为 AES-256-GCM、文件权限 0600；健康检查响应不含敏感信息。
+  - 已复核（H、M 级为本人读码确认）：
+    - H1 未分类工具按非写操作处理：`PermissionPolicy.is_mutating` 使用固定工具名单，MCP 工具、自定义工具与 `run_subtask` 不在名单内，READONLY 策略下直接放行。与 Java SDK 行为一致，属继承的设计边界而非移植偏差。
+    - M1 Shell 子进程继承完整环境变量，包含进程内已有的密钥。
+    - M2 Shell 命令白名单只比对 `argv[0]`；AUTO 策略的高危守卫对 `find -exec`、`git -c alias…`、`python -c` 无覆盖。
+    - M3 `redact()` 只覆盖 `__TOKEN__=`、`Authorization: Bearer` 与 `api_key` 形式，`access_token=`、JSON 内的 `"api_key"`、Basic、URL userinfo 不在覆盖范围；persistentToken 刷新以 GET query 携带令牌，异常链可能带出 URL。
+    - M4 项目指令目录只做词法校验，解析时跟随符号链接。
+    - M5 HTTP MCP 服务地址无目标限制。
+  - 审计代理结论（未逐条复核）：M6 浏览器网络策略的主机命中会跳过 IP 规则，存在 DNS 重绑定窗口；L1 凭证存储读取时不校验文件权限且未使用 AAD；L2 取消或暂停后落下的工具结果不回报（既有设计）；L3 `before` Hook 改写后的参数不再过权限检查；L4 审批裁决只按 call ID 关联，不绑定会话；L5 插件管理器 `log.exception` 输出原始 traceback；L6 路径检查与使用之间存在 TOCTOU，`list_files` 的 stat 跟随符号链接。
+  - 以上发现均未修改，是否加固及与 Java SDK 的对照待决策；`SECURITY.md` 已声明其中 Shell 环境、READONLY 未分类工具、HTTP MCP 与脱敏范围四项边界。
 - 退出条件：上述文件与 CI 步骤就位，审计结论记入本文档。预估 1–2 天。
 
 #### 14.4 工程化（决策 Q8，整体 P1）
@@ -521,6 +550,8 @@ async def main() -> None:
 - `scripts/release.sh`：检查 main 分支与干净工作区 → 更新 `pyproject.toml` 版本 → 更新 `CHANGELOG.md` → 完整质量门禁 → 构建 wheel、sdist 与 SBOM → 干净虚拟环境安装验证 → 创建 tag `v{version}` → （可选）`twine upload`；发布流程写入 docs/deployment.md。
 - `CHANGELOG.md`（Keep a Changelog 格式，记录 0.1.0）、`CONTRIBUTING.md`（开发环境、代码风格、PR 流程、测试要求）、`.github/ISSUE_TEMPLATE/bug.yml` 与 `feature.yml`、`.github/PULL_REQUEST_TEMPLATE.md`。
 - `SECURITY.md` 与 `pip-audit` 只在 14.3 登记，不重复。
+- 实施记录（2026-11-24）：新增 `scripts/release.sh`（参数 `<version> [--tag] [--upload]`；默认为演练模式，校验与构建完成后还原版本文件，不留改动；`--tag` 提交版本文件并创建 annotated tag；`--upload` 另做 `twine check` 与上传；脚本不推送）、`CHANGELOG.md`（Keep a Changelog 格式）、`CONTRIBUTING.md`、`.github/ISSUE_TEMPLATE/bug.yml`、`feature.yml`、`.github/PULL_REQUEST_TEMPLATE.md`；发布流程写入 docs/deployment.md。
+- 验证记录：在仓库的一次性副本中以 Python 3.12.13 走通守卫检查（非 main、工作区不干净、tag 已存在、非法版本号）、演练模式与 `--tag` 模式；`--upload` 未执行。本仓库未运行发布脚本。
 - 退出条件：发布脚本在本地走通到「创建 tag」之前的各步（不发布）；工程文件齐备。预估 1 天。
 
 ### Phase 15 — 质量提升项（P2）
@@ -677,8 +708,9 @@ async def main() -> None:
 - 2026-11-22 按用户指令完成 Phase 12（license 授权硬限制适配）离线实施：全量 560 个离线测试通过，Ruff check/format（136 文件）与 70 个源码文件 Mypy strict 门禁绿；wheel 与 sdist 构建成功并在 Python 3.11 干净虚拟环境安装冒烟通过（包导入、license 新导出、Worker CLI）。验证记录与偏差见 Phase 12 小节。
 - 2026-11-22 提交 `1a3c48a` 按 D4 将 Python 下界与工具链目标升为 3.12（仅 `pyproject.toml`）。此前各阶段的 Python 3.11.18 验证记录保留为历史事实，3.11 不再受支持。
 - 2026-11-24 完成计划闭环核查与决策 Q1–Q12 定案（第 11 节），工程化缺口修复作为 Phase 13–16 并入本文档。核查确认：Ruff 门禁因 py312 目标报 23 项；`dist/` 产物早于 D4、元数据仍为 `>=3.11`；sdist 夹带 `docs/node_modules`。同日复跑：Python 3.13.7 与 3.12.13 各 560 个离线测试通过，Mypy strict 70 个源码文件通过，含分支覆盖率 82%。
+- 2026-11-24 按用户指令（范围「Phase 13+14 含 CI」）完成 13.1–13.5 与 14.1–14.4 离线实施，均未提交：Python 3.13.7 与 3.12.13 各 573 个离线测试通过、1 个跳过（未安装 browser extra），38 个联调用例默认不选中；Ruff check 全绿、`ruff format --check` 168 个文件通过、`mypy src` 72 个源码文件与 `mypy examples` 12 个文件通过，含分支覆盖率 82.13%；wheel 与 sdist 重建并在 Python 3.12 干净环境安装冒烟通过；文档站点构建无死链；容器构建与平台不可达场景的启停冒烟通过。验证记录、偏差与审计结论见 Phase 13、14 各小节。
 
-下一步：13.1–13.3（Ruff 配置、License、sdist 治理与产物重建）先行，13.4/13.5（联调脚本与示例）与 Phase 14 并行；随后由使用方按第 7.2 节执行真实环境联调并回填记录表，再推进 Phase 15、16。Phase 0–12 离线实施已完成，但目标部署平台与真实环境验收未完成，联调通过前保持“待联调”，不宣称完整发布验收完成。联调发现问题时按批次修复并同步本文档状态。
+下一步：Phase 13–14 的改动待用户确认提交；推送后确认 `ci.yml` 首次运行结果；由使用方按第 7.2 节执行真实环境联调并回填记录表（含 Worker 容器接入真实平台后的 drain 与恢复）；14.3 审计发现的加固范围与 14.1 的暂停状态覆盖问题待决策；Phase 15、16 待指令。Phase 0–12 离线实施已完成，但目标部署平台与真实环境验收未完成，联调通过前保持“待联调”，不宣称完整发布验收完成。联调发现问题时按批次修复并同步本文档状态。
 
 ## 10. Phase 11–12 审查决策点（2026-11-21 定案）
 
