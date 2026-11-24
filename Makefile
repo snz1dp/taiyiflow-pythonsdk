@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-.PHONY: help install install-dev test test-offline test-integration lint format format-check typecheck check build clean docs-init docs-dev docs-build docs-build-gh docs-preview
+.PHONY: help install install-dev install-audit audit sbom test test-offline test-integration lint format format-check typecheck check build clean docs-init docs-dev docs-build docs-build-gh docs-preview
 
 ROOT_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 DOCS_DIR := $(ROOT_DIR)/docs
@@ -14,6 +14,9 @@ help:
 	@printf '%s\n' \
 		'make install          安装核心包（可编辑模式）' \
 		'make install-dev      安装开发与测试依赖' \
+		'make install-audit    安装依赖审计与 SBOM 工具' \
+		'make audit            审计依赖漏洞（critical 阻断，其余列出）' \
+		'make sbom             生成 CycloneDX SBOM 到 dist/sbom.cdx.json' \
 		'make test             运行全部测试' \
 		'make test-offline     排除真实环境集成测试' \
 		'make test-integration 运行真实环境集成测试（需显式配置）' \
@@ -35,6 +38,16 @@ install:
 
 install-dev:
 	cd "$(ROOT_DIR)" && "$(PYTHON)" -m pip install -e '.[dev]'
+
+install-audit:
+	cd "$(ROOT_DIR)" && "$(PYTHON)" -m pip install -e '.[audit]'
+
+audit:
+	cd "$(ROOT_DIR)" && "$(PYTHON)" scripts/audit_dependencies.py
+
+sbom:
+	cd "$(ROOT_DIR)" && "$(PYTHON)" -m cyclonedx_py environment --pyproject pyproject.toml \
+		--mc-type library --of json -o dist/sbom.cdx.json "$$($(PYTHON) -c 'import sys; print(sys.prefix)')"
 
 test:
 	cd "$(ROOT_DIR)" && "$(PYTHON)" -m pytest
