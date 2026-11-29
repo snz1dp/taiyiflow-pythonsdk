@@ -12,6 +12,8 @@ from taiyiagent.models import (
     describe_close,
 )
 
+from .fixtures import load_fixture
+
 
 def test_chat_request_uses_backend_wire_aliases() -> None:
     request = ChatRequest(
@@ -68,26 +70,16 @@ def test_stream_event_reads_only_text_chunk() -> None:
 
 
 def test_tool_event_parser_supports_function_and_command() -> None:
-    event = StreamEvent(
-        event="client_tool",
-        data={
-            "flow_id": "flow-event",
-            "function": {"id": "call-1", "name": "read_file", "arguments": {"path": "a"}},
-            "context": {"session_id": "session-event", "run_id": "run-1", "message_id": "m-1"},
-        },
-    )
+    event = StreamEvent.from_wire(load_fixture("stream_events/client_tool.json"))
     call = ToolCall.from_event(event, default_flow_id="flow", default_session_id="session")
 
-    assert call.id == "call-1"
-    assert call.flow_id == "flow-event"
-    assert call.session_id == "session-event"
-    assert call.run_id == "run-1"
-    assert call.arguments_dict == {"path": "a"}
+    assert call.id == "call-0001"
+    assert call.flow_id == "flow-0001"
+    assert call.session_id == "session-0001"
+    assert call.run_id == "run-0001"
+    assert call.arguments_dict == {"path": "a.txt"}
 
-    command = StreamEvent(
-        event="built_in",
-        data={"command": {"id": "call-2", "arguments": {"command": "pwd"}}},
-    )
+    command = StreamEvent.from_wire(load_fixture("stream_events/built_in.json"))
     assert (
         ToolCall.from_event(command, default_flow_id="f", default_session_id="s").name
         == "shell_exec"
@@ -95,16 +87,9 @@ def test_tool_event_parser_supports_function_and_command() -> None:
 
 
 def test_tool_result_constructors_match_wire_shape() -> None:
-    assert ToolResult.ok("call-1", {"value": 1}).to_wire() == {
-        "tool_call_id": "call-1",
-        "success": True,
-        "result": {"value": 1},
-    }
-    assert ToolResult.fail("call-1", "denied").to_wire() == {
-        "tool_call_id": "call-1",
-        "success": False,
-        "error": "denied",
-    }
+    fixtures = load_fixture("tool_call_result.json")
+    assert ToolResult.ok("call-0001", fixtures["ok"]["result"]).to_wire() == fixtures["ok"]
+    assert ToolResult.fail("call-0002", fixtures["fail"]["error"]).to_wire() == fixtures["fail"]
 
 
 def test_close_codes_cover_backend_contract() -> None:

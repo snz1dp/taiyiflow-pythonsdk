@@ -1,0 +1,8 @@
+{
+  "event": "custom",
+  "data": {
+    "event_type": "custom",
+    "notice": "平台自定义通知",
+    "detail": {"level": "info"}
+  }
+}

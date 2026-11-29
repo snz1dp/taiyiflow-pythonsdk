@@ -1,0 +1,4 @@
+{
+  "event": "heartbeat",
+  "data": {"message": "keep-alive"}
+}

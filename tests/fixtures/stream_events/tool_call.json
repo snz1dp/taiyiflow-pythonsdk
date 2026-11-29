@@ -1,0 +1,7 @@
+{
+  "event": "tool_call",
+  "data": {
+    "text": "正在调用 image_generate ...",
+    "name": "image_generate"
+  }
+}

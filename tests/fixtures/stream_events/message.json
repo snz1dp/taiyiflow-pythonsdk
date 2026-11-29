@@ -1,0 +1,9 @@
+{
+  "event": "message",
+  "data": {
+    "chunk": "你好，",
+    "run_id": "run-0001",
+    "event_id": "evt-0001",
+    "execution_attempt_id": "attempt-0001"
+  }
+}

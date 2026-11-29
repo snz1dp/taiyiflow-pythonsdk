@@ -1,0 +1,16 @@
+{
+  "event": "client_tool",
+  "data": {
+    "flow_id": "flow-0001",
+    "function": {
+      "id": "call-0001",
+      "name": "read_file",
+      "arguments": {"path": "a.txt"}
+    },
+    "context": {
+      "session_id": "session-0001",
+      "run_id": "run-0001",
+      "message_id": "msg-0001"
+    }
+  }
+}

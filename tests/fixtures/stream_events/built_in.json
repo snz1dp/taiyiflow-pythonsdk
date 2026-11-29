@@ -1,0 +1,14 @@
+{
+  "event": "built_in",
+  "data": {
+    "flow_id": "flow-0001",
+    "command": {
+      "id": "call-0004",
+      "arguments": {"command": "pwd"}
+    },
+    "context": {
+      "session_id": "session-0001",
+      "run_id": "run-0001"
+    }
+  }
+}

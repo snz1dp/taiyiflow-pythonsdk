@@ -1,0 +1,16 @@
+{
+  "event": "mcp_tool",
+  "data": {
+    "flow_id": "flow-0001",
+    "function": {
+      "id": "call-0003",
+      "name": "local__search_docs",
+      "arguments": {"query": "TaiyiFlow"}
+    },
+    "context": {
+      "session_id": "session-0001",
+      "run_id": "run-0001",
+      "message_id": "msg-0002"
+    }
+  }
+}

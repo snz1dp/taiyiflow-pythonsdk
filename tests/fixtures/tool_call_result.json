@@ -1,0 +1,12 @@
+{
+  "ok": {
+    "tool_call_id": "call-0001",
+    "success": true,
+    "result": {"content": "file body", "path": "/workspace/a.txt"}
+  },
+  "fail": {
+    "tool_call_id": "call-0002",
+    "success": false,
+    "error": "Permission denied by user"
+  }
+}

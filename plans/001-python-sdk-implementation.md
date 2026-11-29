@@ -556,13 +556,13 @@ async def main() -> None:
 
 ### Phase 15 — 质量提升项（P2）
 
-- 状态：待实施；0.1.0 发布后 1–2 周窗口。
 
 #### 15.1 测试基础设施
 
 - Golden fixtures：`tests/fixtures/` 目前为空，契约数据内联在 `tests/contract/`。提取 `chat_request_full.json`、`stream_events/`（11 类事件各一个样本）、`tool_call_result.json`、`collaboration_envelope.json`、`config_full.json`（含 license），契约测试改为从文件加载，并提供 `tests/fixtures/README.md`。Java SDK 当前没有 JSON fixture 文件，「与 Java 共享」不作为前提，README 只约定后端协议变更时的更新方式。预估 1 天。
 - 协议鲁棒性测试：Phase 2 已声明覆盖 WS 分片文本、错误 JSON 与 SSE 多行 data；2026-11-24 检索未见 BOM、CRLF 与非法 UTF-8 相关用例。补齐 SSE 帧解析（空 event、超长帧、非法 UTF-8、BOM、CRLF 与 LF）、WS 分片（超大文本分片、二进制帧、空帧、乱序关闭）、JSON 容错（未知字段、null、类型错误、嵌套深度），用参数化测试覆盖。预估 1–2 天。
 - 覆盖率提升：含分支覆盖率从当前 82% 提升到 85% 以上。重点按实测补齐 `worker/cli.py` 58%、`skills/archives.py` 60%、`skills/tools.py` 60%、`worker/tasks.py` 63%、`browser/runtime.py` 66%、`skills/manager.py` 66%、`plugins/runtime.py` 66%；`errors.py`（97%）与 `tools/outbox.py`（87%）已达标，不列为重点。预估 2–3 天。
+- 实施记录（2026-11-29，离线完成）：fixtures 实际落在 `tests/fixtures/`（15 个 JSON + README，加载 helper 为 `tests/contract/fixtures.py`），既有契约测试改为文件加载并新增 `test_golden_fixtures.py`；`tests/unit/test_protocol_robustness.py` 66 个参数化用例覆盖 BOM/CRLF/非法 UTF-8（httpx 替换行为已固定并注释）/截断帧/WS 关闭语义；覆盖率 82.3% → **85.21%**（新增 101 用例：`test_skills_lifecycle.py` 50、`test_worker_tasks_coverage.py` 31、`test_worker_support_coverage.py` 20），全量 764 passed / 35 skipped，Ruff 全绿。`browser/runtime.py` 仍 66%（依赖真实 Chromium，属待联调范围，离线不强补），达标结论含该模块拖累。
 
 #### 15.2 文档补齐
 

@@ -1,0 +1,11 @@
+{
+  "event": "file_written",
+  "data": {
+    "event": "file_written",
+    "file_path": "/workspace/output/report.docx",
+    "file_size": 20480,
+    "timestamp": "2026-11-28T10:00:00+08:00",
+    "message_id": "msg-0001",
+    "tool": "write_file"
+  }
+}

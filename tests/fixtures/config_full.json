@@ -1,0 +1,25 @@
+{
+  "stream_protocol": "websocket",
+  "default_flow_id": "flow-default",
+  "doc_unstructured_flow_id": "flow-doc",
+  "image_flow_id": "flow-image",
+  "audio_flow_id": "flow-audio",
+  "video_flow_id": "flow-video",
+  "doc_exts": [".pdf", "DOCX", ".txt", ".pdf", "", 3],
+  "max_file_size_upload": 100,
+  "once_max_file_count": 10,
+  "max_parallelism_subtask": 4,
+  "client_max_session_concurrency": 5,
+  "agent_auto_loop_max_rounds": 3,
+  "max_input_tokens": 200000,
+  "ontology": true,
+  "license": {
+    "start_time": "2026-01-01T00:00:00+08:00",
+    "end_time": "2027-01-01T00:00:00Z",
+    "user_limit": 10,
+    "user_count": 4,
+    "terminal_limit": 30,
+    "expired": false,
+    "licensed": true
+  }
+}

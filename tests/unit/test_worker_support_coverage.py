@@ -1,0 +1,406 @@
+"""Credential store, outbox edge cases, REST helpers and worker entry (Phase 15.1c)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import respx
+
+from taiyiagent.errors import ApiError, AuthenticationError, ConfigurationError, TransportError
+from taiyiagent.tools.outbox import (
+    InMemoryReportOutbox,
+    OutboxEntry,
+    OutboxLimits,
+    OutboxStatus,
+    OutboxType,
+    canonical_text,
+    checkpoint_results_entry,
+    client_result_entry,
+    entry_id,
+    new_submission_id,
+    safe_error,
+)
+from taiyiagent.transport import RestClient
+from taiyiagent.transport.rest import append_query
+from taiyiagent.worker import EncryptedFileCredentialStore, PersistentCredentials
+
+# ---------------------------------------------------------------------------
+# EncryptedFileCredentialStore
+# ---------------------------------------------------------------------------
+
+
+def store_for(tmp_path: Path) -> EncryptedFileCredentialStore:
+    return EncryptedFileCredentialStore(tmp_path / "creds.enc", tmp_path / "key.bin")
+
+
+def test_credential_store_roundtrip_and_permissions(tmp_path: Path) -> None:
+    store = store_for(tmp_path)
+    assert store.load() is None
+    credentials = PersistentCredentials("persistent", "device-1", "access")
+    store.save(credentials)
+    assert store.load() == credentials
+    assert (tmp_path / "creds.enc").stat().st_mode & 0o777 == 0o600
+    assert (tmp_path / "key.bin").stat().st_mode & 0o777 == 0o600
+    assert "persistent" not in repr(credentials)
+    store.clear()
+    assert store.load() is None
+    store.clear()  # idempotent
+
+
+def test_credential_store_rejects_workspace_and_same_path(tmp_path: Path) -> None:
+    with pytest.raises(ConfigurationError):
+        EncryptedFileCredentialStore(tmp_path / "a", tmp_path / "a")
+    with pytest.raises(ConfigurationError, match="outside"):
+        EncryptedFileCredentialStore(
+            tmp_path / "ws" / "creds.enc", tmp_path / "key.bin", workspace=tmp_path / "ws"
+        )
+
+
+def test_credential_store_detects_tampering_and_bad_key(tmp_path: Path) -> None:
+    store = store_for(tmp_path)
+    store.save(PersistentCredentials("p", "d", "a"))
+    encrypted = bytearray((tmp_path / "creds.enc").read_bytes())
+    encrypted[-1] ^= 0xFF
+    (tmp_path / "creds.enc").write_bytes(bytes(encrypted))
+    with pytest.raises(AuthenticationError, match="invalid"):
+        store.load()
+    (tmp_path / "key.bin").write_bytes(b"short-key")
+    with pytest.raises(AuthenticationError, match="key is invalid"):
+        store.load()
+
+
+def test_credential_store_rejects_non_object_payload(tmp_path: Path) -> None:
+    import secrets
+
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    store = store_for(tmp_path)
+    store.save(PersistentCredentials("p", "d", "a"))
+    key = (tmp_path / "key.bin").read_bytes()
+    nonce = secrets.token_bytes(12)
+    (tmp_path / "creds.enc").write_bytes(nonce + AESGCM(key).encrypt(nonce, b"[1,2]", None))
+    with pytest.raises(AuthenticationError, match="invalid"):
+        store.load()
+
+
+# ---------------------------------------------------------------------------
+# Outbox edge cases
+# ---------------------------------------------------------------------------
+
+
+def result_payload(call_id: str = "call-1", result: str = "done") -> dict[str, Any]:
+    return {
+        "flow_id": "flow-1",
+        "session_id": "session-1",
+        "message_id": "message-1",
+        "run_id": "run-1",
+        "call_id": call_id,
+        "success": True,
+        "result": result,
+    }
+
+
+def test_outbox_limits_validation() -> None:
+    with pytest.raises(ValueError):
+        OutboxLimits(max_entries=0)
+    with pytest.raises(ValueError):
+        OutboxLimits(max_entry_bytes=100, max_total_bytes=50)
+
+
+def test_outbox_retry_budget_exhaustion_and_dead_letter() -> None:
+    outbox = InMemoryReportOutbox(OutboxLimits(max_retries=2))
+    entry = outbox.put(client_result_entry(result_payload()))
+    outbox.mark_reporting(entry.id)
+    retried = outbox.mark_retry(entry.id, "boom __TOKEN__=secret", backoff=0.0)
+    assert retried.status is OutboxStatus.PENDING
+    assert retried.retry_count == 1
+    # safe_error normalizes to a bounded identifier-safe token, not free text
+    assert retried.last_error == "boom___TOKEN___secret"
+    exhausted = outbox.mark_retry(entry.id, "again", backoff=0.0)
+    assert exhausted.status is OutboxStatus.DEAD_LETTER
+    assert exhausted.last_error == "retry-budget-exhausted"
+    assert exhausted.is_due is False
+    # dead letters are excluded from pending lists and cannot be revived
+    assert outbox.list(OutboxType.CLIENT_TOOL_RESULT) == []
+    assert outbox.mark_reporting(entry.id).status is OutboxStatus.DEAD_LETTER
+    outbox.delete(entry.id)
+    assert outbox.find(entry.id) is None
+    outbox.delete(entry.id)  # idempotent
+
+
+def test_outbox_conflict_dead_letters_existing_entry() -> None:
+    from taiyiagent.errors import ReportConflictError
+
+    outbox = InMemoryReportOutbox()
+    outbox.put(client_result_entry(result_payload(result="first")))
+    with pytest.raises(ReportConflictError):
+        outbox.put(client_result_entry(result_payload(result="second")))
+    entries = outbox.list_all()
+    assert entries[0].status is OutboxStatus.DEAD_LETTER
+    assert entries[0].last_error == "result-conflict"
+    # repeating the conflicting payload keeps raising; the original stays dead-lettered
+    with pytest.raises(ReportConflictError):
+        outbox.put(client_result_entry(result_payload(result="second")))
+    # an identical final result is accepted and returns the stored copy
+    fresh = InMemoryReportOutbox()
+    fresh.put(client_result_entry(result_payload(result="same")))
+    same = fresh.put(client_result_entry(result_payload(result="same")))
+    assert same.payload["result"] == "same"
+
+
+def test_outbox_bounds_and_identity_validation() -> None:
+    from taiyiagent.errors import OutboxError
+
+    outbox = InMemoryReportOutbox(OutboxLimits(max_entries=1))
+    outbox.put(client_result_entry(result_payload("call-1")))
+    with pytest.raises(OutboxError, match="bounds"):
+        outbox.put(client_result_entry(result_payload("call-2")))
+    big = InMemoryReportOutbox(OutboxLimits(max_entry_bytes=200, max_total_bytes=10_000))
+    with pytest.raises(OutboxError, match="max-entry-bytes"):
+        big.put(client_result_entry(result_payload(result="x" * 500)))
+    forged = client_result_entry(result_payload())
+    forged.id = "forged-id"
+    with pytest.raises(OutboxError, match="identity"):
+        outbox.put(forged)
+    with pytest.raises(OutboxError, match="Unknown"):
+        outbox.mark_reporting("missing")
+
+
+def test_checkpoint_entry_hash_and_submission_id() -> None:
+    from taiyiagent.errors import OutboxError
+
+    payload = [{"call_id": "call-1", "success": True}]
+    submission = new_submission_id("checkpoint-1", payload)
+    assert submission == new_submission_id("checkpoint-1", payload)
+    entry = checkpoint_results_entry(
+        flow_id="flow-1",
+        session_id="session-1",
+        run_id="run-1",
+        checkpoint_id="checkpoint-1",
+        checkpoint_version=2,
+        submission_id=submission,
+        payload=payload,
+    )
+    outbox = InMemoryReportOutbox()
+    stored = outbox.put(entry)
+    assert outbox.for_checkpoint("checkpoint-1")[0].id == stored.id
+    assert outbox.for_checkpoint("other") == []
+    tampered = entry.copy()
+    tampered.submission_hash = "0" * 64
+    with pytest.raises(OutboxError, match="hash mismatch"):
+        outbox.put(tampered)
+
+
+def test_outbox_helpers() -> None:
+    from taiyiagent.errors import OutboxError
+
+    assert safe_error(None) == "report-failed"
+    assert safe_error("a b/c") == "a_b_c"
+    with pytest.raises(OutboxError):
+        canonical_text({"bad": object()})
+    with pytest.raises(OutboxError):
+        client_result_entry({"call_id": "call-1"})
+    assert entry_id(OutboxType.CLIENT_TOOL_RESULT, "k").startswith("client_tool_result-")
+    value = {"a": 1}
+    restored = OutboxEntry.from_dict(
+        client_result_entry(result_payload()).to_dict() | {"payload": value}
+    )
+    assert restored.type is OutboxType.CLIENT_TOOL_RESULT
+
+
+def test_file_outbox_quarantines_oversized_and_identity_mismatch(tmp_path: Path) -> None:
+    from taiyiagent.tools.outbox import FileReportOutbox
+
+    outbox = FileReportOutbox(tmp_path)
+    entry = outbox.put(client_result_entry(result_payload()))
+    # oversized record on disk (relative to the tighter reload limits)
+    (outbox.directory / "big.json").write_text("{" + "x" * 900 + "}", encoding="utf-8")
+    # identity mismatch: valid entry stored under wrong filename
+    other = client_result_entry(result_payload("call-9"))
+    (outbox.directory / "wrong-name.json").write_text(
+        canonical_text(other.to_dict()), encoding="utf-8"
+    )
+    recovered = FileReportOutbox(
+        tmp_path, OutboxLimits(max_entry_bytes=800, max_total_bytes=100_000)
+    )
+    assert recovered.find(entry.id) is not None
+    quarantined = list(recovered.quarantine_directory.iterdir())
+    reasons = {path.name.split(".json.")[1].split("-")[0] for path in quarantined}
+    assert "oversized" in reasons
+    assert "identity" in reasons
+
+
+# ---------------------------------------------------------------------------
+# RestClient helpers
+# ---------------------------------------------------------------------------
+
+
+def test_append_query_sorts_and_skips_none() -> None:
+    assert append_query("/p", {}) == "/p"
+    assert append_query("/p", {"b": 2, "a": 1, "c": None}) == "/p?a=1&b=2"
+    assert append_query("/p?x=1", {"a": 1}) == "/p?x=1&a=1"
+    assert append_query("/p", {"a": [1, None, 2]}) == "/p?a=1&a=2"
+
+
+@respx.mock
+async def test_rest_multipart_streaming_content_factory() -> None:
+    route = respx.post("https://api.test/upload").mock(return_value=httpx.Response(200, json={}))
+
+    async def chunks() -> Any:
+        yield b"part-1"
+        yield b"part-2"
+
+    client = RestClient("https://api.test", api_key="key")
+    try:
+        await client.post_multipart(
+            "/upload",
+            fields={"name": "demo"},
+            field_name="package_file",
+            filename="demo.zip",
+            content=chunks,
+            content_type="application/zip",
+        )
+    finally:
+        await client.aclose()
+    body = route.calls[0].request.content
+    assert b"part-1part-2" in body
+    assert b'name="name"' in body
+    assert b'filename="demo.zip"' in body
+    assert route.calls[0].request.headers["content-type"].startswith("multipart/form-data")
+
+
+@respx.mock
+async def test_rest_anonymous_and_raw_helpers() -> None:
+    route = respx.get("https://api.test/config").mock(
+        return_value=httpx.Response(200, json={"ok": True})
+    )
+    client = RestClient("https://api.test", api_key="key")
+    try:
+        value = await client.get_anonymous("/config")
+        assert value == {"ok": True}
+        assert "Authorization" not in route.calls[0].request.headers
+        raw = await client.get_raw("/config", raise_for_status=False)
+        assert raw.status_code == 200
+        assert route.calls[1].request.headers["Authorization"] == "Bearer key"
+        empty = respx.post("https://api.test/empty").mock(return_value=httpx.Response(204))
+        assert await client.post("/empty", {}) == {}
+        assert empty.called
+    finally:
+        await client.aclose()
+
+
+@respx.mock
+async def test_rest_stream_error_detail_and_unauthorized_retry() -> None:
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(401, json={"detail": "expired"})
+        return httpx.Response(200, text="data: hi\n\n")
+
+    respx.get("https://api.test/stream").mock(side_effect=handler)
+    refreshed = {"n": 0}
+
+    async def refresh() -> None:
+        refreshed["n"] += 1
+
+    client = RestClient("https://api.test", api_key="key", on_unauthorized=refresh)
+    try:
+        async with client.stream("GET", "/stream") as response:
+            assert response.status_code == 200
+        assert refreshed["n"] == 1
+    finally:
+        await client.aclose()
+
+    respx.get("https://api.test/bad").mock(
+        return_value=httpx.Response(500, json={"detail": "server exploded"})
+    )
+    client = RestClient("https://api.test", api_key="key")
+    try:
+        with pytest.raises(ApiError) as excinfo:
+            async with client.stream("GET", "/bad"):
+                pass
+        assert excinfo.value.status_code == 500
+        assert excinfo.value.detail == "server exploded"
+    finally:
+        await client.aclose()
+
+
+@respx.mock
+async def test_rest_non_json_response_raises_transport_error() -> None:
+    respx.get("https://api.test/html").mock(return_value=httpx.Response(200, text="<html></html>"))
+    client = RestClient("https://api.test", api_key="key")
+    try:
+        with pytest.raises(TransportError, match="Expected JSON"):
+            await client.get("/html")
+    finally:
+        await client.aclose()
+
+
+def test_rest_constructor_validation() -> None:
+    with pytest.raises(ConfigurationError):
+        RestClient(" ")
+    with pytest.raises(ConfigurationError):
+        RestClient("https://api.test")
+    with pytest.raises(ConfigurationError):
+        RestClient("https://api.test", api_key="key", timeout=0)
+
+
+# ---------------------------------------------------------------------------
+# worker_entry console script
+# ---------------------------------------------------------------------------
+
+
+def test_worker_entry_delegates_to_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    import taiyiagent.worker.cli as cli
+    from taiyiagent import worker_entry
+
+    seen: list[Any] = []
+
+    def fake_main(argv: Any = None) -> int:
+        seen.append(argv)
+        return 0
+
+    monkeypatch.setattr(cli, "main", fake_main)
+    assert worker_entry.main(["--help"]) == 0
+    assert seen == [["--help"]]
+
+
+def test_worker_entry_reports_missing_extra(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import builtins
+
+    from taiyiagent import worker_entry
+
+    real_import = builtins.__import__
+
+    def guarded_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "taiyiagent.worker.cli":
+            raise ModuleNotFoundError("No module named 'cryptography'", name="cryptography")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+    assert worker_entry.main([]) == 2
+    assert "worker extra" in capsys.readouterr().err
+
+
+def test_worker_entry_reraises_unrelated_import_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    import builtins
+
+    from taiyiagent import worker_entry
+
+    real_import = builtins.__import__
+
+    def guarded_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "taiyiagent.worker.cli":
+            raise ModuleNotFoundError("No module named 'other'", name="other")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+    with pytest.raises(ModuleNotFoundError):
+        worker_entry.main([])

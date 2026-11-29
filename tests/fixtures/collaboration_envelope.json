@@ -1,0 +1,20 @@
+{
+  "type": "collaboration",
+  "event": "task.dispatch",
+  "payload": {
+    "task_id": "task-0001",
+    "task_kind": "remote_task",
+    "version": 2,
+    "source_principal_type": "system",
+    "source_session_id": "session-source",
+    "source_run_id": "run-source",
+    "source_message_id": "msg-source",
+    "instance_id": "instance-0001",
+    "command_payload": {
+      "flow_id": "flow-0001",
+      "input_value": "执行巡检任务",
+      "session_id": "session-0001",
+      "request_mode": "agent"
+    }
+  }
+}

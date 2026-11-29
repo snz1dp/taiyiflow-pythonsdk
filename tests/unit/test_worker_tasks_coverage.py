@@ -1,0 +1,531 @@
+"""TaskExecutor control paths and PlatformTaskReporter REST semantics (Phase 15.1c)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any
+
+import httpx
+import pytest
+import respx
+
+from taiyiagent.collaboration import TaskCancel, TaskDispatch
+from taiyiagent.errors import ApiError, ConfigurationError, ReportConflictError
+from taiyiagent.transport import JsonValue
+from taiyiagent.worker import (
+    PlatformTaskReporter,
+    TaskExecutionState,
+    TaskExecutor,
+    WorkerAuth,
+)
+from taiyiagent.worker.tasks import TaskCancelledError
+
+BASE = "https://platform.test"
+TASK_PATH = f"{BASE}/api/v1/agents/client/collaborations/task-1"
+
+
+def dispatch(
+    task_id: str = "task-1",
+    *,
+    version: int = 1,
+    task_type: str = "task",
+    run_record_id: str = "",
+) -> TaskDispatch:
+    return TaskDispatch(
+        task_id=task_id,
+        task_kind="remote_task",
+        task_type=task_type,
+        version=version,
+        flow_id="flow-1",
+        input_value="hello",
+        session_id="session-1",
+        child_session_id="",
+        child_run_id="",
+        source_session_id="",
+        source_run_id="",
+        source_message_id="",
+        schedule_id="",
+        run_record_id=run_record_id,
+        request_mode="agent",
+        instance_id="",
+        payload={},
+    )
+
+
+def cancel_request(
+    task_id: str = "task-1", *, version: int = 1, request_id: str = "cancel-1"
+) -> TaskCancel:
+    return TaskCancel(
+        task_id=task_id,
+        task_kind="remote_task",
+        version=version,
+        source_principal_type="user",
+        correlation_id="",
+        cancel_request_id=request_id,
+        cancel_requested_at="",
+        payload={},
+    )
+
+
+class RecordingReporter:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, JsonValue]] = []
+        self.fail_cancelled = False
+
+    async def running(self, task: TaskDispatch, progress: JsonValue = None) -> None:
+        self.events.append(("running", progress))
+
+    async def success(self, task: TaskDispatch, result: JsonValue) -> None:
+        self.events.append(("success", result))
+
+    async def failure(self, task: TaskDispatch, error: str) -> None:
+        self.events.append(("failed", error))
+
+    async def cancelled(self, task: TaskDispatch, cancel_request_id: str) -> None:
+        if self.fail_cancelled:
+            raise RuntimeError("cancel report failed")
+        self.events.append(("cancelled", cancel_request_id))
+
+
+class ImmediateHandler:
+    def __init__(self, result: JsonValue = None, error: Exception | None = None) -> None:
+        self.result = result
+        self.error = error
+        self.calls = 0
+
+    async def execute(self, task: TaskDispatch, progress: Any) -> JsonValue:
+        self.calls += 1
+        await progress({"step": self.calls})
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+class Control:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.paused = 0
+        self.resumed = 0
+        self.cancelled = 0
+        self.invalidated = 0
+        self.fail = fail
+
+    async def pause(self) -> None:
+        self.paused += 1
+        if self.fail:
+            raise RuntimeError("pause failed")
+
+    async def resume(self) -> None:
+        self.resumed += 1
+
+    async def cancel(self) -> None:
+        self.cancelled += 1
+
+    def invalidate(self) -> None:
+        self.invalidated += 1
+
+
+# ---------------------------------------------------------------------------
+# TaskExecutor: detached execution, failure, capacity, pending cancels
+# ---------------------------------------------------------------------------
+
+
+async def test_execute_detached_success_and_duplicate() -> None:
+    handler = ImmediateHandler({"ok": True})
+    reporter = RecordingReporter()
+    executor = TaskExecutor(handler, reporter)
+    result = await executor.execute_detached(dispatch())
+    assert result["status"] == "success"
+    assert result["result"] == {"ok": True}
+    assert [name for name, _ in reporter.events] == ["running", "running", "success"]
+    duplicate = await executor.execute_detached(dispatch())
+    assert duplicate["status"] == "success"
+    assert handler.calls == 1
+
+
+async def test_execute_detached_failure_redacts_error() -> None:
+    handler = ImmediateHandler(error=RuntimeError("__TOKEN__=super-secret-value failed"))
+    reporter = RecordingReporter()
+    executor = TaskExecutor(handler, reporter)
+    result = await executor.execute_detached(dispatch())
+    assert result["status"] == "failed"
+    assert "super-secret-value" not in str(result["error"])
+    assert reporter.events[-1][0] == "failed"
+
+
+async def test_task_cancelled_error_reports_cancelled() -> None:
+    handler = ImmediateHandler(error=TaskCancelledError())
+    reporter = RecordingReporter()
+    executor = TaskExecutor(handler, reporter)
+    result = await executor.execute_detached(dispatch())
+    assert result["status"] == "cancelled"
+
+
+async def test_pending_cancel_before_dispatch_blocks_execution() -> None:
+    handler = ImmediateHandler({"ok": True})
+    reporter = RecordingReporter()
+    executor = TaskExecutor(handler, reporter)
+    assert await executor.cancel(cancel_request(version=2)) is True
+    result = await executor.execute_detached(dispatch(version=1))
+    assert result["status"] == "cancelled"
+    assert handler.calls == 0
+    # stale pending cancel must not block a newer dispatch
+    executor2 = TaskExecutor(handler, reporter)
+    await executor2.cancel(cancel_request(task_id="task-2", version=1))
+    result2 = await executor2.execute_detached(dispatch(task_id="task-2", version=3))
+    assert result2["status"] == "success"
+
+
+async def test_cancel_rejects_stale_version_and_blank_id() -> None:
+    handler = ImmediateHandler({"ok": True})
+    executor = TaskExecutor(handler, RecordingReporter())
+    await executor.execute_detached(dispatch(version=5))
+    assert await executor.cancel(cancel_request(version=1)) is False
+    assert await executor.cancel(cancel_request(task_id="  ")) is False
+
+
+async def test_registry_capacity_evicts_terminal_and_rejects_when_full() -> None:
+    handler = ImmediateHandler({"ok": True})
+    executor = TaskExecutor(handler, RecordingReporter(), registry_capacity=2)
+    await executor.execute_detached(dispatch("a"))
+    await executor.execute_detached(dispatch("b"))
+    assert executor.registry_size == 2
+    # terminal entries are evicted to make room
+    await executor.execute_detached(dispatch("c"))
+    assert executor.state_of(dispatch("a")) is None
+    assert executor.state_of(dispatch("c")) is TaskExecutionState.SUCCESS
+    with pytest.raises(ConfigurationError):
+        TaskExecutor(handler, RecordingReporter(), registry_capacity=0)
+
+
+async def test_higher_version_redispatch_after_terminal() -> None:
+    handler = ImmediateHandler({"ok": True})
+    executor = TaskExecutor(handler, RecordingReporter())
+    await executor.execute_detached(dispatch(version=1))
+    reservation = executor.prepare(dispatch(version=2))
+    assert reservation.accepted is True
+    await executor.execute(reservation)
+    assert handler.calls == 2
+
+
+async def test_reject_removes_reservation() -> None:
+    executor = TaskExecutor(ImmediateHandler(), RecordingReporter())
+    reservation = executor.prepare(dispatch())
+    executor.reject(reservation)
+    assert executor.state_of(dispatch()) is None
+
+
+async def test_schedule_task_requires_run_record_id() -> None:
+    executor = TaskExecutor(ImmediateHandler(), RecordingReporter())
+    with pytest.raises(ConfigurationError):
+        executor.prepare(dispatch(task_type="schedule"))
+    with pytest.raises(ConfigurationError):
+        executor.prepare(dispatch(task_id=" "))
+
+
+# ---------------------------------------------------------------------------
+# TaskExecutor: pause/resume/cancel_all, control registration, reconcile
+# ---------------------------------------------------------------------------
+
+
+class BlockingHandler:
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.control: Control | None = None
+        self.executor: TaskExecutor | None = None
+        self.task: TaskDispatch | None = None
+
+    async def execute(self, task: TaskDispatch, progress: Any) -> JsonValue:
+        self.task = task
+        assert self.executor is not None and self.control is not None
+        await self.executor.register_control(task, self.control)
+        self.started.set()
+        await self.release.wait()
+        return {"done": True}
+
+
+async def test_pause_resume_and_control_lifecycle() -> None:
+    handler = BlockingHandler()
+    handler.control = Control()
+    reporter = RecordingReporter()
+    executor = TaskExecutor(handler, reporter)
+    handler.executor = executor
+    reservation = executor.prepare(dispatch())
+    runner = asyncio.create_task(executor.execute(reservation))
+    await executor.attach(reservation, runner)
+    await handler.started.wait()
+
+    await executor.pause_all()
+    assert handler.control.paused == 1
+    assert executor.state_of(dispatch()) is TaskExecutionState.PAUSED
+    await executor.resume_all()
+    assert handler.control.resumed == 1
+    assert executor.state_of(dispatch()) is TaskExecutionState.RUNNING
+
+    # replacing the control invalidates the previous one
+    replacement = Control()
+    assert handler.task is not None
+    await executor.register_control(handler.task, replacement)
+    assert handler.control.invalidated == 1
+    # a control for an unknown task is invalidated immediately
+    orphan = Control()
+    await executor.register_control(dispatch("ghost"), orphan)
+    assert orphan.invalidated == 1
+
+    executor.unregister_control(handler.task, replacement)
+    assert replacement.invalidated == 1
+    handler.release.set()
+    assert await runner is TaskExecutionState.SUCCESS
+    # registering after terminal invalidates
+    late = Control()
+    await executor.register_control(handler.task, late)
+    assert late.invalidated == 1
+
+
+async def test_pause_failure_marks_report_unknown() -> None:
+    handler = BlockingHandler()
+    handler.control = Control(fail=True)
+    executor = TaskExecutor(handler, RecordingReporter())
+    handler.executor = executor
+    reservation = executor.prepare(dispatch())
+    runner = asyncio.create_task(executor.execute(reservation))
+    await executor.attach(reservation, runner)
+    await handler.started.wait()
+    await executor.pause_all()
+    assert executor.state_of(dispatch()) is TaskExecutionState.REPORT_UNKNOWN
+    handler.release.set()
+    await runner
+
+
+async def test_cancel_all_skips_schedule_tasks() -> None:
+    handler = BlockingHandler()
+    handler.control = Control()
+    reporter = RecordingReporter()
+    executor = TaskExecutor(handler, reporter)
+    handler.executor = executor
+    reservation = executor.prepare(dispatch())
+    runner = asyncio.create_task(executor.execute(reservation))
+    await executor.attach(reservation, runner)
+    await handler.started.wait()
+    schedule = executor.prepare(dispatch("sched", task_type="schedule", run_record_id="run-1"))
+    assert schedule.accepted is True
+    await executor.cancel_all("shutdown")
+    assert await runner is TaskExecutionState.CANCELLED
+    assert handler.control.cancelled == 1
+    assert executor.state_of(dispatch("sched", task_type="schedule", run_record_id="run-1")) is (
+        TaskExecutionState.QUEUED
+    )
+
+
+async def test_cancel_report_failure_marks_unknown_then_flush_recovers() -> None:
+    reporter = RecordingReporter()
+    reporter.fail_cancelled = True
+    executor = TaskExecutor(ImmediateHandler(), reporter)
+    executor.prepare(dispatch())
+    assert await executor.cancel(cancel_request()) is True
+    assert executor.state_of(dispatch()) is TaskExecutionState.REPORT_UNKNOWN
+    reporter.fail_cancelled = False
+    await executor.flush_unknown_reports()
+    assert executor.state_of(dispatch()) is TaskExecutionState.CANCELLED
+
+
+async def test_flush_unknown_failure_branch() -> None:
+    class FailOnceReporter(RecordingReporter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_failure = True
+
+        async def failure(self, task: TaskDispatch, error: str) -> None:
+            if self.fail_failure:
+                raise RuntimeError("report failed")
+            await super().failure(task, error)
+
+    reporter = FailOnceReporter()
+    executor = TaskExecutor(ImmediateHandler(error=RuntimeError("boom")), reporter)
+    result = await executor.execute_detached(dispatch())
+    assert result["status"] == "report_unknown"
+    reporter.fail_failure = False
+    await executor.flush_unknown_reports()
+    assert executor.state_of(dispatch()) is TaskExecutionState.FAILED
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        ("success", TaskExecutionState.SUCCESS),
+        ("failed", TaskExecutionState.FAILED),
+        ("offline", TaskExecutionState.FAILED),
+        ("timeout", TaskExecutionState.FAILED),
+        ("cancelled", TaskExecutionState.CANCELLED),
+        ("running", TaskExecutionState.REPORT_UNKNOWN),
+        ("pending", TaskExecutionState.REPORT_UNKNOWN),
+    ],
+)
+async def test_reconcile_creates_execution_from_snapshot(
+    status: str, expected: TaskExecutionState
+) -> None:
+    executor = TaskExecutor(ImmediateHandler(), RecordingReporter())
+    executor.reconcile({"task_id": "task-1", "status": status, "version": 2})
+    assert executor.state_of(dispatch()) is expected
+
+
+async def test_reconcile_ignores_unknown_and_stale_snapshots() -> None:
+    handler = ImmediateHandler({"ok": True})
+    executor = TaskExecutor(handler, RecordingReporter())
+    executor.reconcile({})
+    executor.reconcile({"task_id": "task-1", "status": "weird"})
+    assert executor.state_of(dispatch()) is None
+    await executor.execute_detached(dispatch(version=5))
+    executor.reconcile({"task_id": "task-1", "status": "running", "version": 1})
+    assert executor.state_of(dispatch()) is TaskExecutionState.SUCCESS
+    executor.reconcile({"task_id": "task-1", "status": "cancelled", "version": 9})
+    assert executor.state_of(dispatch()) is TaskExecutionState.CANCELLED
+    # schedule snapshots key on run_record_id
+    executor.reconcile({"run_record_id": "run-9", "status": "success"})
+    assert (
+        executor.state_of(dispatch("s", task_type="schedule", run_record_id="run-9"))
+        is TaskExecutionState.SUCCESS
+    )
+
+
+# ---------------------------------------------------------------------------
+# PlatformTaskReporter: REST semantics against a fake platform
+# ---------------------------------------------------------------------------
+
+
+def reporter_for(rest_client: httpx.AsyncClient) -> PlatformTaskReporter:
+    from taiyiagent.transport import RestClient
+
+    rest = RestClient(BASE, api_key="key", client=rest_client)
+    return PlatformTaskReporter(BASE, WorkerAuth.api_key("key"), rest=rest)
+
+
+@respx.mock
+async def test_reporter_running_success_with_version_guard() -> None:
+    snapshot = {"status": "pending", "version": 7}
+    respx.get(TASK_PATH).mock(return_value=httpx.Response(200, json=snapshot))
+    patch = respx.patch(TASK_PATH).mock(return_value=httpx.Response(200, json={}))
+    async with httpx.AsyncClient() as client:
+        reporter = reporter_for(client)
+        await reporter.running(dispatch(), {"percent": 10})
+        await reporter.success(dispatch(), {"answer": 42})
+    bodies = [json.loads(call.request.content) for call in patch.calls]
+    assert bodies[0] == {
+        "status": "running",
+        "status_payload": {"percent": 10},
+        "expected_version": 7,
+    }
+    assert bodies[1]["status"] == "success"
+    assert bodies[1]["result_payload"] == {"answer": 42}
+
+
+@respx.mock
+async def test_reporter_skips_when_terminal_already_matches() -> None:
+    snapshot = {
+        "status": "success",
+        "version": 3,
+        "result_payload": {"answer": 42},
+    }
+    respx.get(TASK_PATH).mock(return_value=httpx.Response(200, json=snapshot))
+    patch = respx.patch(TASK_PATH).mock(return_value=httpx.Response(200, json={}))
+    async with httpx.AsyncClient() as client:
+        reporter = reporter_for(client)
+        await reporter.success(dispatch(), {"answer": 42})
+    assert patch.call_count == 0
+
+
+@respx.mock
+async def test_reporter_conflict_when_terminal_differs() -> None:
+    respx.get(TASK_PATH).mock(
+        return_value=httpx.Response(200, json={"status": "cancelled", "version": 3})
+    )
+    async with httpx.AsyncClient() as client:
+        reporter = reporter_for(client)
+        with pytest.raises(ReportConflictError):
+            await reporter.success(dispatch(), {"answer": 42})
+
+
+@respx.mock
+async def test_reporter_retries_once_on_409() -> None:
+    respx.get(TASK_PATH).mock(
+        side_effect=[
+            httpx.Response(200, json={"status": "pending", "version": 1}),
+            httpx.Response(200, json={"status": "running", "version": 2}),
+        ]
+    )
+    patch = respx.patch(TASK_PATH).mock(
+        side_effect=[
+            httpx.Response(409, json={"detail": "version conflict"}),
+            httpx.Response(200, json={}),
+        ]
+    )
+    async with httpx.AsyncClient() as client:
+        reporter = reporter_for(client)
+        await reporter.running(dispatch())
+    assert patch.call_count == 2
+    assert json.loads(patch.calls[1].request.content)["expected_version"] == 2
+
+
+@respx.mock
+async def test_reporter_gives_up_after_second_409() -> None:
+    respx.get(TASK_PATH).mock(
+        return_value=httpx.Response(200, json={"status": "pending", "version": 1})
+    )
+    respx.patch(TASK_PATH).mock(return_value=httpx.Response(409, json={"detail": "conflict"}))
+    async with httpx.AsyncClient() as client:
+        reporter = reporter_for(client)
+        with pytest.raises(ApiError) as excinfo:
+            await reporter.running(dispatch())
+    assert excinfo.value.status_code == 409
+
+
+@respx.mock
+async def test_reporter_failure_and_cancelled_payloads() -> None:
+    respx.get(TASK_PATH).mock(
+        return_value=httpx.Response(200, json={"status": "running", "version": 1})
+    )
+    patch = respx.patch(TASK_PATH).mock(return_value=httpx.Response(200, json={}))
+    async with httpx.AsyncClient() as client:
+        reporter = reporter_for(client)
+        await reporter.failure(dispatch(), "bad __TOKEN__=leaked-secret")
+        await reporter.cancelled(dispatch(), "cancel-9")
+    bodies = [json.loads(call.request.content) for call in patch.calls]
+    assert "leaked-secret" not in bodies[0]["error_message"]
+    assert bodies[1]["status_payload"] == {"cancel_request_id": "cancel-9"}
+
+
+@respx.mock
+async def test_reporter_schedule_routes() -> None:
+    report = respx.post(f"{BASE}/api/v1/agents/client/schedules/runs/run-1/report").mock(
+        return_value=httpx.Response(200, json={})
+    )
+    task = dispatch("sched", task_type="schedule", run_record_id="run-1")
+    async with httpx.AsyncClient() as client:
+        reporter = reporter_for(client)
+        await reporter.running(task)
+        await reporter.success(task, {"ok": True})
+        await reporter.failure(task, "boom")
+        await reporter.cancelled(task, "cancel-1")
+    bodies = [json.loads(call.request.content) for call in report.calls]
+    assert [body["status"] for body in bodies] == ["running", "success", "failed", "cancelled"]
+    assert bodies[1]["result_payload"] == {"ok": True}
+    assert bodies[3]["status_payload"] == {"cancel_request_id": "cancel-1"}
+
+
+async def test_reporter_requires_identifiers() -> None:
+    async with httpx.AsyncClient() as client:
+        reporter = reporter_for(client)
+        with pytest.raises(ConfigurationError):
+            await reporter.running(dispatch(task_id=" "))
+        with pytest.raises(ConfigurationError):
+            await reporter.running(dispatch("s", task_type="schedule", run_record_id=" "))
+
+
+@respx.mock
+async def test_reporter_rejects_non_object_snapshot() -> None:
+    respx.get(TASK_PATH).mock(return_value=httpx.Response(200, json=["not", "an", "object"]))
+    async with httpx.AsyncClient() as client:
+        reporter = reporter_for(client)
+        with pytest.raises(ConfigurationError):
+            await reporter.running(dispatch())
