@@ -48,6 +48,9 @@ audit = [
 ]
 docs = [
   "pdoc>=14,<17",
+  # pdoc imports every documented module, including worker and otel; the
+  # docs build needs their optional runtime deps even though the core does not.
+  "taiyiflow-sdk[otel,worker]",
 ]
 
 [project.scripts]

@@ -578,6 +578,7 @@ class WorkerHook:
 - 验证记录：三个 workflow 通过 YAML 解析检查，本地已逐一执行其中的 Ruff、Mypy、pytest、构建、安装与审计步骤；workflow 本身尚未在 GitHub Actions 上运行，推送后首次运行结果待确认。
 - 使用方配置：PyPI 发布需仓库变量 `PUBLISH_TO_PYPI`、`PYPI_API_TOKEN` secret 与 `pypi` environment；GitLab 远端不执行这些 workflow。
 - CI 首跑修复（2026-11-29）：GitHub Actions 首次实际运行（run 46225472745，提交 `872e73f`）中 `audit` 作业失败——`gitleaks/gitleaks-action@v2` 对组织所属仓库（含公开仓）强制要求 `GITLEAKS_LICENSE` secret，报「missing gitleaks license」。修复：`ci.yml` 改为直接下载开源 gitleaks CLI（固定 v8.30.1，linux_x64 官方 release 资产）执行 `gitleaks git --redact --exit-code 1 .`，不再依赖 action 与许可 secret；`docs/deployment.md` 同步。四个 test 矩阵作业该次运行结果见 GitHub Actions；本地沙盒禁止 curl 下载外部文件，gitleaks CLI 本地复扫未执行，密钥扫描以 CI 实际运行为准。
+- CI 第二跑修复（2026-11-29）：docs 工作流（run 46237776509，提交 `93b5b5e`）build 作业在「Generate API reference (pdoc)」步骤失败。根因：`docs` extra 仅含 pdoc，而 `scripts/build_api_docs.py` 显式让 pdoc 导入 `taiyiagent.worker`（依赖 `cryptography`，属 `worker` extra）与 `taiyiagent.otel`（依赖 `opentelemetry-api`，属 `otel` extra）；本地验证一直使用装有 dev extra 的 `.venv` 故未暴露，CI 干净环境 `pip install -e '.[docs]'` 后 pdoc 导入即 `ModuleNotFoundError`。修复：`docs` extra 增加自引用 `taiyiflow-sdk[otel,worker]`，核心包依赖保持最小不变。已用 Python 3.12 干净虚拟环境按 CI 同款命令复现失败并验证修复后 pdoc 生成成功（JsonValue 递归别名解析警告为已知无害项）。
 - 退出条件：PR 提交后 CI 自动运行；tag 触发构建。新增或修改流水线须用户明确指令。预估 1 天。
 
 #### 14.3 安全合规基线
