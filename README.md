@@ -26,6 +26,7 @@ python -m pip install -e .
 ```bash
 python -m pip install -e '.[browser]'  # Playwright 浏览器
 python -m pip install -e '.[worker]'   # Worker 加密凭证
+python -m pip install -e '.[otel]'     # OpenTelemetry 追踪与指标
 python -m pip install -e '.[dev]'      # 开发与测试
 ```
 
@@ -66,7 +67,7 @@ if __name__ == "__main__":
 - [内置工具](docs/plugins.md)、[技能](docs/skills.md)、[浏览器](docs/browser.md)、[MCP](docs/mcp.md)
 - [执行控制与恢复](docs/execution-control.md)
 - [DigitalWorker](docs/digital-worker.md) 与 [协同插件](docs/collaboration.md)
-- [部署](docs/deployment.md)、[质量验证与验收](docs/verification.md)、[协议参考](docs/protocol.md)
+- [部署](docs/deployment.md)、[可观测性](docs/observability.md)、[质量验证与验收](docs/verification.md)、[协议参考](docs/protocol.md)
 - [API 参考](docs/api.md)、[从 Java SDK 迁移](docs/migration-from-java.md)、[故障排查](docs/troubleshooting.md)
 
 本地构建文档站点：

@@ -1,6 +1,6 @@
 # 变更日志
 
-本文件记录项目的所有重要变更，格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
+本文件记录项目的所有重要变更，格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。完整版本策略见[版本策略](docs/versioning.md)。
 
 0.x 阶段的 minor 版本可能包含破坏性变更，并在对应条目标注；1.0 之后严格遵循语义化版本。内部模块（`taiyiagent` 包根未导出的内容）不承诺兼容。
 
@@ -12,9 +12,11 @@
 
 ### 新增
 
-- 可观测性（15.3）：`setup_json_logging` / `JsonLogFormatter`（包根导出）显式把 `taiyiagent` 命名 logger 配置为 JSON 行输出，库代码不配置全局 logging；Worker CLI 日志字段 `time` 统一为 `timestamp`。`WorkerHook.on_event(WorkerEvent)` 统一事件观察点（连接/任务/Outbox/错误，`taiyiagent.worker` 导出），默认空实现向后兼容。
 - 离线性能基准 `benchmarks/`（事件吞吐、工具调度、会话并发、Outbox）与 `make bench` 入口，结果记入 `benchmarks/RESULTS.md`，只做趋势参考，不进 CI 门禁。
 - 长期运行测试 `tests/unit/test_long_running.py`（`slow` marker，`make stress` 触发）：1000 次会话生命周期循环（tracemalloc 泄漏检查）、100 次 WS 断线重连（本地回环假服务）、10000 条 Outbox 容量控制与补传、模拟 30 分钟持续事件流与慢消费者背压；默认 pytest 与 CI 排除。
+- 可选 OpenTelemetry 集成（`otel` extra）：`taiyiagent.otel.setup(agent=..., worker=...)` 显式启用，提供 `session.chat`、`tool.execute`、`ws.connect`、`mcp.call`、`worker.task` 五类 span 与 `chat_duration`、`tool_duration`、`ws_reconnect_count`、`outbox_depth` 四个指标；核心包不依赖 OpenTelemetry，`OtelIntegration.aclose()` 幂等解除布线且由 `agent.aclose()` 自动调用。用法与边界见[可观测性](docs/observability.md)。
+- Notebook 示例 `examples/jupyter_notebook.ipynb`（ipykernel 内直接 `async for`、增量刷新、多会话并行）；快速开始新增「在同步代码中使用」（最小 `asyncio.run` 包装）与「在 Jupyter / Notebook 中使用」两节。不新增 `taiyiagent.sync` 模块。
+- 文档：[版本策略](docs/versioning.md)（SemVer、0.x 例外、废弃流程）；[传输协议参考](docs/protocol.md)新增「协议版本与兼容性」一节（后端版本自查方式与已知差异入口，SDK 不做运行时版本协商）。
 
 ## [0.1.0] - 未发布
 

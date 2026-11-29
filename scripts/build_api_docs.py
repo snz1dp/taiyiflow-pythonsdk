@@ -46,11 +46,12 @@ def main(argv: list[str] | None = None) -> int:
         "pdoc",
         str(ROOT / "src" / "taiyiagent"),
         # Submodules not imported by the package root (worker, collaboration,
-        # observability, …) are not walked by pdoc automatically; list the
+        # observability, otel, …) are not walked by pdoc automatically; list the
         # public namespaces explicitly so Worker APIs appear in the reference.
         "taiyiagent.worker",
         "taiyiagent.collaboration",
         "taiyiagent.observability",
+        "taiyiagent.otel",
         "--docformat",
         "google",
         "--no-show-source",

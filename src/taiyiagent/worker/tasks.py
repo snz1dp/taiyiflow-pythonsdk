@@ -7,12 +7,15 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from ..collaboration import TaskCancel, TaskDispatch
 from ..errors import ConfigurationError, ReportConflictError, redact
 from ..transport import CollaborationTaskClient, JsonObject, JsonValue, RestClient, ScheduleClient
 from .auth import WorkerAuth
+
+if TYPE_CHECKING:
+    from ..otel import OtelIntegration
 
 log = logging.getLogger(__name__)
 
@@ -113,6 +116,8 @@ class TaskExecutor:
         # Cancels may arrive before the dispatch is registered; remember them so
         # prepare() can refuse to start, mirroring the platform cancel registry.
         self._pending_cancels: OrderedDict[str, TaskCancel] = OrderedDict()
+        # Optional OpenTelemetry wiring (taiyiagent.otel.setup(worker=...)).
+        self._otel: OtelIntegration | None = None
 
     def prepare(self, task: TaskDispatch) -> TaskReservation:
         key = _task_key(task)
@@ -167,6 +172,22 @@ class TaskExecutor:
             self._executions.pop(reservation.execution.key, None)
 
     async def execute(self, reservation: TaskReservation) -> TaskExecutionState:
+        otel = self._otel
+        if otel is None:
+            return await self._execute(reservation)
+        task = reservation.execution.task
+        span = otel.begin_task(task.task_id, task.task_kind)
+        error: BaseException | None = None
+        try:
+            state = await self._execute(reservation)
+            return state
+        except BaseException as exc:
+            error = exc
+            raise
+        finally:
+            otel.end_task(span, reservation.execution.state, error)
+
+    async def _execute(self, reservation: TaskReservation) -> TaskExecutionState:
         execution = reservation.execution
         if not reservation.accepted:
             return execution.state

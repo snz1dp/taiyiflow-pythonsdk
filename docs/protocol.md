@@ -64,6 +64,25 @@ SSE 解析支持 `event:`、多行 `data:`、封套 JSON、EOF 和错误响应�
 
 重连时只有平台明确 pending 且未取消的任务可自动执行；状态未知不得重放副作用。
 
+## 协议版本与兼容性
+
+SDK 与后端之间**没有运行时版本协商**：`/api/v1/config` 不提供 `protocol_version`，`/api/v1/version` 不提供 `sdk_min_version`（已按后端代码核实）。这两个字段需要后端配合才可能存在，SDK 侧不做承诺，也不会据此拒绝连接。
+
+短期兼容性约定：
+
+- SDK 0.1.x 的协议面对齐 `taiyiflow-dev` 后端 2026-11 时点的实现（Java SDK 对齐基线 `9f2ebf3`，含 license 硬限制适配）。协议事实以后端代码为准，逐项差异见下方[已知后端差异](#已知后端差异)。
+- 后端出现不兼容变更（端点、事件字符串、关闭码、封套结构）时，由 SDK 更新契约 fixtures、对照测试与本页，并在 `CHANGELOG.md` 标注；升级 SDK 前先阅读变更日志（见[版本策略](versioning.md)）。
+- 入站模型保留合理前向兼容性：未知事件与未知字段不会导致解析失败；出站请求字段严格校验，不静默拼错。
+
+部署前可用服务端版本接口自查所连后端：
+
+```python
+info = await agent.probes.version()  # GET /api/v1/version，需鉴权
+print(info.get("version"), info.get("main_version"))
+```
+
+返回包含 `version`、`main_version`、`package` 及授权相关的 `support`/`end` 字段；`/health` 与 `/api/health_check` 为免鉴权探针。把实际后端版本记入使用方的联调记录，作为兼容性判断依据。
+
 ## 已知后端差异
 
 - 技能 ZIP 上传 multipart 字段为 `package_file`。

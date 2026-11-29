@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Mapping
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from urllib.parse import urlsplit
 
 import httpx
@@ -13,6 +13,9 @@ from ..errors import ConfigurationError
 from ..plugins.manager import PluginManager
 from ..transport.capabilities import JsonObject, JsonValue
 from .base import PROTOCOL_VERSION, McpError, McpTool, parse_result, parse_tools, register_tools
+
+if TYPE_CHECKING:
+    from ..otel import OtelIntegration
 
 log = logging.getLogger(__name__)
 
@@ -45,6 +48,9 @@ class StreamableHttpMcpClient:
         self._initialized = False
         self._closed = False
         self._initialize_lock = asyncio.Lock()
+        # Optional OpenTelemetry wiring (taiyiagent.otel.wrap_mcp_client).
+        self._otel: OtelIntegration | None = None
+        self._otel_transport = "streamable_http"
 
     @property
     def session_id(self) -> str | None:
@@ -55,8 +61,27 @@ class StreamableHttpMcpClient:
         return parse_tools(await self._request("tools/list", {}))
 
     async def call_tool(self, tool_name: str, arguments: JsonObject) -> JsonObject:
-        await self._ensure_initialized()
-        return await self._request("tools/call", {"name": tool_name, "arguments": arguments})
+        otel = self._otel
+        if otel is None:
+            await self._ensure_initialized()
+            return await self._request("tools/call", {"name": tool_name, "arguments": arguments})
+        span = otel.start_span(
+            "mcp.call",
+            {
+                "mcp.method": "tools/call",
+                "mcp.transport": self._otel_transport,
+                "mcp.tool": tool_name,
+            },
+        )
+        error: BaseException | None = None
+        try:
+            await self._ensure_initialized()
+            return await self._request("tools/call", {"name": tool_name, "arguments": arguments})
+        except BaseException as exc:
+            error = exc
+            raise
+        finally:
+            otel.end_span(span, error)
 
     async def register_tools(self, server_name: str, plugin_manager: PluginManager) -> list[str]:
         registered = await register_tools(self, server_name, plugin_manager)

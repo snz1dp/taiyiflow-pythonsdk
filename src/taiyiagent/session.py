@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack
@@ -44,6 +45,8 @@ from .tools.outbox import PreparedToolResults, entry_id
 from .transport.websocket import StreamClosedError
 
 if TYPE_CHECKING:
+    from opentelemetry.trace import Span
+
     from .agent import TaiyiAgent
 
 log = logging.getLogger(__name__)
@@ -219,6 +222,8 @@ class AgentSession:
         self._tool_cancellation = _ToolCancellation()
         self._resume_lease: tuple[str, str] | None = None
         self._concurrency_pending = False
+        self._otel_chat_span: Span | None = None
+        self._otel_chat_started: float = 0.0
 
     @property
     def session_id(self) -> str:
@@ -532,9 +537,34 @@ class AgentSession:
         self._events = SessionEventQueue(self._agent.event_queue_size)
         self._terminal_notified = False
         self._terminal_stream_error = None
+        self._otel_chat_span = None
+        otel = self._agent._otel
+        if otel is not None:
+            self._otel_chat_started = time.monotonic()
+            self._otel_chat_span = otel.begin_chat(
+                self.session_id, request.run_id, request.execution_mode
+            )
         self._stream = SessionStream(self, notify_start=notify_start)
         self._stream._start()
         return self._stream
+
+    def _end_otel_chat(self, error: BaseException | None = None) -> None:
+        span = self._otel_chat_span
+        if span is None:
+            return
+        self._otel_chat_span = None
+        otel = self._agent._otel
+        if otel is None:
+            span.end()
+            return
+        otel.end_chat(
+            span,
+            session_id=self.session_id,
+            run_id=self._context.run_id,
+            state=self._state.value,
+            duration_ms=(time.monotonic() - self._otel_chat_started) * 1000.0,
+            error=error,
+        )
 
     def _reset_execution_tracking(self) -> None:
         self._pending_tool_results.clear()
@@ -708,6 +738,9 @@ class AgentSession:
         self._release_resume_lease()
         last_error = disconnect_cause
         for attempt in range(1, self._agent.recovery_max_attempts + 1):
+            otel = self._agent._otel
+            if otel is not None:
+                otel.record_reconnect(self.session_id)
             delay = min(
                 self._agent.recovery_max_backoff,
                 self._agent.recovery_min_backoff * (2 ** (attempt - 1)),
@@ -989,6 +1022,7 @@ class AgentSession:
         self._agent.tools.approvals.deny_all(reason, session_id=self.session_id)
         self._terminal_notified = True
         self._state = state
+        self._end_otel_chat()
         self._context.next_recovery_generation()
         self._events.close_nowait(reason)
         stream = self._stream
@@ -1004,6 +1038,7 @@ class AgentSession:
         self._release_resume_lease()
         self._terminal_notified = True
         self._state = state
+        self._end_otel_chat()
         if state is not SessionState.PAUSED:
             await self._notify_finish()
         await self._notify_stream_close(reason)
@@ -1014,6 +1049,7 @@ class AgentSession:
         self._release_resume_lease()
         self._terminal_notified = True
         self._state = SessionState.ERROR
+        self._end_otel_chat(error)
         self._agent.tools.approvals.deny_all("Session execution failed", session_id=self.session_id)
         await self._notify_stream_error(error)
         await self._notify_finish()

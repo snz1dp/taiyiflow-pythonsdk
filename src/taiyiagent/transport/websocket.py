@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator, Callable, Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from websockets.asyncio.client import connect
@@ -11,6 +11,9 @@ from websockets.exceptions import ConnectionClosedError
 from ..errors import ProtocolError, TransportError, redact
 from ..models import ChatRequest, StreamEvent, describe_close
 from .rest import path_segment
+
+if TYPE_CHECKING:
+    from ..otel import OtelIntegration
 
 
 class StreamConnectionError(TransportError):
@@ -35,11 +38,18 @@ class WebSocketStreamClient:
         max_queue: int = 1024,
     ) -> None:
         self._url = self._build_url(base_url, access_token, flow_id)
+        self._flow_id = flow_id
         self._headers = dict(credential_headers or {})
         self._connect_timeout = connect_timeout
         self._max_queue = max_queue
+        # Optional OpenTelemetry wiring (taiyiagent.otel.setup); core never imports otel.
+        self._otel: OtelIntegration | None = None
 
     async def stream(self, request: ChatRequest) -> AsyncIterator[StreamEvent]:
+        otel = self._otel
+        connect_span = (
+            otel.start_span("ws.connect", {"flow_id": self._flow_id}) if otel is not None else None
+        )
         try:
             websocket = await connect(
                 self._url(),
@@ -49,7 +59,11 @@ class WebSocketStreamClient:
                 max_queue=self._max_queue,
             )
         except Exception as exc:
+            if otel is not None and connect_span is not None:
+                otel.end_span(connect_span, exc)
             raise StreamConnectionError(redact(exc)) from exc
+        if otel is not None and connect_span is not None:
+            otel.end_span(connect_span)
 
         try:
             await websocket.send(json.dumps(request.to_wire(), separators=(",", ":")))

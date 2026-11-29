@@ -60,6 +60,16 @@ make docs-api          # 等价于 python scripts/build_api_docs.py
 | `setup_json_logging(level, stream)` | 显式把 `taiyiagent` 命名 logger 配置为 JSON 行输出（默认 stdout）；库代码不自动调用，不触碰 root logger |
 | `JsonLogFormatter` | 单条记录的 JSON 格式化器；`message`/`exception` 脱敏，`session_id`/`run_id`/`tool_name`/`duration_ms` 经 `extra=` 提供时输出 |
 
+可选 OpenTelemetry 集成从 `taiyiagent.otel` 导入（需 `otel` extra，核心包不依赖）：
+
+| API | 说明 |
+|-----|------|
+| `taiyiagent.otel.setup(agent=None, *, tracer_provider=None, meter_provider=None, worker=None)` | 显式附加 span 与 metric，返回 `OtelIntegration`；重复 setup 同一目标抛 `ConfigurationError` |
+| `taiyiagent.otel.OtelIntegration` | 布线句柄；`aclose()` 同步且幂等，`agent.aclose()` 自动调用 |
+| `taiyiagent.otel.wrap_mcp_client(client, integration, transport)` | 为 MCP 客户端实例附加 `mcp.call` span |
+
+span 与 metric 清单、OTLP 接入与边界见[可观测性](observability.md)。
+
 ### 技能与 MCP
 
 | API | 说明 |
@@ -120,6 +130,8 @@ TaiyiFlowError
 - [钩子（Hook）体系与权限审批](hooks.md)
 - [执行控制与恢复](execution-control.md)
 - [数字员工](digital-worker.md)
+- [可观测性](observability.md)：日志、Worker 事件与 OpenTelemetry
 - [传输协议参考](protocol.md)
+- [版本策略](versioning.md)：SemVer、0.x 例外与废弃流程
 - [从 Java SDK 迁移](migration-from-java.md)
 - [故障排查](troubleshooting.md)

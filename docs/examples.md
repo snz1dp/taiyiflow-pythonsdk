@@ -26,6 +26,11 @@ export TAIYIFLOW_FLOW_ID=your-flow-id  # 部分示例允许省略
 | `examples/recovery.py` | 断线对账后的 attach 与 AUTO 对账 | `python examples/recovery.py` |
 | `examples/worker_with_tasks.py` | 自定义 task handler | `python examples/worker_with_tasks.py` |
 | `examples/worker.py` | 在现有 asyncio 应用中启动 Worker | `python examples/worker.py` |
+| `examples/jupyter_notebook.ipynb` | Notebook 中直接 `async for` 流式对话 | 在 Jupyter 中打开运行 |
+
+## Notebook 示例
+
+`examples/jupyter_notebook.ipynb` 演示在 ipykernel 事件循环里直接使用 SDK：跨单元格持有 agent 与会话、`display(..., display_id=True)` 增量刷新流式输出、多会话 `asyncio.gather` 并行、结束时 `await agent.aclose()`。Notebook 内**不要使用 `asyncio.run`**；用法与约束见[快速开始](getting-started.md#在-jupyter-notebook-中使用)。运行需要 `ipykernel`，环境变量在启动 Jupyter 的进程中设置。
 
 ## 执行控制示例
 

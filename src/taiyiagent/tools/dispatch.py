@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
+from typing import TYPE_CHECKING
 
 from ..errors import redact
 from ..hooks import (
@@ -15,6 +17,9 @@ from ..hooks import (
 from ..models import ToolCall, ToolResult
 from ..plugins.manager import PluginManager, ToolExecutionContext
 from .approval import Approval, ApprovalBroker
+
+if TYPE_CHECKING:
+    from ..otel import OtelIntegration
 
 log = logging.getLogger(__name__)
 
@@ -36,12 +41,40 @@ class ToolDispatcher:
         self.permission_hook = permission_hook
         self.permission_timeout = permission_timeout
         self.approvals = approval_broker or ApprovalBroker()
+        # Optional OpenTelemetry wiring (taiyiagent.otel.setup); core never imports otel.
+        self._otel: OtelIntegration | None = None
 
     async def dispatch(
         self,
         context: ToolExecutionContext,
         call: ToolCall,
         *,
+        tool_hooks: list[ToolExecutionHook] | None = None,
+        permission_hooks: list[PermissionHook] | None = None,
+    ) -> ToolResult:
+        otel = self._otel
+        if otel is None:
+            return await self._dispatch(context, call, tool_hooks, permission_hooks)
+        span = otel.begin_tool(call)
+        started = time.monotonic()
+        result: ToolResult | None = None
+        error: BaseException | None = None
+        try:
+            result = await self._dispatch(context, call, tool_hooks, permission_hooks)
+            return result
+        except asyncio.CancelledError as exc:
+            error = exc
+            raise
+        except Exception as exc:
+            error = exc
+            raise
+        finally:
+            otel.end_tool(span, call, result, (time.monotonic() - started) * 1000.0, error)
+
+    async def _dispatch(
+        self,
+        context: ToolExecutionContext,
+        call: ToolCall,
         tool_hooks: list[ToolExecutionHook] | None = None,
         permission_hooks: list[PermissionHook] | None = None,
     ) -> ToolResult:

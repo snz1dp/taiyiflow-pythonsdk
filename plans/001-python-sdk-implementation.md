@@ -1,6 +1,6 @@
 # TaiyiFlow Python SDK 实施计划
 
-> 状态：待联调（Phase 0–12 离线实现与验证完成：Phase 11 全部批次 11.1–11.5 与 Phase 12 license 适配已于 2026-11-22 完成离线实施；真实环境验收继续待使用方执行。工程化缺口修复 Phase 13（13.1–13.5）与 Phase 14（14.1–14.4）已于 2026-11-24 完成离线实施与本地验证；真实环境验收继续待使用方执行。Phase 15（15.1 测试基础设施、15.2 文档补齐、15.3 可观测性、15.4 性能基准、15.5 长期运行测试）已于 2026-11-29 全部完成离线实施与本地验证；Phase 16 待实施）  
+> 状态：待联调（Phase 0–12 离线实现与验证完成：Phase 11 全部批次 11.1–11.5 与 Phase 12 license 适配已于 2026-11-22 完成离线实施；真实环境验收继续待使用方执行。工程化缺口修复 Phase 13（13.1–13.5）与 Phase 14（14.1–14.4）已于 2026-11-24 完成离线实施与本地验证；真实环境验收继续待使用方执行。Phase 15（15.1 测试基础设施、15.2 文档补齐、15.3 可观测性、15.4 性能基准、15.5 长期运行测试）已于 2026-11-29 全部完成离线实施与本地验证；Phase 16（16.1–16.6）已于 2026-11-29 全部完成离线实施与本地验证：16.1 Windows 文档标注随 15.2 交付，16.2 Notebook 示例、16.3 同步用法、16.4 协议版本说明、16.5 版本策略为文档与示例交付，16.6 OpenTelemetry 含代码与测试）  
 > 制定日期：2026-11-13（2026-11-21 新增 Phase 11–12 规划；2026-11-24 并入工程化缺口修复 Phase 13–16；同日完成 Phase 13–14 离线实施）  
 > 参考实现：`../taiyiflow-javasdk`，Phase 11 对齐目标 `9f2ebf35a6c1ac822d06975ffe917701ae1eb71b`（AH–AL）；Phase 10 基线 `1a3fcfa5423649fe22e1f1210ddd321a5f3914ba`；此前基线 `cb9b303a6fadaa4d8869d773931b5242831c37f8`  
 > 协议权威：`../taiyiflow-dev` 后端实现；Java SDK 用于功能与行为对照；Electron 用于语义仲裁  
@@ -610,13 +610,12 @@ class WorkerHook:
 
 - 状态：已完成离线实施与本地验证（15.1–15.5 于 2026-11-29 完成）；真实平台下的长时间运行与可观测性行为仍待使用方验收；0.1.0 发布后 1–2 周窗口。
 
-
 #### 15.1 测试基础设施
 
 - Golden fixtures：`tests/fixtures/` 目前为空，契约数据内联在 `tests/contract/`。提取 `chat_request_full.json`、`stream_events/`（11 类事件各一个样本）、`tool_call_result.json`、`collaboration_envelope.json`、`config_full.json`（含 license），契约测试改为从文件加载，并提供 `tests/fixtures/README.md`。Java SDK 当前没有 JSON fixture 文件，「与 Java 共享」不作为前提，README 只约定后端协议变更时的更新方式。预估 1 天。
 - 协议鲁棒性测试：Phase 2 已声明覆盖 WS 分片文本、错误 JSON 与 SSE 多行 data；2026-11-24 检索未见 BOM、CRLF 与非法 UTF-8 相关用例。补齐 SSE 帧解析（空 event、超长帧、非法 UTF-8、BOM、CRLF 与 LF）、WS 分片（超大文本分片、二进制帧、空帧、乱序关闭）、JSON 容错（未知字段、null、类型错误、嵌套深度），用参数化测试覆盖。预估 1–2 天。
 - 覆盖率提升：含分支覆盖率从当前 82% 提升到 85% 以上。重点按实测补齐 `worker/cli.py` 58%、`skills/archives.py` 60%、`skills/tools.py` 60%、`worker/tasks.py` 63%、`browser/runtime.py` 66%、`skills/manager.py` 66%、`plugins/runtime.py` 66%；`errors.py`（97%）与 `tools/outbox.py`（87%）已达标，不列为重点。预估 2–3 天。
-- 实施记录（2026-11-29，离线完成）：fixtures 实际落在 `tests/fixtures/`（15 个 JSON + README，加载 helper 为 `tests/contract/fixtures.py`），既有契约测试改为文件加载并新增 `test_golden_fixtures.py`；`tests/unit/test_protocol_robustness.py` 66 个参数化用例覆盖 BOM/CRLF/非法 UTF-8（httpx 替换行为已固定并注释）/截断帧/WS 关闭语义；覆盖率 82.3% → **85.21%**（新增 101 用例：`test_skills_lifecycle.py` 50、`test_worker_tasks_coverage.py` 31、`test_worker_support_coverage.py` 20），全量 764 passed / 35 skipped，Ruff 全绿。`browser/runtime.py` 仍 66%（依赖真实 Chromium，属待联调范围，离线不强补），达标结论含该模块拖累。
+- 实施记录（2026-11-29，离线完成）：fixtures 实际落在 `tests/contract/fixtures/`（15 个 JSON + README，加载 helper 为 `tests/contract/fixtures.py`），既有契约测试改为文件加载并新增 `test_golden_fixtures.py`；`tests/unit/test_protocol_robustness.py` 66 个参数化用例覆盖 BOM/CRLF/非法 UTF-8（httpx 替换行为已固定并注释）/截断帧/WS 关闭语义；覆盖率 82.3% → **85.21%**（新增 101 用例：`test_skills_lifecycle.py` 50、`test_worker_tasks_coverage.py` 31、`test_worker_support_coverage.py` 20），全量 764 passed / 35 skipped，Ruff 全绿。`browser/runtime.py` 仍 66%（依赖真实 Chromium，属待联调范围，离线不强补），达标结论含该模块拖累。
 
 #### 15.2 文档补齐
 
@@ -669,10 +668,9 @@ class WorkerHook:
   - 布线：`pyproject.toml` 注册 `slow` marker 且 `addopts` 默认 `-m 'not integration and not slow'`；`make stress` 新目标，`make test-offline`、CI Test 步骤与 `scripts/release.sh` 门禁表达式同步改为排除 slow；CONTRIBUTING 增「长期运行测试」一节，docs/verification.md 增 slow 章节并强调不能替代真实平台长时间运行验收；CHANGELOG `[Unreleased]` 登记。
   - 验证：`pytest -m slow` 7 passed（约 47s，其中 Outbox 万条 fsync 写入+补传约 38s）；默认 `pytest` 782 passed / 47 deselected（40 integration + 7 slow），确认 slow 不进默认路径与 CI；Ruff check/format 全绿（191 文件）、Mypy strict 74 文件通过。
 
-
 ### Phase 16 — 生态扩展项（P3）
 
-- 状态：待实施；0.2.0 规划。
+- 状态：16.1–16.6 已全部完成离线实施与本地验证（2026-11-29）；0.2.0 规划。16.1 已随 15.2 完成；16.6 已于 2026-11-29 完成离线实施与本地验证；16.2–16.5 为文档与示例交付，同日完成（Notebook 真实内核运行与后端版本对照属使用方验收范围）。
 
 #### 16.1 Windows（决策 Q7：实验性支持）
 
@@ -683,23 +681,50 @@ class WorkerHook:
 #### 16.2 Jupyter / Notebook
 
 - 提供 `examples/jupyter_notebook.ipynb`；文档说明 Notebook 中直接使用 `async for`，无需 `asyncio.run`；如有需要再提供 `display_events(session)` 渲染辅助。预估 0.5 天。
+- 实施口径（2026-11-29 定案）：Notebook 内联「最小事件渲染」单元格（`async for` + `IPython.display` 增量刷新），不新增库级 `display_events` API（计划原文为可选项，避免为单一场景扩公共 API）。文档落在 docs/getting-started.md「在 Jupyter / Notebook 中使用」与 docs/examples.md，说明 ipykernel 事件循环、禁用 `asyncio.run`、跨单元格持有 agent 与最终 `aclose()`。
+- 状态：已完成离线实施（2026-11-29）。交付 `examples/jupyter_notebook.ipynb`（7 单元格：环境说明、创建 agent、流式对话增量刷新、多会话 `asyncio.gather` 并行、`aclose()` 收尾）；getting-started.md 与 examples.md 相应章节就位；CHANGELOG `[Unreleased]` 登记。Notebook 在真实 Jupyter 内核中的运行属使用方验收范围，离线仅校验 ipynb 结构合法与示例签名同实际 API 一致。
 
 #### 16.3 同步用法
 
 - 文档给出「最小同步包装」模式：外层普通函数用 `asyncio.run` 驱动，内部 `async with TaiyiAgent(...)` 与 `agent.session()`。是否提供 `taiyiagent.sync` 模块留待 0.2.0 评估，当前不实现。
+- 实施口径：文档落在 docs/getting-started.md「在同步代码中使用」，示例 `chat_once()` 包装函数；明确「一次 `asyncio.run` 内完成创建到关闭」的资源所有权约束与「已有事件循环内不可调用」的边界。不实现 `taiyiagent.sync`。
+- 状态：已完成离线实施（2026-11-29）。getting-started.md「在同步代码中使用」含 `chat_once()` 示例与两条边界说明；CHANGELOG `[Unreleased]` 登记。
 
 #### 16.4 协议版本说明
 
 - 短期方案：文档说明 SDK 0.1.x 对应的后端版本，后端出现不兼容变更时更新文档。`/config` 的 `protocol_version` 与 `/api/v1/version` 的 `sdk_min_version` 需后端配合，不作为 SDK 侧承诺。预估 0.5 天。
+- 实施口径：docs/protocol.md 新增「协议版本与兼容性」一节。已核实后端 `/api/v1/version` 返回 `version`/`main_version`/`package`/`support`/`end`（`endpoints.py get_version`），无 `sdk_min_version`；`/api/v1/config` 无 `protocol_version`。文档给出 `agent.probes.version()` 自查方式与已知差异清单入口，声明 SDK 不做运行时版本协商。
+- 状态：已完成离线实施（2026-11-29）。protocol.md「协议版本与兼容性」一节就位（含后端版本字段实况与自查方式）；CHANGELOG `[Unreleased]` 登记。真实后端版本对照属使用方联调范围。
 
 #### 16.5 版本策略
 
 - `docs/versioning.md`：遵循 SemVer 2.0.0；0.x 阶段 minor 版本可含破坏性变更并在 CHANGELOG 标注；1.0 后严格 SemVer；废弃 API 予以标记并至少保留一个 minor 版本。CHANGELOG 本体见 14.4。预估 0.5 天。
+- 实施口径：新增 docs/versioning.md（SemVer、0.x 例外、包根 `__all__` 兼容边界、废弃流程 `DeprecationWarning` + CHANGELOG「废弃」条目 + 至少保留一个 minor、可选 extra 与核心依赖策略、升级建议链接 deployment 升级与回滚）；接入 sidebar「参考」组，docs/api.md 与 CHANGELOG 头部链接。
+- 状态：已完成离线实施（2026-11-29）。docs/versioning.md 就位；sidebar「参考」组、docs/api.md 相关文档与 CHANGELOG 头部链接已接入（本轮补齐：此前文件已写但三处链接缺失）；VitePress `docs:build` 死链检查通过。
 
 #### 16.6 OpenTelemetry（自 15.3 移入）
 
+- 状态：已完成离线实施与本地验证（2026-11-29）；真实平台与真实 collector 下的端到端遥测行为待使用方联调确认。
+- 实施记录（2026-11-29）：
+  - 依赖：`otel = ["opentelemetry-api>=1.20,<2"]`；`dev` extra 追加 `opentelemetry-sdk>=1.20,<2` 与 `taiyiflow-sdk[otel,worker]`。核心包与 `taiyiagent/__init__.py` 不导入 otel；未安装 extra 时导入 `taiyiagent.otel` 抛 `ConfigurationError` 并给出安装命令（子进程 Blocker 测试验证）。
+  - 模块：新增 `src/taiyiagent/otel.py`（241 行）——`setup(agent=None, *, tracer_provider=None, meter_provider=None, worker=None) -> OtelIntegration`、`OtelIntegration`（span/metric 辅助 + `_detach` 列表 + 幂等 `aclose()`）、内部 `wrap_mcp_client` 与 `current_ws_integration`。`TaiyiAgent` 未新增构造参数，包根 `__all__` 保持 147 项不变。
+  - 布线：`TaiyiAgent._otel` / `_otel_ws_integration`（`aclose()` 末尾自动 `otel.aclose()`）；`AgentSession._start_stream` 建 `session.chat` span，`_finish`/`_fail`/`_stop_local` 经 `_end_otel_chat` 终结并记 `chat_duration`；`_recover` 每次尝试记 `ws_reconnect_count`；`ToolDispatcher.dispatch` 外层包裹 `tool.execute` + `tool_duration`（覆盖完整 Permission→before→takeover/插件→after 链）；`WebSocketStreamClient.stream` 的 `ws.connect` span 只覆盖建连、成功即结束（属性用客户端持有的 `self._flow_id`，`ChatRequest` 无 flow_id 字段）；`StreamableHttpMcpClient.call_tool` 与 `StdioMcpClient.call_tool` 的 `mcp.call` span 手动管理（避免与上下文管理器双重结束）；`TaskExecutor.execute` 外层包裹 `worker.task`。
+  - `outbox_depth` 为 ObservableGauge，回调读 `agent.outbox.list_all()` 长度；仅 `setup(agent=...)` 注册，worker-only setup 不注册；detach 后回调返回空（OTel API 无回调移除接口，以 `agent._otel` 判空实现停止读取）。
+  - 安全：span/metric 属性只含标识符与状态；异常经 `redact` 后写 `exception` 事件 + `StatusCode.ERROR`，`CancelledError` 记 `cancelled=true` 并原样传播。
+  - 测试：新增 `tests/unit/test_otel.py`（765 行，18 用例）——setup 参数校验与互斥、aclose 幂等与 agent 自动解除、chat 成功/错误/interrupt 三路径、重连计数、Outbox gauge 与 detach 后停读、工具全链/失败/取消、ws.connect 成功与拒绝（断言脱敏后不含令牌）、HTTP 与 stdio MCP span 及错误、worker.task 成功与失败、worker setup 布线与解除、核心导入不依赖 otel、未安装 extra 报错。
+  - 文档：新增 `docs/observability.md`（三层能力总览、JSON 日志字段表、Worker 事件表、OTel 安装与 setup 签名、五 span/四 metric 清单、OTLP/Jaeger 接入示例、七条边界）；接入 sidebar「集成与部署」组；`docs/api.md` 增 `taiyiagent.otel` 分组与相关文档链接；`docs/deployment.md` 修正「不内置 metrics 导出」过时表述；`docs/getting-started.md` 与 README 补 `otel` extra 与文档入口；CHANGELOG `[Unreleased]` 登记；`scripts/build_api_docs.py` 显式追加 `taiyiagent.otel` 使 API 参考覆盖该命名空间。
+  - 已记录边界（文档同步标注）：MCP 需显式 `wrap_mcp_client`；SSE 无 `ws.connect`；Worker primary 路径不经 TaskExecutor 故无 `worker.task`；Worker 内部 `_new_agent` 不继承 otel；`DigitalWorker.aclose()` 不自动解除（需显式 `integration.aclose()`）；SDK 不创建 exporter、不设全局 provider。
+  - 验证：`pytest tests/unit/test_otel.py` 18 passed；全量 `pytest` 800 passed / 47 deselected（40 integration + 7 slow）；Ruff check/format 全绿、Mypy strict 75 个源码文件通过；VitePress `docs:build` 死链检查通过。
 - 可选 extra `otel`；`TaiyiAgent(otel_tracer=...)` 或 `taiyiagent.otel.setup(agent)` 集成。
 - 关键 span：`session.chat`、`tool.execute`、`ws.connect`、`mcp.call`、`worker.task`；关键 metric：`chat_duration`、`tool_duration`、`ws_reconnect_count`、`outbox_depth`。核心包不引入相关依赖。
+- 实施口径（2026-11-29 定案，公共 API 变化先登记后实施）：
+  - extra `otel = ["opentelemetry-api>=1.20,<2"]`；`dev` extra 追加 `opentelemetry-sdk>=1.20,<2`（测试用 InMemory exporter，CI 无需改动）。核心包与 `taiyiagent/__init__.py` 不导入 otel 模块，未安装 extra 时导入 `taiyiagent.otel` 抛 `ConfigurationError` 并提示安装方式。
+  - 入口 `taiyiagent.otel.setup(agent=None, *, tracer_provider=None, meter_provider=None, worker=None) -> OtelIntegration`；`TaiyiAgent` 不新增构造参数（计划两方案取 `setup()`，避免核心签名耦合可选依赖）。`OtelIntegration.aclose()` 幂等解除全部布线；`agent.aclose()` 自动调用。重复 setup 同一 agent 抛 `ConfigurationError`。
+  - 内部布线（私有属性，模式同 15.3 `on_connection_lost`，不新增包根导出）：`TaiyiAgent._otel`（integration 引用，aclose 时清理）；`AgentSession._start_stream` 创建 `_otel_chat_span`（`session.chat`，含 attach/resume/retry/repeat 全部流），`_finish`/`_fail`/`_stop_local` 终结并记 `chat_duration`；`_recover` 每次重连尝试记 `ws_reconnect_count`；`ToolDispatcher._otel`（`tool.execute` span 覆盖完整 Permission→before→takeover/插件→after 链，`tool_duration` 毫秒）；`WebSocketStreamClient._otel`（`ws.connect` span 只覆盖建连，成功后立即结束）；`StreamableHttpMcpClient._otel` 与 `StdioMcpClient._otel`（`mcp.call` span 覆盖 `call_tool`，属性 `mcp.method=tools/call`、`mcp.transport`、`mcp.tool`）；`TaskExecutor._otel`（`worker.task` span 覆盖 `execute()` 全程，属性 task_id/task_kind，终态记 state）。
+  - `outbox_depth` 为异步 ObservableGauge，回调读 `agent.outbox.list_all()` 长度；仅 setup(agent) 时注册，worker-only setup 不注册。
+  - span/metric 属性只含标识符与状态（session_id、run_id、tool 名、task_id、state、execution_mode），不含令牌、credential headers、消息正文或工具结果正文；异常经 `record_exception` + `StatusCode.ERROR`，`CancelledError` 记 `cancelled=true` 后按取消语义原样传播。
+  - `worker.task` 覆盖 DigitalWorker 的 reserved 执行路径（`TaskExecutor.execute`，含 detached 子任务）；primary 路径不经 TaskExecutor，文档标注该边界。`setup(worker=...)` 布线 `worker._executor`；worker 内部 `_new_agent` 创建的会话 agent 不自动继承 otel（文档标注）。
+  - 文档：docs/observability.md（OTel 集成、span/metric 清单、Jaeger/OTLP 接入示意、边界）；测试 `tests/unit/test_otel.py`（InMemorySpanExporter/MetricReader，覆盖五类 span、四个 metric、未安装报错路径、aclose 幂等、异常与取消、核心导入不依赖 otel）。
 
 ## 6. 里程碑与优先级
 
@@ -793,10 +818,10 @@ class WorkerHook:
 - 2026-11-22 提交 `1a3c48a` 按 D4 将 Python 下界与工具链目标升为 3.12（仅 `pyproject.toml`）。此前各阶段的 Python 3.11.18 验证记录保留为历史事实，3.11 不再受支持。
 - 2026-11-24 完成计划闭环核查与决策 Q1–Q12 定案（第 11 节），工程化缺口修复作为 Phase 13–16 并入本文档。核查确认：Ruff 门禁因 py312 目标报 23 项；`dist/` 产物早于 D4、元数据仍为 `>=3.11`；sdist 夹带 `docs/node_modules`。同日复跑：Python 3.13.7 与 3.12.13 各 560 个离线测试通过，Mypy strict 70 个源码文件通过，含分支覆盖率 82%。
 - 2026-11-24 按用户指令（范围「Phase 13+14 含 CI」）完成 13.1–13.5 与 14.1–14.4 离线实施，均未提交：Python 3.13.7 与 3.12.13 各 573 个离线测试通过、1 个跳过（未安装 browser extra），38 个联调用例默认不选中；Ruff check 全绿、`ruff format --check` 168 个文件通过、`mypy src` 72 个源码文件与 `mypy examples` 12 个文件通过，含分支覆盖率 82.13%；wheel 与 sdist 重建并在 Python 3.12 干净环境安装冒烟通过；文档站点构建无死链；容器构建与平台不可达场景的启停冒烟通过。验证记录、偏差与审计结论见 Phase 13、14 各小节。
-
 - 2026-11-29 按用户指令完成 Phase 15（15.1–15.5）离线实施与本地验证：全量 787 passed / 35 skipped、覆盖率 85%、Ruff 与 Mypy strict 全绿、pdoc + VitePress 构建无死链；`make bench` 四个基准脚本实际运行并记录基线（过程中发现并修复 Outbox O(n²) 记账缺陷），`make stress` 7 个 slow 长稳用例通过且默认 pytest 与 CI 排除。
+- 2026-11-29 按用户指令完成 16.6（OpenTelemetry）离线实施与本地验证：新增 `taiyiagent.otel` 与 `otel` extra、五类 span 与四个 metric 布线、`tests/unit/test_otel.py` 18 用例、`docs/observability.md` 与相关文档同步；全量 800 passed / 47 deselected（40 integration + 7 slow），Ruff check/format 全绿、Mypy strict 75 个源码文件通过、VitePress 构建无死链。核心包不依赖 OpenTelemetry，包根导出保持 147 项。验证记录与边界见 16.6 小节。
 
-下一步：Phase 13–14 的改动待用户确认提交；推送后确认 `ci.yml` 首次运行结果；由使用方按第 7.2 节执行真实环境联调并回填记录表（含 Worker 容器接入真实平台后的 drain 与恢复）；14.3 审计发现的加固范围与 14.1 的暂停状态覆盖问题待决策；Phase 16 待指令（Phase 15 已于 2026-11-29 完成）。Phase 0–12 离线实施已完成，但目标部署平台与真实环境验收未完成，联调通过前保持“待联调”，不宣称完整发布验收完成。联调发现问题时按批次修复并同步本文档状态。
+下一步：Phase 13–14 的改动待用户确认提交；推送后确认 `ci.yml` 与 `docs.yml`（含新增 pdoc 步骤）首次运行结果；由使用方按第 7.2 节执行真实环境联调并回填记录表（含 Worker 容器接入真实平台后的 drain 与恢复）；14.3 审计发现的加固范围与 14.1 的暂停状态覆盖问题待决策。Phase 0–12 离线实施已完成，但目标部署平台与真实环境验收未完成，联调通过前保持“待联调”，不宣称完整发布验收完成。联调发现问题时按批次修复并同步本文档状态。
 
 ## 10. Phase 11–12 审查决策点（2026-11-21 定案）
 

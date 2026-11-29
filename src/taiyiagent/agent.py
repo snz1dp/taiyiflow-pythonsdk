@@ -9,7 +9,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 import httpx
 
@@ -94,6 +94,9 @@ from .transport.capabilities import (
 )
 from .transport.config import FlowMetadata, ServiceConfig
 from .watchdog import StreamIdleWatchdog
+
+if TYPE_CHECKING:
+    from .otel import OtelIntegration
 
 log = logging.getLogger(__name__)
 
@@ -281,6 +284,9 @@ class TaiyiAgent:
         )
         self.tool_reporter = ToolResultReporter(self.rest, outbox=self.outbox)
         self._resume_drains: set[asyncio.Task[None]] = set()
+        # Optional OpenTelemetry wiring (taiyiagent.otel.setup); core never imports otel.
+        self._otel: OtelIntegration | None = None
+        self._otel_ws_integration: OtelIntegration | None = None
 
     def session(self, session_id: str | None = None, **hooks: Any) -> AgentSession:
         if self._closed:
@@ -379,6 +385,9 @@ class TaiyiAgent:
             await asyncio.gather(*drains, return_exceptions=True)
         await self.plugins.aclose()
         await self.rest.aclose()
+        otel = self._otel
+        if otel is not None:
+            otel.aclose()
 
     async def __aenter__(self) -> TaiyiAgent:
         return self
@@ -577,6 +586,7 @@ class TaiyiAgent:
                 credential_headers=self._credential_headers,
                 connect_timeout=self.connect_timeout,
             )
+            client._otel = self._otel_ws_integration
             async for event in client.stream(request):
                 yield event
 

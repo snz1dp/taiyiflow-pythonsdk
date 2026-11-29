@@ -131,11 +131,22 @@ health_check:
 
 | 字段 | 说明 |
 |------|------|
-| `time` | UTC ISO 8601 时间（毫秒） |
+| `timestamp` | UTC ISO 8601 时间（毫秒） |
 | `level` | `DEBUG`、`INFO`、`WARNING`、`ERROR`、`CRITICAL` |
 | `logger` | logger 名称，Worker 主流程为 `taiyiagent.worker` |
 | `message` | 已脱敏的日志文本 |
 | `exception` | 仅异常记录出现，已脱敏的堆栈 |
+| `session_id` / `run_id` / `tool_name` / `duration_ms` | 仅当日志调用通过 `extra=` 显式提供时出现 |
+
+嵌入应用可用同一格式化能力自行接管输出：
+
+```python
+from taiyiagent import setup_json_logging
+
+setup_json_logging("INFO")  # 默认 stdout，可传 stream= 指定目标
+```
+
+该函数只配置 `taiyiagent` 命名 logger（级别、`propagate=False`、替换 handler），不触碰 root logger；SDK 库代码任何路径都不会自动调用它。
 
 日志级别由环境变量 `LOG_LEVEL` 控制，默认 `INFO`，取值非法时进程以退出码 2 结束。脱敏覆盖 `__TOKEN__=` 查询参数值、`Authorization: Bearer` 凭证和 `api_key=` / `api-key:` 形式的键值；其他自由文本中出现的密钥不会被识别，业务扩展与 Hook 不得把令牌写入日志。
 
@@ -242,7 +253,7 @@ spec:
 
 Worker CLI 输出每行一个 JSON 对象到 stdout（字段见 [Worker 日志](#worker-日志)），容器与 systemd 环境无需额外配置：
 
-- **K8s**：由节点日志代理（Fluent Bit / Vector 等）按 JSON 解析 `time`/`level`/`logger`/`message`；`exception` 字段保留为独立字段便于检索。
+- **K8s**：由节点日志代理（Fluent Bit / Vector 等）按 JSON 解析 `timestamp`/`level`/`logger`/`message`；`exception` 字段保留为独立字段便于检索。
 - **systemd**：journald 直接收录，`journalctl -u taiyiflow-worker@<实例> -o cat` 输出原始 JSON 行。
 - 作为库嵌入时 SDK 不配置全局 logging，由调用方把 `taiyiagent` logger 接入自己的日志管线。
 
@@ -250,7 +261,7 @@ Worker CLI 输出每行一个 JSON 对象到 stdout（字段见 [Worker 日志](
 
 ### 监控指标与告警建议
 
-SDK 不内置 metrics 导出；可先基于健康检查与日志建立基线监控：
+SDK 提供可选的 OpenTelemetry 集成（`otel` extra），导出 `chat_duration`、`tool_duration`、`ws_reconnect_count`、`outbox_depth` 四个指标与五类 span，需显式 `taiyiagent.otel.setup(agent)` 启用，详见[可观测性](observability.md#opentelemetry)。未启用时可先基于健康检查与日志建立基线监控：
 
 | 信号 | 来源 | 告警建议 |
 |------|------|----------|

@@ -10,13 +10,16 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from urllib.parse import unquote_to_bytes
 
 from ..errors import ConfigurationError
 from ..plugins.manager import PluginManager
 from ..transport.capabilities import JsonObject, JsonValue
 from .base import PROTOCOL_VERSION, McpError, McpTool, parse_result, parse_tools, register_tools
+
+if TYPE_CHECKING:
+    from ..otel import OtelIntegration
 
 ProcessFactory = Callable[..., Awaitable[asyncio.subprocess.Process]]
 TerminationListener = Callable[["StdioMcpClient"], None]
@@ -209,6 +212,9 @@ class StdioMcpClient:
         self._cleanup_done = False
         self._termination_notified = False
         self._stderr_tail = bytearray()
+        # Optional OpenTelemetry wiring (taiyiagent.otel.wrap_mcp_client).
+        self._otel: OtelIntegration | None = None
+        self._otel_transport = "stdio"
 
     @property
     def pending_count(self) -> int:
@@ -223,8 +229,27 @@ class StdioMcpClient:
         return parse_tools(await self._request("tools/list", {}))
 
     async def call_tool(self, tool_name: str, arguments: JsonObject) -> JsonObject:
-        await self._ensure_initialized()
-        return await self._request("tools/call", {"name": tool_name, "arguments": arguments})
+        otel = self._otel
+        if otel is None:
+            await self._ensure_initialized()
+            return await self._request("tools/call", {"name": tool_name, "arguments": arguments})
+        span = otel.start_span(
+            "mcp.call",
+            {
+                "mcp.method": "tools/call",
+                "mcp.transport": self._otel_transport,
+                "mcp.tool": tool_name,
+            },
+        )
+        error: BaseException | None = None
+        try:
+            await self._ensure_initialized()
+            return await self._request("tools/call", {"name": tool_name, "arguments": arguments})
+        except BaseException as exc:
+            error = exc
+            raise
+        finally:
+            otel.end_span(span, error)
 
     async def _ensure_initialized(self) -> None:
         if self._initialized:
