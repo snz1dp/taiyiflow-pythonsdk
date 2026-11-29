@@ -7,7 +7,7 @@
 ```bash
 python -m pip install -e '.[dev]'
 pytest
-pytest -m 'not integration'
+pytest -m 'not integration and not slow'
 ruff check .
 ruff format --check .
 mypy src
@@ -22,6 +22,10 @@ npm --prefix docs run docs:build
 ```
 
 VitePress 构建包含内部死链检查。文档界面还应在浏览器检查首页、导航、搜索、代码块、Mermaid 和深色/浅色主题。
+
+## 长期运行测试（slow）
+
+`make stress`（等价于 `pytest -m slow`）运行长期运行/稳定性场景，全部基于本地假服务：1000 次会话创建/关闭循环并用 tracemalloc 检查内存泄漏、100 次 WS 连接/断开/重连（本地回环服务器）、10000 条 Outbox 写入后的容量控制与补传、模拟 30 分钟持续事件流（虚拟时钟加速）与慢消费者背压。`slow` marker 默认排除，`pytest` 与 CI 不运行这些用例；它们验证的是离线稳定性行为，不能替代真实平台的长时间运行验收。
 
 ## 真实环境集成测试
 

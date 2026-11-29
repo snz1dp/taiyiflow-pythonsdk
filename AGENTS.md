@@ -2,7 +2,7 @@
 
 ## 当前状态
 
-本仓库已完成 Phase 0–12 的离线代码与自动化测试：Phase 0–10 按 Java SDK `cb9b303..1a3fcfa` 新变更复刻默认 Flow、媒体理解、SKILL 与可选浏览器能力；Phase 11（Java `1a3fcfa..9f2ebf3` AH–AL 对齐复刻）11.1–11.5 与 Phase 12（后端 license 授权硬限制适配）于 2026-11-22 完成离线实施。工程化缺口修复 Phase 13（13.1–13.5：Python 下界收尾、License、sdist 治理、联调脚本、核心示例）与 Phase 14（14.1–14.4：Worker 部署、CI/CD、安全合规基线、工程化）已于 2026-11-24 完成离线实施与本地验证，Ruff 门禁全绿、`dist/` 已按 3.12 下界重建；Phase 15–16 待实施。CI 工作流尚未在 GitHub Actions 上实际运行（待推送），14.3 审计发现的加固范围待决策，详见计划 Phase 13–14 各小节。目标部署平台、真实平台、媒体 Flow、平台技能、Chromium/CDP、MCP 服务端、协同 Worker、第三方身份与 SSO 行为仍待使用方验收。实施以 [plans/001-python-sdk-implementation.md](plans/001-python-sdk-implementation.md) 为唯一权威总计划，应随实际进度更新计划状态，不得仅修改 README 宣称功能已完成或通过真实验收。
+本仓库已完成 Phase 0–12 的离线代码与自动化测试：Phase 0–10 按 Java SDK `cb9b303..1a3fcfa` 新变更复刻默认 Flow、媒体理解、SKILL 与可选浏览器能力；Phase 11（Java `1a3fcfa..9f2ebf3` AH–AL 对齐复刻）11.1–11.5 与 Phase 12（后端 license 授权硬限制适配）于 2026-11-22 完成离线实施。工程化缺口修复 Phase 13（13.1–13.5：Python 下界收尾、License、sdist 治理、联调脚本、核心示例）与 Phase 14（14.1–14.4：Worker 部署、CI/CD、安全合规基线、工程化）已于 2026-11-24 完成离线实施与本地验证，Ruff 门禁全绿、`dist/` 已按 3.12 下界重建；Phase 15（15.1–15.5：测试基础设施、文档补齐、可观测性、性能基准、长期运行测试）已于 2026-11-29 完成离线实施与本地验证（`make stress` 运行 slow 长稳测试，默认 pytest 与 CI 排除）；Phase 16 待实施。CI 工作流尚未在 GitHub Actions 上实际运行（待推送），14.3 审计发现的加固范围待决策，详见计划 Phase 13–15 各小节。目标部署平台、真实平台、媒体 Flow、平台技能、Chromium/CDP、MCP 服务端、协同 Worker、第三方身份与 SSO 行为仍待使用方验收。实施以 [plans/001-python-sdk-implementation.md](plans/001-python-sdk-implementation.md) 为唯一权威总计划，应随实际进度更新计划状态，不得仅修改 README 宣称功能已完成或通过真实验收。
 
 ## 项目定位
 
@@ -38,7 +38,7 @@
 ```bash
 python -m pip install -e '.[dev]'
 pytest
-pytest -m 'not integration'
+pytest -m 'not integration and not slow'
 pytest -m integration             # 仅在真实环境变量与后端就绪后使用
 ruff check .
 ruff format --check .

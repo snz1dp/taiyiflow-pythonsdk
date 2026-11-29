@@ -48,7 +48,7 @@ jobs:
         run: python -m mypy src
 
       - name: Test
-        run: python -m pytest -m 'not integration' --cov --cov-report=term-missing --cov-fail-under=82
+        run: python -m pytest -m 'not integration and not slow' --cov --cov-report=term-missing --cov-fail-under=82
 
   audit:
     name: Secret and dependency audit

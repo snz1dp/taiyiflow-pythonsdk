@@ -1,6 +1,6 @@
 # TaiyiFlow Python SDK 实施计划
 
-> 状态：待联调（Phase 0–12 离线实现与验证完成：Phase 11 全部批次 11.1–11.5 与 Phase 12 license 适配已于 2026-11-22 完成离线实施；真实环境验收继续待使用方执行。工程化缺口修复 Phase 13（13.1–13.5）与 Phase 14（14.1–14.4）已于 2026-11-24 完成离线实施与本地验证；真实环境验收继续待使用方执行。Phase 15–16 待实施）  
+> 状态：待联调（Phase 0–12 离线实现与验证完成：Phase 11 全部批次 11.1–11.5 与 Phase 12 license 适配已于 2026-11-22 完成离线实施；真实环境验收继续待使用方执行。工程化缺口修复 Phase 13（13.1–13.5）与 Phase 14（14.1–14.4）已于 2026-11-24 完成离线实施与本地验证；真实环境验收继续待使用方执行。Phase 15（15.1 测试基础设施、15.2 文档补齐、15.3 可观测性、15.4 性能基准、15.5 长期运行测试）已于 2026-11-29 全部完成离线实施与本地验证；Phase 16 待实施）  
 > 制定日期：2026-11-13（2026-11-21 新增 Phase 11–12 规划；2026-11-24 并入工程化缺口修复 Phase 13–16；同日完成 Phase 13–14 离线实施）  
 > 参考实现：`../taiyiflow-javasdk`，Phase 11 对齐目标 `9f2ebf35a6c1ac822d06975ffe917701ae1eb71b`（AH–AL）；Phase 10 基线 `1a3fcfa5423649fe22e1f1210ddd321a5f3914ba`；此前基线 `cb9b303a6fadaa4d8869d773931b5242831c37f8`  
 > 协议权威：`../taiyiflow-dev` 后端实现；Java SDK 用于功能与行为对照；Electron 用于语义仲裁  
@@ -608,6 +608,8 @@ class WorkerHook:
 
 ### Phase 15 — 质量提升项（P2）
 
+- 状态：已完成离线实施与本地验证（15.1–15.5 于 2026-11-29 完成）；真实平台下的长时间运行与可观测性行为仍待使用方验收；0.1.0 发布后 1–2 周窗口。
+
 
 #### 15.1 测试基础设施
 
@@ -661,6 +663,12 @@ class WorkerHook:
 
 - `tests/unit/test_long_running.py`，标记 `slow`：1000 次会话创建/关闭循环（`tracemalloc` 查内存泄漏）、100 次 WS 连接/断开/重连、10000 条 Outbox 写入后的容量控制、30 分钟模拟持续事件流；全部使用本地假服务。
 - `slow` marker 须注册并默认排除，`pytest` 与 `make check` 不运行，`make stress` 触发。预估 1–2 天。
+- 状态：已完成离线实施与本地验证（2026-11-29）；真实平台长时间运行行为仍属使用方验收范围。
+- 实施记录（2026-11-29）：
+  - 交付：`tests/unit/test_long_running.py` 7 个 `slow` 用例覆盖四个场景——①1000 次会话 chat→drain→aclose 循环，20 次预热后 tracemalloc 快照对比（增长阈值 2 MiB，远低于按 15.4 基线约 21 KiB/会话的泄漏量级），并断言 `sessions._sessions`/`resume_leases._leases`/`approvals._pending`/`_resume_drains` 清空与无孤儿任务；②100 次 WS 断线重连：`websockets.asyncio.server.serve` 本地回环假服务，首段以 1001 异常结束、重连段走 attach 补发并 close，AUTO 恢复经假 REST（checkpoints 空 + session status executing）走 attach 路径，断言 200 次连接、start/attach 首帧各 100、消息零丢失；另附 100 次连接拒绝用例验证 `StreamConnectionError` 无泄漏；③10000 条 Outbox 写入（容量显式调高并如实标注）后第 10001 条拒绝、重启加载完整、`flush_now` 经假 REST 全部 REPORTED 且字节记账归零，另附默认容量 1000 上限用例；④模拟 30 分钟持续事件流：虚拟时钟 10 事件/秒共 18000 事件（16200 消息 + 1800 心跳）+ close，走真实事件管线与 watchdog，断言零丢失零心跳丢弃；另附慢消费者变体（队列容量 8、5000 消息）验证背压下消息零丢失、仅心跳可丢弃。
+  - 布线：`pyproject.toml` 注册 `slow` marker 且 `addopts` 默认 `-m 'not integration and not slow'`；`make stress` 新目标，`make test-offline`、CI Test 步骤与 `scripts/release.sh` 门禁表达式同步改为排除 slow；CONTRIBUTING 增「长期运行测试」一节，docs/verification.md 增 slow 章节并强调不能替代真实平台长时间运行验收；CHANGELOG `[Unreleased]` 登记。
+  - 验证：`pytest -m slow` 7 passed（约 47s，其中 Outbox 万条 fsync 写入+补传约 38s）；默认 `pytest` 782 passed / 47 deselected（40 integration + 7 slow），确认 slow 不进默认路径与 CI；Ruff check/format 全绿（191 文件）、Mypy strict 74 文件通过。
+
 
 ### Phase 16 — 生态扩展项（P3）
 
@@ -786,7 +794,9 @@ class WorkerHook:
 - 2026-11-24 完成计划闭环核查与决策 Q1–Q12 定案（第 11 节），工程化缺口修复作为 Phase 13–16 并入本文档。核查确认：Ruff 门禁因 py312 目标报 23 项；`dist/` 产物早于 D4、元数据仍为 `>=3.11`；sdist 夹带 `docs/node_modules`。同日复跑：Python 3.13.7 与 3.12.13 各 560 个离线测试通过，Mypy strict 70 个源码文件通过，含分支覆盖率 82%。
 - 2026-11-24 按用户指令（范围「Phase 13+14 含 CI」）完成 13.1–13.5 与 14.1–14.4 离线实施，均未提交：Python 3.13.7 与 3.12.13 各 573 个离线测试通过、1 个跳过（未安装 browser extra），38 个联调用例默认不选中；Ruff check 全绿、`ruff format --check` 168 个文件通过、`mypy src` 72 个源码文件与 `mypy examples` 12 个文件通过，含分支覆盖率 82.13%；wheel 与 sdist 重建并在 Python 3.12 干净环境安装冒烟通过；文档站点构建无死链；容器构建与平台不可达场景的启停冒烟通过。验证记录、偏差与审计结论见 Phase 13、14 各小节。
 
-下一步：Phase 13–14 的改动待用户确认提交；推送后确认 `ci.yml` 首次运行结果；由使用方按第 7.2 节执行真实环境联调并回填记录表（含 Worker 容器接入真实平台后的 drain 与恢复）；14.3 审计发现的加固范围与 14.1 的暂停状态覆盖问题待决策；Phase 15、16 待指令。Phase 0–12 离线实施已完成，但目标部署平台与真实环境验收未完成，联调通过前保持“待联调”，不宣称完整发布验收完成。联调发现问题时按批次修复并同步本文档状态。
+- 2026-11-29 按用户指令完成 Phase 15（15.1–15.5）离线实施与本地验证：全量 787 passed / 35 skipped、覆盖率 85%、Ruff 与 Mypy strict 全绿、pdoc + VitePress 构建无死链；`make bench` 四个基准脚本实际运行并记录基线（过程中发现并修复 Outbox O(n²) 记账缺陷），`make stress` 7 个 slow 长稳用例通过且默认 pytest 与 CI 排除。
+
+下一步：Phase 13–14 的改动待用户确认提交；推送后确认 `ci.yml` 首次运行结果；由使用方按第 7.2 节执行真实环境联调并回填记录表（含 Worker 容器接入真实平台后的 drain 与恢复）；14.3 审计发现的加固范围与 14.1 的暂停状态覆盖问题待决策；Phase 16 待指令（Phase 15 已于 2026-11-29 完成）。Phase 0–12 离线实施已完成，但目标部署平台与真实环境验收未完成，联调通过前保持“待联调”，不宣称完整发布验收完成。联调发现问题时按批次修复并同步本文档状态。
 
 ## 10. Phase 11–12 审查决策点（2026-11-21 定案）
 

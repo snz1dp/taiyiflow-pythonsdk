@@ -63,11 +63,12 @@ exclude = [
 ]
 
 [tool.pytest.ini_options]
-addopts = "-ra"
+addopts = "-ra -m 'not integration and not slow'"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 markers = [
   "integration: requires a real TaiyiFlow backend and explicit environment configuration",
+  "slow: long-running stress tests against local fakes; excluded by default, run with 'make stress' or 'pytest -m slow'",
 ]
 testpaths = ["tests"]
 

@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-.PHONY: help install install-dev install-audit audit sbom test test-offline test-integration lint format format-check typecheck check build clean docs-init docs-api docs-dev docs-build docs-build-gh docs-preview bench
+.PHONY: help install install-dev install-audit audit sbom test test-offline test-integration stress lint format format-check typecheck check build clean docs-init docs-api docs-dev docs-build docs-build-gh docs-preview bench
 
 ROOT_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 DOCS_DIR := $(ROOT_DIR)/docs
@@ -20,6 +20,7 @@ help:
 		'make test             运行全部测试' \
 		'make test-offline     排除真实环境集成测试' \
 		'make test-integration 运行真实环境集成测试（需显式配置）' \
+		'make stress           运行长期运行/稳定性测试（本地假服务，slow 标记）' \
 		'make lint             运行 Ruff 静态检查' \
 		'make format           格式化代码与文档代码块' \
 		'make format-check     检查格式' \
@@ -55,10 +56,13 @@ test:
 	cd "$(ROOT_DIR)" && "$(PYTHON)" -m pytest
 
 test-offline:
-	cd "$(ROOT_DIR)" && "$(PYTHON)" -m pytest -m 'not integration'
+	cd "$(ROOT_DIR)" && "$(PYTHON)" -m pytest -m 'not integration and not slow'
 
 test-integration:
 	cd "$(ROOT_DIR)" && "$(PYTHON)" -m pytest -m integration
+
+stress:
+	cd "$(ROOT_DIR)" && "$(PYTHON)" -m pytest -m slow
 
 lint:
 	cd "$(ROOT_DIR)" && "$(PYTHON)" -m ruff check .

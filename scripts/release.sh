@@ -119,7 +119,7 @@ step "Lint and type check"
 "$PYTHON" -m mypy src
 
 step "Tests with coverage gate"
-"$PYTHON" -m pytest -m 'not integration' --cov --cov-report=term-missing --cov-fail-under=82
+"$PYTHON" -m pytest -m 'not integration and not slow' --cov --cov-report=term-missing --cov-fail-under=82
 
 step "Build"
 rm -rf dist

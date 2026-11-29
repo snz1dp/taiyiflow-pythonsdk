@@ -20,7 +20,7 @@ make check
 ruff check .
 ruff format --check .
 mypy src
-pytest -m 'not integration' --cov --cov-fail-under=82
+pytest -m 'not integration and not slow' --cov --cov-fail-under=82
 ```
 
 - 覆盖率为含分支覆盖率，门槛为 82%；新增代码不应把总覆盖率拉到门槛以下。
@@ -47,6 +47,10 @@ pytest -m 'not integration' --cov --cov-fail-under=82
 ## 性能基准
 
 `make bench` 运行 `benchmarks/` 下的四个离线基准（事件吞吐、工具调度、会话并发、Outbox），只使用本地假流与假 REST，结果记入 `benchmarks/RESULTS.md` 并标注环境。基准只做趋势参考，不进 CI 门禁；改动会话管线、工具链或 Outbox 热路径后建议跑一次并追加记录。
+
+## 长期运行测试
+
+`make stress`（等价于 `pytest -m slow`）运行 `tests/unit/test_long_running.py` 的稳定性场景：1000 次会话创建/关闭循环（tracemalloc 查泄漏）、100 次 WS 连接/断开/重连（本地回环假服务）、10000 条 Outbox 写入后的容量控制与补传、模拟 30 分钟持续事件流与慢消费者背压。全部使用本地假服务，`slow` marker 默认排除，`pytest`、`make check` 与 CI 均不运行；改动会话生命周期、传输重连、事件队列或 Outbox 后建议显式跑一次。
 
 ## 真实环境验证
 
