@@ -9,9 +9,11 @@
 ### 修复
 
 - Outbox 状态变更（`mark_reporting`/`mark_retry`/`mark_dead_letter`）的容量记账由全量重算改为增量更新，消除大规模积压下补传的 O(n²) 退化；语义与默认容量不变。
+- 安全加固（计划 14.3 审计决策 Q13，方案 B）：`redact()` 扩展覆盖 `access_token` / `persistent_token` 键值与 JSON 形式、`Authorization: Basic` 与 URL userinfo；persistentToken 换牌失败不再把携带令牌的原始 httpx 异常挂入异常链；项目指令目录读取前解析符号链接并复查包含关系，指向目录外的链接被跳过；加密凭证与密钥文件读取时权限宽于 0600 记录告警（不拒绝）；`list_files` 改用 `lstat`，符号链接不再跟随目标元数据。
 
 ### 新增
 
+- `RedactingFormatter`（包根导出）：纯文本日志 formatter，消息与异常 traceback 统一脱敏，供保留文本 handler 的调用方显式挂载；库代码不自动安装。
 - 离线性能基准 `benchmarks/`（事件吞吐、工具调度、会话并发、Outbox）与 `make bench` 入口，结果记入 `benchmarks/RESULTS.md`，只做趋势参考，不进 CI 门禁。
 - 长期运行测试 `tests/unit/test_long_running.py`（`slow` marker，`make stress` 触发）：1000 次会话生命周期循环（tracemalloc 泄漏检查）、100 次 WS 断线重连（本地回环假服务）、10000 条 Outbox 容量控制与补传、模拟 30 分钟持续事件流与慢消费者背压；默认 pytest 与 CI 排除。
 - 可选 OpenTelemetry 集成（`otel` extra）：`taiyiagent.otel.setup(agent=..., worker=...)` 显式启用，提供 `session.chat`、`tool.execute`、`ws.connect`、`mcp.call`、`worker.task` 五类 span 与 `chat_duration`、`tool_duration`、`ws_reconnect_count`、`outbox_depth` 四个指标；核心包不依赖 OpenTelemetry，`OtelIntegration.aclose()` 幂等解除布线且由 `agent.aclose()` 自动调用。用法与边界见[可观测性](docs/observability.md)。

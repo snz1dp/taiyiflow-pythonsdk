@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import stat
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -162,14 +163,18 @@ class FilePlugin:
             target = self._resolve_existing(raw_path, root)
             if not target.is_dir():
                 raise ValueError(f"Not a directory: {raw_path}")
-            files = [
-                {
-                    "name": item.name,
-                    "directory": item.is_dir(),
-                    "size": item.stat().st_size if item.is_file() else 0,
-                }
-                for item in sorted(target.iterdir(), key=lambda value: value.name)
-            ]
+            # lstat never follows symlinks: a link is reported by its own name
+            # with size 0, not by the target's metadata (Q13/L6).
+            files = []
+            for item in sorted(target.iterdir(), key=lambda value: value.name):
+                info = item.lstat()
+                files.append(
+                    {
+                        "name": item.name,
+                        "directory": stat.S_ISDIR(info.st_mode),
+                        "size": info.st_size if stat.S_ISREG(info.st_mode) else 0,
+                    }
+                )
             return ToolResult.ok(call.id, {"path": str(target), "files": files})
         except Exception as exc:
             return ToolResult.fail(call.id, f"List failed: {redact(exc)}")

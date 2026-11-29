@@ -165,7 +165,7 @@ Java 异常按 Python 语义重组为 `TaiyiFlowError` 层级（完整树见 [AP
 - 会话冲突独立为 `SessionConflictError`（WS 关闭码 4009）。
 - 审批超时是 `ApprovalTimeoutError`（`ToolExecutionError` 子类），与工具执行失败区分。
 - 恢复与回报失败归入 `RecoveryError`（`OutboxError`、`ReportConflictError`）。
-- 异常消息默认脱敏 `__TOKEN__`、`Authorization: Bearer` 与 `api_key` 键值。
+- 异常消息默认脱敏 `__TOKEN__`、`Authorization: Bearer/Basic`、`api_key`、`access_token`、`persistent_token` 键值（含 JSON 形式）与 URL userinfo。
 
 ## 迁移陷阱
 

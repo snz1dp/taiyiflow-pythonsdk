@@ -58,6 +58,25 @@ class JsonLogFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False)
 
 
+class RedactingFormatter(logging.Formatter):
+    """Plain-text formatter that redacts the message and exception text.
+
+    Drop-in replacement for ``logging.Formatter`` for callers that keep a
+    text handler on the ``taiyiagent`` namespace; exception tracebacks pass
+    through :func:`~taiyiagent.errors.redact` before being rendered (Q13/L5).
+    The library never installs it automatically — attach it explicitly.
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        text = super().format(record)
+        if record.exc_info is not None:
+            text = text.replace(
+                self.formatException(record.exc_info),
+                redact(self.formatException(record.exc_info)),
+            )
+        return redact(text)
+
+
 def setup_json_logging(level: str | int = "INFO", stream: TextIO | None = None) -> None:
     """Route every ``taiyiagent`` log record to ``stream`` as JSON lines.
 

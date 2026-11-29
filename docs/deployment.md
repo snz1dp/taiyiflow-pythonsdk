@@ -148,7 +148,7 @@ setup_json_logging("INFO")  # 默认 stdout，可传 stream= 指定目标
 
 该函数只配置 `taiyiagent` 命名 logger（级别、`propagate=False`、替换 handler），不触碰 root logger；SDK 库代码任何路径都不会自动调用它。
 
-日志级别由环境变量 `LOG_LEVEL` 控制，默认 `INFO`，取值非法时进程以退出码 2 结束。脱敏覆盖 `__TOKEN__=` 查询参数值、`Authorization: Bearer` 凭证和 `api_key=` / `api-key:` 形式的键值；其他自由文本中出现的密钥不会被识别，业务扩展与 Hook 不得把令牌写入日志。
+日志级别由环境变量 `LOG_LEVEL` 控制，默认 `INFO`，取值非法时进程以退出码 2 结束。脱敏覆盖 `__TOKEN__=` 查询参数值、`Authorization: Bearer/Basic` 凭证、`api_key` / `access_token` / `persistent_token` 的键值与 JSON 形式（含 `-` 连字符变体），以及 URL userinfo；其他自由文本中出现的密钥不会被识别，业务扩展与 Hook 不得把令牌写入日志。
 
 ## Worker 停止顺序
 
@@ -253,11 +253,11 @@ spec:
 
 Worker CLI 输出每行一个 JSON 对象到 stdout（字段见 [Worker 日志](#worker-日志)），容器与 systemd 环境无需额外配置：
 
-- **K8s**：由节点日志代理（Fluent Bit / Vector 等）按 JSON 解析 `timestamp`/`level`/`logger`/`message`；`exception` 字段保留为独立字段便于检索。
+- **K8s**：由节点日志代理（Fluent Bit / Vector 等）按 JSON 解析 `time`/`level`/`logger`/`message`；`exception` 字段保留为独立字段便于检索。
 - **systemd**：journald 直接收录，`journalctl -u taiyiflow-worker@<实例> -o cat` 输出原始 JSON 行。
 - 作为库嵌入时 SDK 不配置全局 logging，由调用方把 `taiyiagent` logger 接入自己的日志管线。
 
-脱敏在 SDK 侧完成（`__TOKEN__`、`Authorization: Bearer`、`api_key` 键值），但只覆盖已知模式；业务扩展与 Hook 不得把令牌写入日志，收集侧无需也不应尝试「还原」脱敏字段。
+脱敏在 SDK 侧完成（`__TOKEN__`、`Authorization: Bearer/Basic`、`api_key` / `access_token` / `persistent_token` 键值与 JSON 形式、URL userinfo），但只覆盖已知模式；业务扩展与 Hook 不得把令牌写入日志，收集侧无需也不应尝试「还原」脱敏字段。
 
 ### 监控指标与告警建议
 

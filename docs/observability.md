@@ -34,7 +34,20 @@ setup_json_logging("DEBUG", stream=f)  # 也可写入自定义流
 
 需要自定义输出目标（如结构化日志库、文件轮转）时，可单独复用 `JsonLogFormatter` 挂到自己的 handler 上，不必调用 `setup_json_logging`。
 
-脱敏覆盖 `__TOKEN__=` 查询参数值、`Authorization: Bearer` 凭证和 `api_key=` / `api-key:` 形式的键值。**只覆盖已知模式**：业务扩展与 Hook 不得把令牌、credential headers 或用户敏感正文写入日志。
+保留纯文本日志时，把 handler 的 formatter 换成 `RedactingFormatter`（`logging.Formatter` 的即插即用替代），消息与异常 traceback 会统一经过脱敏后再输出：
+
+```python
+import logging
+from taiyiagent import RedactingFormatter
+
+handler = logging.StreamHandler()
+handler.setFormatter(RedactingFormatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+logging.getLogger("taiyiagent").addHandler(handler)
+```
+
+库代码不会自动安装任何 formatter；未挂载脱敏 formatter 的文本 handler 会原样输出异常文本，请自行确保 handler 侧脱敏。
+
+脱敏覆盖 `__TOKEN__=` 查询参数值、`Authorization: Bearer/Basic` 凭证、`api_key` / `access_token` / `persistent_token` 的键值与 JSON 形式（含 `-` 连字符变体），以及 URL userinfo（`scheme://user:pass@host`）。**只覆盖已知模式**：业务扩展与 Hook 不得把令牌、credential headers 或用户敏感正文写入日志。
 
 Worker CLI（`taiyiagent-worker`）内部调用同一函数，级别由 `LOG_LEVEL` 控制，取值非法时进程以退出码 2 结束。容器与 systemd 的收集方式见[构建与部署](deployment.md#日志收集)。
 

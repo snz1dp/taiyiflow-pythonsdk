@@ -208,18 +208,26 @@ class PersistentWorkerAuth(WorkerAuth):
             self._persistent_token = persistent_token
             self._access_token = access_token
         except httpx.HTTPStatusError as exc:
+            # The raw httpx exception carries the full request URL, including
+            # the persistent_token query parameter; never chain it (Q13/M3).
             status = exc.response.status_code
             if status in {400, 401, 403, 410}:
                 self._clear_rejected()
-                raise AuthenticationError("Persistent credentials were rejected") from exc
-            raise AuthenticationError("Persistent credential exchange failed") from exc
-        except _RejectedCredentials as exc:
+                raise AuthenticationError(
+                    f"Persistent credentials were rejected (HTTP {status})"
+                ) from None
+            raise AuthenticationError(
+                f"Persistent credential exchange failed (HTTP {status})"
+            ) from None
+        except _RejectedCredentials:
             self._clear_rejected()
-            raise AuthenticationError("Persistent credentials were rejected") from exc
+            raise AuthenticationError("Persistent credentials were rejected") from None
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            raise AuthenticationError("Persistent credential exchange failed") from exc
+            raise AuthenticationError(
+                f"Persistent credential exchange failed ({type(exc).__name__})"
+            ) from None
 
     def _clear_rejected(self) -> None:
         self._persistent_token = None

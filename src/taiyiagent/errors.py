@@ -3,13 +3,22 @@ from __future__ import annotations
 import re
 from typing import Any
 
+# Key/value style secrets: query parameters, header lines and bare assignments.
+# Optional quotes around the separator let JSON bodies ("api_key": "…") match;
+# the value class excludes quotes so the closing quote survives redaction.
 _SENSITIVE = re.compile(
-    r"(?i)(__TOKEN__=|authorization\s*[:=]\s*bearer\s+|api[_-]?key\s*[:=]\s*)[^\s&;,]+"
+    r"(?i)(__TOKEN__=|authorization\s*[:=]\s*(?:bearer|basic)\s+"
+    r"|(?:api[_-]?key|access[_-]?token|persistent[_-]?token)[\"']?\s*[:=]\s*[\"']?)"
+    r"[^\s&;,\"']+"
 )
+
+# Credentials embedded in URL userinfo: scheme://user:password@host.
+_URL_USERINFO = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^\s/?#@]+@")
 
 
 def redact(value: object) -> str:
-    return _SENSITIVE.sub(lambda match: match.group(1) + "***", str(value))
+    text = _SENSITIVE.sub(lambda match: match.group(1) + "***", str(value))
+    return _URL_USERINFO.sub(r"\1***@", text)
 
 
 class TaiyiFlowError(Exception):

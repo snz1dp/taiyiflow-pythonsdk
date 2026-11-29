@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import secrets
+import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +14,8 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from ..errors import AuthenticationError, ConfigurationError
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, repr=False)
@@ -55,6 +59,7 @@ class EncryptedFileCredentialStore:
         self._key_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     def load(self) -> PersistentCredentials | None:
+        self._warn_loose_permissions(self._credential_file)
         try:
             encrypted = self._credential_file.read_bytes()
         except FileNotFoundError:
@@ -93,7 +98,27 @@ class EncryptedFileCredentialStore:
         except OSError as exc:
             raise AuthenticationError("Unable to clear worker credentials") from exc
 
+    @staticmethod
+    def _warn_loose_permissions(path: Path) -> None:
+        """Warn (never refuse) when a credential file is readable beyond its
+        owner (Q13/L1). Windows and some mounted volumes do not expose POSIX
+        permission bits, so a loose mode is a warning, not an error."""
+        if os.name != "posix":
+            return
+        try:
+            mode = path.stat().st_mode
+        except OSError:
+            return
+        if mode & (stat.S_IRWXG | stat.S_IRWXO):
+            log.warning(
+                "Credential file %s has permissions %o; expected 0600. "
+                "Restrict access to the owning user.",
+                path.name,
+                stat.S_IMODE(mode),
+            )
+
     def _read_key(self) -> bytes:
+        self._warn_loose_permissions(self._key_file)
         try:
             key = self._key_file.read_bytes()
         except OSError as exc:

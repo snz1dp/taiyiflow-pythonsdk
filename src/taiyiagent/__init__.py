@@ -60,7 +60,7 @@ from .models import (
     ToolCall,
     ToolResult,
 )
-from .observability import JsonLogFormatter, setup_json_logging
+from .observability import JsonLogFormatter, RedactingFormatter, setup_json_logging
 from .plugins import (
     AskUserPlugin,
     ImageUnderstandingService,
@@ -239,6 +239,7 @@ __all__ = [
     "ReconcileVerdict",
     "RecoveryError",
     "RecoveryPolicy",
+    "RedactingFormatter",
     "ReportConflictError",
     "ReportOutcome",
     "ReportStatus",

@@ -170,12 +170,15 @@ def setup_json_logging(
 
 class JsonLogFormatter(logging.Formatter): ...
 
+
+class RedactingFormatter(logging.Formatter): ...  # Q13/L5 新增（2026-11-29）
 ```
 
 - 语义：把 `taiyiagent` 命名 logger 的全部记录以 JSON 行输出到 `stream`，设置级别、`propagate=False`，替换该 logger 既有 handler；只影响 `taiyiagent` 命名空间，不触碰 root logger。只能由调用方或 Worker CLI 显式调用，库代码任何路径不得自动调用（决策 Q9/Q12）。
 - 级别：字符串大小写不敏感（DEBUG/INFO/WARNING/ERROR/CRITICAL），非法值抛 `ConfigurationError`；也接受 `logging` 数值级别。
 - 字段：`timestamp`（UTC ISO-8601 毫秒）、`level`、`logger`、`message`；有异常时附 `exception`；`session_id`、`run_id`、`tool_name`、`duration_ms` 仅在通过 `logging` 的 `extra=` 显式提供时输出（字符串字段做 `str()` 归一，`duration_ms` 归一为数值）。`message` 与 `exception` 复用 `errors.redact` 脱敏。
 - Worker CLI 的 `configure_logging` 改为调用本辅助的薄包装（保留 `LOG_LEVEL` 环境变量语义与退出码 2）；CLI JSON 字段名由早先的 `time` 统一为 `timestamp`，属 0.1.0 发布前的字段名对齐，文档同步更新。
+- `RedactingFormatter`（Q13/L5，2026-11-29 登记，包根导出 `__all__` 147→148）：`logging.Formatter` 的即插即用替代，`format()` 对消息与异常 traceback 文本统一过 `errors.redact`；供保留文本 handler 的调用方显式挂载，库代码不自动安装、不修改任何 `log.exception` 调用点（Hook/工具异常仍按原样传播，仅渲染层脱敏）。
 
 **Worker 事件回调**（`taiyiagent.worker` 命名空间导出，与既有 `WorkerHook` 同处，不进包根）：
 
@@ -595,7 +598,16 @@ class WorkerHook:
     - M5 HTTP MCP 服务地址无目标限制。
   - 审计代理结论（未逐条复核）：M6 浏览器网络策略的主机命中会跳过 IP 规则，存在 DNS 重绑定窗口；L1 凭证存储读取时不校验文件权限且未使用 AAD；L2 取消或暂停后落下的工具结果不回报（既有设计）；L3 `before` Hook 改写后的参数不再过权限检查；L4 审批裁决只按 call ID 关联，不绑定会话；L5 插件管理器 `log.exception` 输出原始 traceback；L6 路径检查与使用之间存在 TOCTOU，`list_files` 的 stat 跟随符号链接。
   - 以上发现均未修改，是否加固及与 Java SDK 的对照待决策；`SECURITY.md` 已声明其中 Shell 环境、READONLY 未分类工具、HTTP MCP 与脱敏范围四项边界。
-- 退出条件：上述文件与 CI 步骤就位，审计结论记入本文档。预估 1–2 天。
+- 加固决策（2026-11-29，决策 Q13，方案 B）：逐项三方复核完成（Python 读码 + Java 对照 + Electron 仲裁 + 离线守卫探针实测）。关键修正与补充：H1 的「与 Java 一致」属实，但 Electron READONLY 为只读白名单（名单外 deny），Java/Python 为写操作黑名单（名单外放行），即 Java 本身已宽于 Electron；M2 实测确认 `find . -exec rm -rf / {} +`、`git -c alias.x='!rm -rf /' x`、`find / -delete` 三类载荷通过 AUTO 守卫（`python -c` 内嵌删除已被拦截），缺口为三方共有；M3 中 persistentToken 走 GET query 是第三方 xeai SSO 协议约束（该端点不在后端仓库，Java 同样 query 携带），SDK 不能单方面改 POST，但 `redact()` 不覆盖 `persistent_token=` 且 `_exchange()` 的 `raise … from exc` 会把含完整 URL 的 httpx 异常留在异常链，构成实际可触发的令牌泄露路径。定案范围：本轮修 M3+L5、M4、L1（仅 load 权限告警，AAD 后续项）、L6（仅 `list_files` lstat）；H1/M2 转跨 SDK 对齐提案；M1/M5/M6/L2/L3/L4 维持与 Java 一致，SECURITY.md 补齐边界声明。
+- Q13 实施记录（2026-11-29，四批次离线完成，未提交）：
+  - 批次 1（M3+L5）：`errors.redact` 扩展覆盖 `access_token`/`persistent_token` 键值（含 `-` 变体与 JSON 引号形式）、`Authorization: Basic`、URL userinfo（`scheme://…@` → `scheme://***@`），既有三类覆盖保持不变；`worker/auth.py _exchange()` 全部失败分支改 `from None`，消息只含 HTTP 状态码或异常类型名，不再把携带令牌 URL 的 httpx 异常挂入异常链；新增 `observability.RedactingFormatter`（包根导出，`__all__` 147→148，第 3.4 节已登记），供文本 handler 显式挂载，库内 9 处 `log.exception` 调用点不改（异常传播语义不变，渲染层脱敏）。
+  - 批次 2（M4）：`instructions.py` 配置根改 `expanduser().resolve(strict=True)`（不可解析即跳过），`_discover` 读取前 `resolve(strict=True)` 并复查对已解析根的包含关系，指向目录外的文件/子目录链接被跳过；目录内链接与链接根本身正常加载，披露路径仍为相对名。
+  - 批次 3（L1）：`worker/credentials.py` load 与 `_read_key` 前检查 POSIX 权限位，宽于 0600（group/other 任意位）记 warning（只披露文件名与八进制模式，不含全路径与秘密值），不拒绝读取；非 POSIX 跳过。AAD 未做（密文格式迁移，登记后续项）。
+  - 批次 4（L6）：`plugins/files.py _list_files` 改 `lstat` + `stat.S_ISDIR/S_ISREG`，符号链接（含断链与目录链接）只报自身名字、`directory=False`、`size=0`；TOCTOU 完整修复不做，SECURITY.md 声明。
+  - 文档：SECURITY.md 保护清单更新（lstat、指令目录、凭证权限告警、脱敏新覆盖面），边界声明由 4 条扩为 12 条（M1/M2/M5/M6/L2/L3/L4/L6/AAD/文本 handler/SSO query 约束逐项登记，H1/M2 标注跨 SDK 提案）；docs/api.md（148 项 + RedactingFormatter 行）、observability.md（RedactingFormatter 用法）、migration-from-java/troubleshooting/deployment 的脱敏范围描述同步；CHANGELOG [Unreleased] 补修复与新增条目。
+  - 测试：新增 `tests/unit/test_security_hardening.py` 36 用例（redact 参数化 16 + 结构保留 3 + 换牌异常链 4 + RedactingFormatter 3 + 指令目录 5 + 凭证权限 3 + list_files lstat 1 + 导出边界 1）。
+  - 验证：全量 836 passed / 47 deselected（40 integration + 7 slow），Ruff check 全绿、`ruff format --check` 197 文件通过、Mypy strict 75 个源码文件通过。跨 SDK 提案（H1 READONLY 白名单化、M2 守卫补 find/git alias 类）尚未向 Java 仓提交，待用户指令。
+- 退出条件：上述文件与 CI 步骤就位，审计结论记入本文档；Q13 范围内四项加固完成离线实施与验证。预估 1–2 天（审计）+ 2–3 天（Q13 加固）。
 
 #### 14.4 工程化（决策 Q8，整体 P1）
 
@@ -819,9 +831,10 @@ class WorkerHook:
 - 2026-11-24 完成计划闭环核查与决策 Q1–Q12 定案（第 11 节），工程化缺口修复作为 Phase 13–16 并入本文档。核查确认：Ruff 门禁因 py312 目标报 23 项；`dist/` 产物早于 D4、元数据仍为 `>=3.11`；sdist 夹带 `docs/node_modules`。同日复跑：Python 3.13.7 与 3.12.13 各 560 个离线测试通过，Mypy strict 70 个源码文件通过，含分支覆盖率 82%。
 - 2026-11-24 按用户指令（范围「Phase 13+14 含 CI」）完成 13.1–13.5 与 14.1–14.4 离线实施，均未提交：Python 3.13.7 与 3.12.13 各 573 个离线测试通过、1 个跳过（未安装 browser extra），38 个联调用例默认不选中；Ruff check 全绿、`ruff format --check` 168 个文件通过、`mypy src` 72 个源码文件与 `mypy examples` 12 个文件通过，含分支覆盖率 82.13%；wheel 与 sdist 重建并在 Python 3.12 干净环境安装冒烟通过；文档站点构建无死链；容器构建与平台不可达场景的启停冒烟通过。验证记录、偏差与审计结论见 Phase 13、14 各小节。
 - 2026-11-29 按用户指令完成 Phase 15（15.1–15.5）离线实施与本地验证：全量 787 passed / 35 skipped、覆盖率 85%、Ruff 与 Mypy strict 全绿、pdoc + VitePress 构建无死链；`make bench` 四个基准脚本实际运行并记录基线（过程中发现并修复 Outbox O(n²) 记账缺陷），`make stress` 7 个 slow 长稳用例通过且默认 pytest 与 CI 排除。
+- 2026-11-29 按用户指令（决策 Q13，方案 B）完成 14.3 审计定向加固四批次离线实施：M3+L5（redact 扩展 + 换牌异常链切断 + `RedactingFormatter`）、M4（指令目录符号链接）、L1（凭证权限告警）、L6（`list_files` lstat）；新增 36 用例，全量 836 passed / 47 deselected，Ruff/Mypy strict 全绿；SECURITY.md 边界声明扩为 12 条，H1/M2 转跨 SDK 对齐提案（待提交 Java 仓）。实施与验证记录见 14.3 小节。
 - 2026-11-29 按用户指令完成 16.6（OpenTelemetry）离线实施与本地验证：新增 `taiyiagent.otel` 与 `otel` extra、五类 span 与四个 metric 布线、`tests/unit/test_otel.py` 18 用例、`docs/observability.md` 与相关文档同步；全量 800 passed / 47 deselected（40 integration + 7 slow），Ruff check/format 全绿、Mypy strict 75 个源码文件通过、VitePress 构建无死链。核心包不依赖 OpenTelemetry，包根导出保持 147 项。验证记录与边界见 16.6 小节。
 
-下一步：Phase 13–14 的改动待用户确认提交；推送后确认 `ci.yml` 与 `docs.yml`（含新增 pdoc 步骤）首次运行结果；由使用方按第 7.2 节执行真实环境联调并回填记录表（含 Worker 容器接入真实平台后的 drain 与恢复）；14.3 审计发现的加固范围与 14.1 的暂停状态覆盖问题待决策。Phase 0–12 离线实施已完成，但目标部署平台与真实环境验收未完成，联调通过前保持“待联调”，不宣称完整发布验收完成。联调发现问题时按批次修复并同步本文档状态。
+下一步：Phase 13–14 的改动待用户确认提交；推送后确认 `ci.yml` 与 `docs.yml`（含新增 pdoc 步骤）首次运行结果；由使用方按第 7.2 节执行真实环境联调并回填记录表（含 Worker 容器接入真实平台后的 drain 与恢复）；14.3 审计加固已按决策 Q13（方案 B）于 2026-11-29 完成四项定向加固（M3+L5、M4、L1 权限告警、L6 lstat）的离线实施与验证（全量 836 passed，门禁全绿），H1/M2 跨 SDK 对齐提案待向 Java 仓提交；14.1 的暂停状态覆盖问题仍待决策；Phase 16 剩余 16.2–16.5 待指令（16.1 文档标注已随 15.2 完成，16.6 OpenTelemetry 已于 2026-11-29 完成离线实施与本地验证）。Phase 0–12 离线实施已完成，但目标部署平台与真实环境验收未完成，联调通过前保持“待联调”，不宣称完整发布验收完成。联调发现问题时按批次修复并同步本文档状态。
 
 ## 10. Phase 11–12 审查决策点（2026-11-21 定案）
 
@@ -852,3 +865,4 @@ class WorkerHook:
 | Q10 | 联调检查清单与记录模板 | 并入第 7.2 节，每个脚本对应一项检查 |
 | Q11 | sdist 夹带 `docs/node_modules` | 列为 P0（13.3） |
 | Q12 | JSON 日志辅助函数模块名 | `taiyiagent/observability.py`，避免与标准库 `logging` 同名（15.3） |
+| Q13 | 14.3 审计发现的加固范围（2026-11-29 定案，方案 B：定向加固，不破坏 Java 对齐） | 本轮只修「纯 Python 侧、不改协议与工具链语义、只会更严不会更宽」四项：M3+L5（`redact()` 扩展覆盖 `persistent_token=`/`access_token=`/JSON 键值/Basic/URL userinfo，`_exchange()` 不把原始 httpx 异常挂入异常链，`log.exception` 异常文本统一过 redact）、M4（指令目录解析改 resolve+containment，拒符号链接逃逸）、L1（凭证 load 检查权限位，宽于 0600 记 warning 不拒绝；AAD 涉及密文格式迁移，本轮不做，登记后续项）、L6 局部（`list_files` 改 `lstat`；TOCTOU 完整修复需 dirfd 级改造，收益不成比例，文档声明）。其余项（H1/M1/M2/M5/M6/L2/L3/L4）维持与 Java 一致并在 SECURITY.md 补齐边界声明；H1（READONLY 白名单化，Electron 已是白名单制而 Java/Python 为黑名单制）与 M2（高危守卫补 `find -exec`/`find -delete`/`git -c alias` 类，已离线实测确认漏拦）整理为跨 SDK 对齐提案，待 Java 侧定案后按 P4 模式跟随，本轮不在 Python 单独实施。14.1 的 PAUSED 被 `_connection_ready`→`online()` 覆盖问题不在本决策范围，仍待单独决策 |

@@ -35,7 +35,12 @@ def load_client_instructions(directories: Sequence[str | Path]) -> dict[str, Any
     layers: list[_Layer] = []
     position = 0
     for directory in directories:
-        root = Path(os.path.normpath(Path(directory).expanduser().absolute()))
+        # Resolve symlinks in the configured root itself so containment checks
+        # compare real paths (Q13/M4); a root that cannot be resolved is skipped.
+        try:
+            root = Path(directory).expanduser().resolve(strict=True)
+        except OSError:
+            continue
         if not root.is_dir():
             continue
         for known_file in _KNOWN_FILES:
@@ -84,12 +89,18 @@ def _discover(
     root: Path, relative_file: str, scope: str, priority: int, position: int
 ) -> _Layer | None:
     file = Path(os.path.normpath(root / relative_file))
-    if not file.is_relative_to(root) or not file.is_file():
+    if not file.is_relative_to(root):
         return None
     try:
-        if file.stat().st_size > MAX_FILE_SIZE:
+        # Resolve symlinks before reading and re-check containment against the
+        # resolved root: a link pointing outside the directory is skipped, the
+        # same semantics as the File plugin (Q13/M4).
+        resolved = file.resolve(strict=True)
+        if not resolved.is_relative_to(root) or not resolved.is_file():
             return None
-        content = file.read_text(encoding="utf-8").strip()
+        if resolved.stat().st_size > MAX_FILE_SIZE:
+            return None
+        content = resolved.read_text(encoding="utf-8").strip()
     except (OSError, UnicodeError):
         return None
     if not content:

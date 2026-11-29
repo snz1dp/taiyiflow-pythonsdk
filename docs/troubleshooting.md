@@ -6,7 +6,7 @@
 2. 日志中的 `session_id` / `run_id` / `task_id`，用于与平台侧记录对照。
 3. 当前是离线测试环境还是真实平台；离线假服务通过不代表真实链路正常，见[质量验证与验收](verification.md)。
 
-日志与异常默认脱敏 `__TOKEN__`、`Authorization: Bearer` 与 `api_key` 键值；诊断时不要为「看全 URL」关闭脱敏。
+日志与异常默认脱敏 `__TOKEN__`、`Authorization: Bearer/Basic`、`api_key` / `access_token` / `persistent_token` 键值（含 JSON 形式）与 URL userinfo；诊断时不要为「看全 URL」关闭脱敏。
 
 ## 一、连接问题
 

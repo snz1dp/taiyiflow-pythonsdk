@@ -22,7 +22,7 @@ make docs-api          # 等价于 python scripts/build_api_docs.py
 
 ## 稳定公共 API 边界
 
-只有从包根 `taiyiagent` 显式导出的名称（`taiyiagent.__all__`，当前 147 项）承诺兼容性；内部模块路径（如 `taiyiagent.transport.rest`）不承诺跨版本稳定。核心入口按用途分组如下。
+只有从包根 `taiyiagent` 显式导出的名称（`taiyiagent.__all__`，当前 148 项）承诺兼容性；内部模块路径（如 `taiyiagent.transport.rest`）不承诺跨版本稳定。核心入口按用途分组如下。
 
 ### 智能体与会话
 
@@ -59,6 +59,7 @@ make docs-api          # 等价于 python scripts/build_api_docs.py
 |-----|------|
 | `setup_json_logging(level, stream)` | 显式把 `taiyiagent` 命名 logger 配置为 JSON 行输出（默认 stdout）；库代码不自动调用，不触碰 root logger |
 | `JsonLogFormatter` | 单条记录的 JSON 格式化器；`message`/`exception` 脱敏，`session_id`/`run_id`/`tool_name`/`duration_ms` 经 `extra=` 提供时输出 |
+| `RedactingFormatter` | 纯文本格式化器；消息与异常 traceback 统一脱敏，供保留文本 handler 的调用方显式挂载 |
 
 可选 OpenTelemetry 集成从 `taiyiagent.otel` 导入（需 `otel` extra，核心包不依赖）：
 
@@ -122,7 +123,7 @@ TaiyiFlowError
 └── McpError                      # MCP 协议 / 策略错误
 ```
 
-异常消息默认脱敏（`__TOKEN__`、`Authorization: Bearer`、`api_key` 键值），分支处理应使用异常类型与 `ApiError.status_code` / `detail_code`，不要匹配本地化错误文本。
+异常消息默认脱敏（`__TOKEN__`、`Authorization: Bearer/Basic`、`api_key` / `access_token` / `persistent_token` 键值与 JSON 形式、URL userinfo），分支处理应使用异常类型与 `ApiError.status_code` / `detail_code`，不要匹配本地化错误文本。
 
 ## 相关文档
 

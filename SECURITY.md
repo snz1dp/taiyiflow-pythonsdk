@@ -26,14 +26,23 @@
 SDK 提供以下保护，部署方仍需按[构建与部署](docs/deployment.md)完成自己的隔离：
 
 - 工具执行统一经过权限检查、Hook 与结果回报；默认策略为 `CONFIRM`，Shell 命令白名单默认为空。
-- File、Search 工具把路径限制在 workspace 内，并拒绝指向 workspace 外的符号链接。
+- File、Search 工具把路径限制在 workspace 内，并拒绝指向 workspace 外的符号链接；`list_files` 使用 `lstat`，符号链接只报自身名字，不跟随目标元数据。
+- 项目指令目录（`CLAUDE.md`/`AGENTS.md` 等）在读取前解析符号链接并复查目录包含关系，指向目录外的链接被跳过。
 - stdio MCP 不经过 shell，命令与显式环境变量默认全部拒绝。
-- 持久令牌只保存在独立的加密凭证文件中（AES-256-GCM），不写入 workspace、state 或日志。
+- 持久令牌只保存在独立的加密凭证文件中（AES-256-GCM），不写入 workspace、state 或日志；读取凭证或密钥文件时，若 POSIX 权限宽于 0600 会记录告警（不拒绝读取，Windows 与部分挂载卷不适用）。
+- 异常与日志脱敏覆盖 `__TOKEN__=`、`Authorization: Bearer/Basic`、`api_key`、`access_token`、`persistent_token` 的键值与 JSON 形式，以及 URL userinfo（`scheme://user:pass@host`）；persistentToken 换牌失败不把携带令牌的原始网络异常挂入异常链。保留纯文本日志 handler 时，可显式挂载 `RedactingFormatter` 使消息与 traceback 统一脱敏。
 
-以下情况不在 SDK 的保护范围内，属于已知的边界：
+以下情况不在 SDK 的保护范围内，属于已知的边界（与 Java SDK 行为一致的对齐项已在权威计划 14.3/Q13 登记）：
 
-- Shell、stdio MCP 的工作目录只做路径约束，不是操作系统沙盒；白名单内的命令继承当前进程的环境变量。
-- 权限策略按工具名区分读写：内置名单之外的工具（MCP 工具、自定义工具、`run_subtask`）在 `READONLY` 策略下视为只读并放行。使用这类工具时，应通过权限规则显式配置 `ask` 或 `deny`，或提供自定义权限 Hook。
+- Shell、stdio MCP 的工作目录只做路径约束，不是操作系统沙盒；白名单内的命令继承当前进程的环境变量（含进程内已有的密钥），SDK 不做环境变量过滤。部署方应在受控环境中运行 Worker，避免在进程环境放置无关密钥。
+- Shell 命令白名单只比对命令名（`argv[0]`），不分析参数语义；`AUTO` 策略的高危守卫覆盖常见破坏类别，但对 `find -exec`、`find -delete`、`git -c alias.…` 等间接执行形式无覆盖（Java SDK 与桌面端同样如此，已登记为跨 SDK 对齐提案）。白名单只应加入可信命令，`AUTO` 策略仅用于完全受控的场景。
+- 权限策略按工具名区分读写：内置名单之外的工具（MCP 工具、自定义工具、`run_subtask`）在 `READONLY` 策略下视为只读并放行。使用这类工具时，应通过权限规则显式配置 `ask` 或 `deny`，或提供自定义权限 Hook。（桌面端为只读白名单制，Java/Python SDK 为写操作黑名单制；白名单化已登记为跨 SDK 对齐提案。）
 - Streamable HTTP MCP 的目标地址由调用方指定，SDK 不限制其访问回环、链路本地或云元数据地址。SDK 自建的客户端不跟随重定向；调用方自己传入开启了重定向的 `httpx.AsyncClient` 时，自定义请求头会随重定向发往新地址。
-- 日志脱敏只覆盖 `__TOKEN__=` 查询参数、`Authorization: Bearer` 凭证和 `api_key=` / `api-key:` 键值；其他形式的密钥需要调用方自行保证不写入日志。
+- 浏览器网络策略中，命中 `allowed_hosts` 的主机直接放行、不再做逐 IP 校验，存在 DNS 重绑定窗口（与 Java SDK 同构）；未命中白名单的主机仍逐地址校验。高敏环境请改用 `allowed_cidrs` 并配合网络层隔离。
+- 工具审批裁决按 call ID 关联，不绑定会话；`before` Hook 改写后的参数不再重复过权限检查。Hook 与审批回调是调用方受信代码，恶意的宿主代码不在 SDK 威胁模型内。
+- 会话取消或暂停后落下的工具结果不再回报平台（既有设计，与 Java SDK 一致）；平台以任务状态对账为权威。
+- 路径检查与使用之间存在理论上的 TOCTOU 窗口；完整消除需要 dirfd 级系统调用改造，SDK 以 resolve+包含检查与拒绝写符号链接缓解，不宣称操作系统级沙盒。
+- 凭证加密未使用 AAD 绑定文件路径（密文可被整体搬移到另一路径读取，前提是攻击者已同时取得密钥文件）；格式升级涉及旧文件迁移，登记为后续项。
+- 未挂载脱敏 formatter 的纯文本日志 handler 会原样输出异常文本；库代码不自动配置 logging，handler 侧脱敏由调用方负责。
+- persistentToken 换牌按第三方 xeai SSO 协议以 GET 查询参数携带令牌（Java SDK 相同），该端点访问日志可能记录令牌；请确保 SSO 端点仅经可信内网或 TLS 通道访问。
 - 平台后端、模型服务与第三方身份系统的漏洞不属于本仓库，请向对应系统报告。
