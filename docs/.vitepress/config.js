@@ -65,12 +65,15 @@ const config = defineConfig({
         text: '集成与部署',
         items: [
           { text: '构建与部署', link: '/deployment' },
+          { text: '故障排查', link: '/troubleshooting' },
           { text: '质量验证与验收', link: '/verification' }
         ]
       },
       {
         text: '参考',
         items: [
+          { text: 'API 参考', link: '/api' },
+          { text: '从 Java SDK 迁移', link: '/migration-from-java' },
           { text: '传输协议参考', link: '/protocol' }
         ]
       }

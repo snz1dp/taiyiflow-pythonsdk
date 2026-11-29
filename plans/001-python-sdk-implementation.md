@@ -570,6 +570,12 @@ async def main() -> None:
 - Java→Python 迁移指南 `docs/migration-from-java.md`：命名映射（扩展第 3.2 节）、API 差异（Builder→构造参数、同步→异步）、配置映射（Java 三层→Python 两层）、迁移陷阱（`await` 与 `wait`、`shutdown` 与 `aclose`、异常层级差异）、代码示例对照。预估 1 天。
 - 故障排查 `docs/troubleshooting.md`：连接、审批、恢复、工具、Worker、授权六类问题，每项含症状、可能原因、诊断与处置。预估 1 天。
 - 部署运维：扩展 docs/deployment.md（systemd、Docker、K8s 探针、日志收集、监控告警、升级与回滚）。预估 1 天。
+- 实施记录（2026-11-29，离线完成）：
+  - API 参考：新增 `docs` extra（`pdoc>=14,<17`）与 `scripts/build_api_docs.py`（生成到 `docs/public/api/`，gitignore + sdist 排除，`make docs-api`）；`docs/api.md` 入口含稳定 API 边界（包根 145 项导出）、分组速查与异常层级树；`docs.yml` 增加 Python 3.12 + pdoc 生成步骤，触发路径扩展至 `src/taiyiagent/**`。Pydantic 注入 BaseModel 派生类 docstring 的 mkdocs admonition 死链已处理：`WireModel` 补正式 docstring + 生成脚本剥离残留块（输出死链 0）。pdoc 对递归 TypeAlias `JsonValue` 的注解解析警告不影响生成，未改协议代码。
+  - 迁移指南：命名映射与第 3.2 节一致并按实际代码校正（Hook 签名含 `session_id`、`WorkerIdentity` 必填 `display_name`、`WorkerAuth` 工厂方法）；含三层→两层配置映射表、10 条迁移陷阱、`package_file` 与无 `getRun()` 两处有意协议差异。
+  - 故障排查：六类齐备；关闭码 4000–4009、license 三类拒绝信号、`report_unknown` 禁止重跑、fail-closed 审批等语义与代码/既有文档核实一致。
+  - 部署运维：deployment.md 新增 K8s 部署（单实例 Recreate、就绪探针检查 `connected`、停止宽限、目录分离，含 YAML 样例）、日志收集与监控告警（7 项信号表）、升级与回滚（排空→切换）、平台支持矩阵（Windows 实验性标注，16.1 的 README/deployment 文档部分随之完成）。
+  - 验证：VitePress `docs:build` 死链检查通过（api.md 用 `<script setup>` 导入 `withBase` 解决 SSR 下 `$withBase` 不可用）；Ruff check/format 全绿（179 文件）、Mypy strict 72 文件通过、全量 764 passed / 35 skipped。侧边栏/README/getting-started 链接已更新。`docs.yml` 的 pdoc 步骤尚未在 GitHub Actions 实际运行（待推送）。
 
 #### 15.3 可观测性（决策 Q9：日志与事件回调留 P2，OTel 移至 16.6）
 
@@ -603,6 +609,7 @@ async def main() -> None:
 
 - 现状：Shell 与进程管理已有 `os.name` 分支兜底；Windows 下进程清理只 `process.kill()` 主进程，不杀进程树；CLI 的 `add_signal_handler` 在 Windows 不可用，只能靠 `KeyboardInterrupt` 退出。未做任何验证。
 - 方案：在 README 与 docs/deployment.md 标注「Linux/macOS 优先，Windows 实验性支持」并写明上述差异；不进 CI 必过矩阵，不做专门改造。
+- 状态：已完成（文档标注随 15.2 交付：README「平台支持」段与 docs/deployment.md「平台支持矩阵」，2026-11-29 复核确认无遗漏）。
 
 #### 16.2 Jupyter / Notebook
 

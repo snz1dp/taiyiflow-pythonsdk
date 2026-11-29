@@ -8,6 +8,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class WireModel(BaseModel):
+    """Base for protocol models: snake_case attributes, wire aliases on the
+    JSON boundary, ``None`` fields excluded on serialization, and unknown
+    inbound fields preserved for forward compatibility."""
+
     model_config = ConfigDict(populate_by_name=True, extra="allow")
 
     def to_wire(self) -> dict[str, Any]:

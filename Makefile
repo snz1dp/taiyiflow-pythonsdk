@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-.PHONY: help install install-dev install-audit audit sbom test test-offline test-integration lint format format-check typecheck check build clean docs-init docs-dev docs-build docs-build-gh docs-preview bench
+.PHONY: help install install-dev install-audit audit sbom test test-offline test-integration lint format format-check typecheck check build clean docs-init docs-api docs-dev docs-build docs-build-gh docs-preview bench
 
 ROOT_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 DOCS_DIR := $(ROOT_DIR)/docs
@@ -28,6 +28,7 @@ help:
 		'make build            构建 wheel 与 sdist' \
 		'make bench            运行离线性能基准（趋势参考，非门禁）' \
 		'make docs-init        安装文档依赖' \
+		'make docs-api         生成 pdoc API 参考到 docs/public/api' \
 		'make docs-dev         启动文档开发服务器' \
 		'make docs-build       构建文档并检查死链' \
 		'make docs-build-gh    构建 GitHub Pages 文档' \
@@ -84,6 +85,9 @@ bench:
 
 docs-init:
 	cd "$(DOCS_DIR)" && "$(NPM)" install
+
+docs-api:
+	cd "$(ROOT_DIR)" && "$(PYTHON)" scripts/build_api_docs.py
 
 docs-dev:
 	cd "$(DOCS_DIR)" && "$(NPM)" run docs:dev -- --host "$(DOCS_HOST)" --port "$(DOCS_PORT)"

@@ -108,3 +108,5 @@ python examples/multi_session.py
 - 工具接管与审批：[钩子体系与权限审批](hooks.md)
 - 断线恢复与结果补传：[执行控制与恢复](execution-control.md)
 - 常驻任务执行：[数字员工](digital-worker.md)
+- 从 Java 迁移：[迁移指南](migration-from-java.md)
+- 遇到问题：[故障排查](troubleshooting.md)

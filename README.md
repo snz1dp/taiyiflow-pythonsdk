@@ -67,6 +67,7 @@ if __name__ == "__main__":
 - [执行控制与恢复](docs/execution-control.md)
 - [DigitalWorker](docs/digital-worker.md) 与 [协同插件](docs/collaboration.md)
 - [部署](docs/deployment.md)、[质量验证与验收](docs/verification.md)、[协议参考](docs/protocol.md)
+- [API 参考](docs/api.md)、[从 Java SDK 迁移](docs/migration-from-java.md)、[故障排查](docs/troubleshooting.md)
 
 本地构建文档站点：
 
@@ -75,6 +76,15 @@ npm --prefix docs install
 npm --prefix docs run docs:dev
 npm --prefix docs run docs:build
 ```
+
+API 参考由 pdoc 生成（构建产物，不随仓库提交）：
+
+```bash
+python -m pip install -e '.[docs]'
+make docs-api   # 生成到 docs/public/api/，VitePress 构建时一并打包
+```
+
+平台支持：Linux/macOS 优先，Windows 实验性支持（进程树清理与信号处理存在差异，见[部署文档](docs/deployment.md#平台支持矩阵)）。
 
 ## 安全与可靠性边界
 
