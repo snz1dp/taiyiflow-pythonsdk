@@ -275,7 +275,7 @@ def test_cli_logging_is_redacted_json_on_stdout(
     assert lines[1]["message"] == "Authorization: Bearer ***"
     assert "RuntimeError" in lines[2]["exception"]
     assert "xyz789" not in lines[2]["exception"]
-    assert all("time" in line for line in lines)
+    assert all("timestamp" in line for line in lines)
 
 
 def test_cli_rejects_unknown_log_level(

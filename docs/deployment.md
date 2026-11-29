@@ -262,7 +262,27 @@ SDK 不内置 metrics 导出；可先基于健康检查与日志建立基线监�
 | 授权拒绝 | 日志/异常 `license_expired`、`license_terminal_limit` | 出现即通知运维，SDK 不会自动重试 |
 | drain 超时 | `on_error("drain", TimeoutError)` 诊断事件 | 出现即检查停止宽限配置 |
 
-嵌入应用可注册 `WorkerHook`（`on_ready`/`on_task_start`/`on_task_finish`/`on_error`/`on_stop`）把上述信号接入自己的告警系统，也可继续用 `/health` 轮询。
+嵌入应用可注册 `WorkerHook` 把事件接入自己的告警系统。除既有 `on_ready`/`on_task_start`/`on_task_finish`/`on_error`/`on_stop` 外，统一观察点 `on_event(WorkerEvent)` 覆盖四类事件（`WorkerEventKind`）：
+
+| kind | action | detail 关键字段 |
+|------|--------|-----------------|
+| `connection` | `connected` / `disconnected` / `kicked` / `refused` | `reason`（kicked）、`error` + 脱敏 `message`（refused） |
+| `task` | `started` / `finished` | `task_id`、`task_kind`、`state`（finished） |
+| `outbox` | `flushed` / `flush_failed` | `reported`/`pending`/`dead_letter`/`reconciled` 计数；失败时 `error` + 脱敏 `message` |
+| `error` | 阶段名（`start`/`task`/`drain`/`report-outbox`/`hook`） | `error` 类名 + 脱敏 `message` |
+
+```python
+from taiyiagent.worker import WorkerEvent, WorkerEventKind, WorkerHook
+
+
+class AlertHook(WorkerHook):
+    async def on_event(self, event: WorkerEvent) -> None:
+        if event.kind is WorkerEventKind.OUTBOX and event.action == "flushed":
+            if event.detail.get("dead_letter"):
+                notify_ops("outbox dead letters", event.detail)
+```
+
+事件是只读快照，不含令牌、凭证或工具结果正文；回调异常只记 warning，不影响执行、重连与回报。上表信号既可从 `on_event` 订阅，也可继续用 `/health` 轮询。
 
 ## 升级与回滚
 

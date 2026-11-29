@@ -100,6 +100,8 @@ class FakeCollaboration:
         self.ready_handler: object = None
         self.kicked_handler: object = None
         self.resume_handler: object = None
+        self.lost_handler: object = None
+        self.refused_handler: object = None
         self.closed = False
 
     def on_task_dispatch(self, handler: object) -> FakeCollaboration:
@@ -120,6 +122,14 @@ class FakeCollaboration:
 
     def on_kicked(self, handler: object) -> FakeCollaboration:
         self.kicked_handler = handler
+        return self
+
+    def on_connection_lost(self, handler: object) -> FakeCollaboration:
+        self.lost_handler = handler
+        return self
+
+    def on_connection_error(self, handler: object) -> FakeCollaboration:
+        self.refused_handler = handler
         return self
 
     def on_resume_requested(self, handler: object) -> FakeCollaboration:

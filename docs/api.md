@@ -22,7 +22,7 @@ make docs-api          # 等价于 python scripts/build_api_docs.py
 
 ## 稳定公共 API 边界
 
-只有从包根 `taiyiagent` 显式导出的名称（`taiyiagent.__all__`，当前 145 项）承诺兼容性；内部模块路径（如 `taiyiagent.transport.rest`）不承诺跨版本稳定。核心入口按用途分组如下。
+只有从包根 `taiyiagent` 显式导出的名称（`taiyiagent.__all__`，当前 147 项）承诺兼容性；内部模块路径（如 `taiyiagent.transport.rest`）不承诺跨版本稳定。核心入口按用途分组如下。
 
 ### 智能体与会话
 
@@ -53,6 +53,13 @@ make docs-api          # 等价于 python scripts/build_api_docs.py
 | `TodoPlugin` / `AskUserPlugin` / `MediaUnderstandingPlugin` 等 | 内置插件 |
 | `InMemoryReportOutbox` / `FileReportOutbox` / `OutboxLimits` | 有界瞬态结果 Outbox 与容量约束 |
 
+### 可观测性
+
+| API | 说明 |
+|-----|------|
+| `setup_json_logging(level, stream)` | 显式把 `taiyiagent` 命名 logger 配置为 JSON 行输出（默认 stdout）；库代码不自动调用，不触碰 root logger |
+| `JsonLogFormatter` | 单条记录的 JSON 格式化器；`message`/`exception` 脱敏，`session_id`/`run_id`/`tool_name`/`duration_ms` 经 `extra=` 提供时输出 |
+
 ### 技能与 MCP
 
 | API | 说明 |
@@ -70,7 +77,8 @@ Worker 侧 API 从 `taiyiagent.worker` 导入：
 | `DigitalWorker` | 常驻数字员工：`start()` / `pause()` / `resume()` / `drain()` / `aclose()` |
 | `WorkerAuth` | 认证基类；`WorkerAuth.api_key()` / `jwt()` / `persistent_token()` 工厂构造 |
 | `WorkerIdentity` / `WorkerIdentityValidator` / `WorkerRegistrar` | 身份模型与使用方 SPI |
-| `WorkerHook` | `on_ready` / `on_task_start` / `on_task_finish` / `on_error` / `on_stop` 观察点 |
+| `WorkerHook` | `on_ready` / `on_task_start` / `on_task_finish` / `on_error` / `on_stop` / `on_event` 观察点 |
+| `WorkerEvent` / `WorkerEventKind` | 统一事件快照（连接/任务/Outbox/错误），经 `on_event` 分发，供告警集成 |
 | `TaskExecutor` / `TaskExecutionState` / `PlatformTaskReporter` | 任务执行器与平台回报 |
 | `WorkerConfig.load(path)` | YAML 配置加载；CLI 入口为 `taiyiagent-worker` 命令 |
 | `EncryptedFileCredentialStore` / `PersistentCredentials` | 独立加密凭证存储（`worker` extra） |

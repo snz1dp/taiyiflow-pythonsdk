@@ -14,6 +14,7 @@ from .config import (
     WorkerRequestConfig,
 )
 from .credentials import EncryptedFileCredentialStore, PersistentCredentials
+from .events import WorkerEvent, WorkerEventKind
 from .identity import (
     Ability,
     WorkerIdentity,
@@ -63,6 +64,8 @@ __all__ = [
     "WorkerAuth",
     "WorkerAuthConfig",
     "WorkerConfig",
+    "WorkerEvent",
+    "WorkerEventKind",
     "WorkerExecutionConfig",
     "WorkerExtensionsConfig",
     "WorkerHealthCheckConfig",

@@ -157,6 +157,58 @@ async def main() -> None:
 - 异常层级为 `TaiyiFlowError` 下的 `ConfigurationError`、`TransportError`（含 `AuthenticationError`、`ApiError`、Phase 12 新增的 `LicenseError` 及其子类 `LicenseExpiredError`/`LicenseTerminalLimitError`，以及 transport 层导出的 `StreamClosedError`）、`ProtocolError`、`SessionClosedError`、`SessionConflictError`、`ToolExecutionError`（含 `ApprovalTimeoutError`）、`RecoveryError`（含 `OutboxError`、`ReportConflictError`）；早先草案未列 `SessionConflictError` 与授权类异常。
 - `ApiError` 保留 HTTP 状态码及结构化 `detail/code`；异常字符串默认不包含 Authorization、WS `__TOKEN__` 或敏感环境变量。
 
+### 3.4 可观测性（15.3 新增，2026-11-29 登记）
+
+**结构化日志辅助**（核心包，无可选依赖；从包根与 `taiyiagent.observability` 导出）：
+
+```python
+def setup_json_logging(
+    level: str | int = "INFO",
+    stream: TextIO | None = None,  # 默认 sys.stdout
+) -> None: ...
+
+
+class JsonLogFormatter(logging.Formatter): ...
+
+```
+
+- 语义：把 `taiyiagent` 命名 logger 的全部记录以 JSON 行输出到 `stream`，设置级别、`propagate=False`，替换该 logger 既有 handler；只影响 `taiyiagent` 命名空间，不触碰 root logger。只能由调用方或 Worker CLI 显式调用，库代码任何路径不得自动调用（决策 Q9/Q12）。
+- 级别：字符串大小写不敏感（DEBUG/INFO/WARNING/ERROR/CRITICAL），非法值抛 `ConfigurationError`；也接受 `logging` 数值级别。
+- 字段：`timestamp`（UTC ISO-8601 毫秒）、`level`、`logger`、`message`；有异常时附 `exception`；`session_id`、`run_id`、`tool_name`、`duration_ms` 仅在通过 `logging` 的 `extra=` 显式提供时输出（字符串字段做 `str()` 归一，`duration_ms` 归一为数值）。`message` 与 `exception` 复用 `errors.redact` 脱敏。
+- Worker CLI 的 `configure_logging` 改为调用本辅助的薄包装（保留 `LOG_LEVEL` 环境变量语义与退出码 2）；CLI JSON 字段名由早先的 `time` 统一为 `timestamp`，属 0.1.0 发布前的字段名对齐，文档同步更新。
+
+**Worker 事件回调**（`taiyiagent.worker` 命名空间导出，与既有 `WorkerHook` 同处，不进包根）：
+
+```python
+class WorkerEventKind(StrEnum):
+    CONNECTION = "connection"  # 协同连接状态变化
+    TASK = "task"  # 任务状态变化
+    OUTBOX = "outbox"  # Outbox 补传/死信/对账
+    ERROR = "error"  # 错误事件（与 on_error 同源）
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerEvent:
+    kind: WorkerEventKind
+    action: str  # 见下表
+    detail: JsonObject  # 只含标识符与状态，不含令牌/凭证/业务结果正文
+    occurred_at: str  # UTC ISO-8601 毫秒
+
+
+class WorkerHook:
+    # 既有五个观察点不变，新增统一事件观察点（默认空实现，向后兼容）：
+    async def on_event(self, event: WorkerEvent) -> None: ...
+```
+
+- `action` 取值（首版冻结）：
+  - `connection`：`connected`（含重连成功）、`disconnected`（连接断开进入重连等待）、`kicked`（detail 含 `reason`）、`refused`（`connection.error`，detail 含 `error` 类名与脱敏消息）。
+  - `task`：`started`、`finished`（detail 含 `task_id`、`task_kind`、`state`）。与既有 `on_task_start`/`on_task_finish` 同源并发射，覆盖 primary 与 reserved 两条执行路径。
+  - `outbox`：`flushed`（重连补传汇总，detail 含 `reported`/`pending`/`dead_letter`/`reconciled` 计数）、`flush_failed`（补传阶段异常，detail 含脱敏 `error`）。
+  - `error`：`stage` 直接作为 `action`（`start`/`task`/`drain`/`report-outbox`/`hook`），detail 含 `error` 类名与脱敏消息；与既有 `on_error(stage, error)` 同源。
+- 回调语义：观察者，不得改变执行语义；同步或异步回调均可（`maybe_await`）；回调异常只记 warning 日志，不进入 `on_error` 递归、不中断其他 hook、不影响任务与连接状态。事件对象不可变；`detail` 不携带令牌、credential headers 或工具结果正文。
+- `disconnected` 需要 `CollaborationPlugin` 新增内部观察点 `on_connection_lost(handler)`（私有布线，模式与既有 `on_connection_ready` 一致，不新增包根导出）；在 `_run` 连接结束与心跳静默判定断开处触发，仅在先前处于 connected 状态时发射一次。
+- 不新增 `DigitalWorker` 构造参数：事件通过既有 `worker_hooks` 列表分发。
+
 ## 4. 协议与行为对齐清单
 
 ### 4.1 对话与 REST
@@ -579,9 +631,18 @@ async def main() -> None:
 
 #### 15.3 可观测性（决策 Q9：日志与事件回调留 P2，OTel 移至 16.6）
 
-- 结构化日志辅助：`taiyiagent/observability.py` 提供 `setup_json_logging(level, stream)`（决策 Q12，避免与标准库 `logging` 同名），只能由调用方或 Worker CLI 显式调用，库代码不配置全局 logging；字段为 `timestamp`、`level`、`logger`、`message`、`session_id`、`run_id`、`tool_name`、`duration_ms`；敏感字段复用既有脱敏逻辑。
-- Worker `on_event` 回调：连接状态变化、任务状态变化、Outbox 事件、错误事件，供使用方实现告警。属新增公共 API，实施时在第 3 节登记。
-- 预估：原含 OTel 合计 2–3 天，OTel 移出后在实施时重估。
+- 状态：已完成离线实施与本地验证（2026-11-29）；真实平台下的事件与日志行为待使用方联调确认。
+- 实施记录（2026-11-29）：
+  - 登记：第 3.4 节冻结 `setup_json_logging` / `JsonLogFormatter`（包根导出，`__all__` 145→147）与 `WorkerEvent` / `WorkerEventKind` / `WorkerHook.on_event`（`taiyiagent.worker` 命名空间导出，不进包根）及 `action` 取值表。
+  - 日志辅助：新增 `src/taiyiagent/observability.py`；只配置 `taiyiagent` 命名 logger（级别、`propagate=False`、替换 handler），不触碰 root；`message`/`exception` 复用 `errors.redact`；`session_id`/`run_id`/`tool_name`/`duration_ms` 仅经 `extra=` 提供时输出并做类型归一。Worker CLI `configure_logging` 改为薄包装（保留 `LOG_LEVEL` 语义与退出码 2），CLI 字段 `time`→`timestamp`，deployment/digital-worker 文档与既有 CLI 测试同步。
+  - 事件回调：新增 `worker/events.py`（frozen dataclass + StrEnum）；`WorkerHook.on_event` 默认空实现向后兼容；发射点覆盖 connection（connected/disconnected/kicked/refused）、task（started/finished，primary 与 reserved 两路径）、outbox（flushed 计数汇总/flush_failed）、error（与 `on_error` 同源，stage 作 action）。回调异常仅记 warning，不递归 `on_error`、不影响执行；detail 全部脱敏且不含结果正文。
+  - 布线：`CollaborationPlugin` 新增内部观察点 `on_connection_lost`（socket 结束与心跳静默两处触发，仅先前 connected 时发射一次；观察者异常吞掉记日志）；`DigitalWorker.start` 布线 `on_connection_lost`/`on_connection_error`。`FakeCollaboration` 测试替身补齐两个新观察点。
+  - 测试：新增 `test_observability.py`（10 用例：命名空间隔离、脱敏、extra 字段、数值级别、handler 替换、formatter 独立复用）、`test_worker_events.py`（11 用例：四类事件、重连、primary 路径、Outbox 计数与失败、观察者异常隔离、同步回调、导出边界）、`test_collaboration.py` 增 2 用例（未建连不发 lost、静默断开与观察者异常不破坏重连）。
+  - 文档：api.md 增可观测性分组与 Worker 事件行（147 项）；deployment.md 日志字段表更新 + `setup_json_logging` 用法 + 事件表与 AlertHook 示例；digital-worker.md 同步。发现并修复 15.2 遗留缺口：pdoc 只传包目录时不遍历未被包根 import 的子模块，`build_api_docs.py` 显式追加 `taiyiagent.worker`/`taiyiagent.collaboration`/`taiyiagent.observability`，Worker API 现出现在参考中（admonition 死链仍为 0）。
+  - 验证：全量 787 passed / 35 skipped（净增 23 用例）、覆盖率 85%（门槛 82%）、Ruff check/format 全绿、Mypy strict 74 文件通过、pdoc 重建 + VitePress `docs:build` 死链检查通过。
+- 结构化日志辅助：`taiyiagent/observability.py` 提供 `setup_json_logging(level, stream)`（决策 Q12，避免与标准库 `logging` 同名），只能由调用方或 Worker CLI 显式调用，库代码不配置全局 logging；字段为 `timestamp`、`level`、`logger`、`message`、`session_id`、`run_id`、`tool_name`、`duration_ms`；敏感字段复用既有脱敏逻辑。签名与字段语义见第 3.4 节；Worker CLI `configure_logging` 改为其薄包装，CLI 字段 `time` 统一为 `timestamp`。
+- Worker `on_event` 回调：连接状态变化、任务状态变化、Outbox 事件、错误事件，供使用方实现告警。已登记为 `WorkerHook.on_event(WorkerEvent)` + `WorkerEventKind`/`WorkerEvent`（`taiyiagent.worker` 命名空间导出，见第 3.4 节）；不新增 `DigitalWorker` 构造参数，经既有 `worker_hooks` 分发；`disconnected` 依赖 `CollaborationPlugin` 内部新增 `on_connection_lost` 观察点。
+- 预估：原含 OTel 合计 2–3 天，OTel 移出后重估为 1 天（日志辅助 + 事件模型与发射点 + 测试与文档）。
 
 #### 15.4 性能基准
 

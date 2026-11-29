@@ -13,7 +13,7 @@ from ..browser import BrowserSettings
 from ..collaboration import CollaborationPlugin, ResumeRequest, TaskCancel, TaskDispatch
 from ..collaboration.client import ROLE_PRIMARY_CLI
 from ..defaults import RequestDefaults
-from ..errors import ConfigurationError, redact
+from ..errors import ConfigurationError, TransportError, redact
 from ..hooks import PermissionHook, PermissionPolicy, maybe_await
 from ..models import RecoveryPolicy
 from ..security import PermissionGate, PermissionSettings
@@ -32,6 +32,7 @@ from ..skills import (
 from ..tools import (
     FileReportOutbox,
     OutboxLimits,
+    ReportStatus,
     ToolResultReporter,
     reconcile_outbox_dead_letters,
 )
@@ -51,6 +52,7 @@ from ..transport import (
 from .approvals import ApprovalAudit, WorkerApprovalHook
 from .auth import WorkerAuth
 from .config import ApprovalChannel, WorkerSkillsConfig
+from .events import WorkerEvent, WorkerEventKind
 from .identity import (
     Ability,
     WorkerIdentity,
@@ -83,6 +85,13 @@ class WorkerState(StrEnum):
 class WorkerHook:
     async def on_ready(self, worker: DigitalWorker) -> None:
         pass
+
+    async def on_event(self, event: WorkerEvent) -> None:
+        """Observe connection, task, outbox and error events for alerting.
+
+        Observation only: exceptions raised here are logged and never change
+        execution, reconnection or reporting behaviour.
+        """
 
     async def on_task_start(self, task: TaskDispatch) -> None:
         pass
@@ -398,6 +407,8 @@ class DigitalWorker:
             self._collaboration.on_task_cancel(self._cancel)
             self._collaboration.on_resume_requested(self._resume_agent_loop)
             self._collaboration.on_connection_ready(self._connection_ready)
+            self._collaboration.on_connection_lost(self._connection_lost)
+            self._collaboration.on_connection_error(self._connection_refused)
             self._collaboration.on_kicked(self._kicked)
             await self._collaboration.start()
             async with asyncio.timeout(self.connect_timeout):
@@ -499,6 +510,7 @@ class DigitalWorker:
 
     async def _run_primary(self, task: TaskDispatch) -> None:
         await self._notify("on_task_start", task)
+        await self._emit_task_event("started", task)
         state = TaskExecutionState.SUCCESS
         try:
             await self.execute(task, _ignore_progress)
@@ -506,9 +518,11 @@ class DigitalWorker:
             state = TaskExecutionState.FAILED
             await self._notify_error("task", exc)
         await self._notify("on_task_finish", task, state)
+        await self._emit_task_event("finished", task, state)
 
     async def _run_reserved(self, task: TaskDispatch, reservation: TaskReservation) -> None:
         await self._notify("on_task_start", task)
+        await self._emit_task_event("started", task)
         try:
             state = await self._executor.execute(reservation)
         except asyncio.CancelledError:
@@ -517,6 +531,18 @@ class DigitalWorker:
             state = TaskExecutionState.FAILED
             await self._notify_error("task", exc)
         await self._notify("on_task_finish", task, state)
+        await self._emit_task_event("finished", task, state)
+
+    async def _emit_task_event(
+        self,
+        action: str,
+        task: TaskDispatch,
+        state: TaskExecutionState | None = None,
+    ) -> None:
+        detail: JsonObject = {"task_id": task.task_id, "task_kind": task.task_kind}
+        if state is not None:
+            detail["state"] = state.value
+        await self._emit_event(WorkerEventKind.TASK, action, detail)
 
     async def _cancel(self, cancel: TaskCancel) -> None:
         await self._executor.cancel(cancel)
@@ -553,21 +579,56 @@ class DigitalWorker:
         try:
             if self._outbox is not None:
                 reporter = ToolResultReporter(self._rest, outbox=self._outbox)
-                await reporter.flush()
-                await reconcile_outbox_dead_letters(self._outbox, ToolCallRecordClient(self._rest))
+                outcomes = await reporter.flush()
+                reconciled = await reconcile_outbox_dead_letters(
+                    self._outbox, ToolCallRecordClient(self._rest)
+                )
+                await self._emit_event(
+                    WorkerEventKind.OUTBOX,
+                    "flushed",
+                    {
+                        "reported": sum(
+                            outcome.status is ReportStatus.REPORTED for outcome in outcomes
+                        ),
+                        "pending": sum(
+                            outcome.status is ReportStatus.PENDING for outcome in outcomes
+                        ),
+                        "dead_letter": sum(
+                            outcome.status is ReportStatus.DEAD_LETTER for outcome in outcomes
+                        ),
+                        "reconciled": reconciled,
+                    },
+                )
             else:
                 await self._session_handler.flush_tool_reports()
             await self._executor.flush_unknown_reports()
             await self._session_handler.flush_resume_reports(self._outbox)
         except Exception as exc:
             await self._notify_error("report-outbox", exc)
+            await self._emit_event(
+                WorkerEventKind.OUTBOX,
+                "flush_failed",
+                {"error": type(exc).__name__, "message": redact(exc)},
+            )
         await self._session_handler.recover_disconnected_sessions()
         if not self._closed:
             self._runtime.online()
+        await self._emit_event(WorkerEventKind.CONNECTION, "connected")
         if self._ready is not None:
             self._ready.set()
 
+    async def _connection_lost(self) -> None:
+        await self._emit_event(WorkerEventKind.CONNECTION, "disconnected")
+
+    async def _connection_refused(self, error: TransportError) -> None:
+        await self._emit_event(
+            WorkerEventKind.CONNECTION,
+            "refused",
+            {"error": type(error).__name__, "message": redact(error)},
+        )
+
     async def _kicked(self, reason: str) -> None:
+        await self._emit_event(WorkerEventKind.CONNECTION, "kicked", {"reason": redact(reason)})
         await self._runtime.aclose()
 
     async def _load_subtask_quota(self) -> None:
@@ -701,6 +762,25 @@ class DigitalWorker:
                 await hook.on_error(stage, error)
             except Exception:
                 log.warning("Worker error hook failed for %s", stage)
+        await self._emit_event(
+            WorkerEventKind.ERROR,
+            stage,
+            {"error": type(error).__name__, "message": redact(error)},
+        )
+
+    async def _emit_event(
+        self, kind: WorkerEventKind, action: str, detail: JsonObject | None = None
+    ) -> None:
+        if not self._hooks:
+            return
+        event = WorkerEvent(kind, action, dict(detail or {}))
+        for hook in self._hooks:
+            try:
+                await maybe_await(hook.on_event(event))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.warning("Worker event hook failed for %s.%s", kind.value, action)
 
 
 async def _ignore_progress(progress: JsonValue) -> None:

@@ -311,6 +311,71 @@ async def test_heartbeat_and_inbound_silence_close(
     await plugin.aclose()
 
 
+@pytest.mark.asyncio
+async def test_connection_lost_fires_once_per_established_link(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sockets = [FakeWebSocket(), FakeWebSocket()]
+    lost = 0
+
+    async def connect(url: str, **kwargs: Any) -> FakeWebSocket:
+        return sockets.pop(0) if sockets else FakeWebSocket()
+
+    monkeypatch.setattr("taiyiagent.collaboration.client.connect", connect)
+    plugin = _plugin()
+
+    def on_lost() -> None:
+        nonlocal lost
+        lost += 1
+
+    plugin.on_connection_lost(on_lost)
+    await plugin.start()
+    await wait_until(lambda: plugin._websocket is not None)
+    # Socket ends before connection.ready: never connected, no lost event.
+    await sockets[0].close()
+    await wait_until(lambda: plugin._websocket is not None and lost == 0)
+    second = plugin._websocket
+    assert second is not None
+    second.feed("connection.ready")
+    await wait_until(lambda: plugin.is_connected)
+    await second.close()
+    await wait_until(lambda: lost == 1)
+    # Reconnect wait must not fire additional lost events.
+    await asyncio.sleep(0.05)
+    assert lost == 1
+    await plugin.aclose()
+
+
+@pytest.mark.asyncio
+async def test_connection_lost_on_inbound_silence_and_observer_errors_are_swallowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    websocket = FakeWebSocket()
+
+    async def connect(url: str, **kwargs: Any) -> FakeWebSocket:
+        return websocket
+
+    monkeypatch.setattr("taiyiagent.collaboration.client.connect", connect)
+    plugin = _plugin(heartbeat_interval=0.01, inbound_silence_timeout=0.03)
+    lost = 0
+
+    def on_lost() -> None:
+        nonlocal lost
+        lost += 1
+        raise RuntimeError("observer exploded")
+
+    plugin.on_connection_lost(on_lost)
+    await plugin.start()
+    await wait_until(lambda: plugin._websocket is websocket)
+    websocket.feed("connection.ready")
+    await wait_until(lambda: plugin.is_connected)
+    await asyncio.wait_for(websocket.closed.wait(), timeout=1)
+    await wait_until(lambda: lost >= 1)
+    # Observer failure must not break the reconnect loop.
+    assert plugin.is_running
+    await plugin.aclose()
+
+
 class RecordingCollaboration:
     def __init__(self) -> None:
         self.results: list[tuple[str, Any]] = []

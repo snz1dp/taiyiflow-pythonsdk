@@ -60,6 +60,7 @@ from .models import (
     ToolCall,
     ToolResult,
 )
+from .observability import JsonLogFormatter, setup_json_logging
 from .plugins import (
     AskUserPlugin,
     ImageUnderstandingService,
@@ -204,6 +205,7 @@ __all__ = [
     "InteractionImage",
     "InteractionQuestion",
     "JsonObject",
+    "JsonLogFormatter",
     "JsonValue",
     "LicenseError",
     "LicenseExpiredError",
@@ -306,4 +308,5 @@ __all__ = [
     "WriteConfirmation",
     "__version__",
     "load_client_instructions",
+    "setup_json_logging",
 ]

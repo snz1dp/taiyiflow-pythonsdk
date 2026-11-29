@@ -3,18 +3,17 @@ from __future__ import annotations
 import argparse
 import asyncio
 import importlib
-import json
 import logging
 import os
 import signal
 import sys
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
 from ..errors import ConfigurationError, redact
 from ..hooks import PermissionHook
+from ..observability import setup_json_logging
 from ..tools import OutboxLimits
 from .approvals import ApprovalAudit
 from .config import WorkerConfig
@@ -26,41 +25,13 @@ from .worker import DigitalWorker, WorkerHook
 
 log = logging.getLogger("taiyiagent.worker")
 
-_LOG_LEVELS = {
-    "DEBUG": logging.DEBUG,
-    "INFO": logging.INFO,
-    "WARNING": logging.WARNING,
-    "ERROR": logging.ERROR,
-    "CRITICAL": logging.CRITICAL,
-}
-
-
-class _JsonLogFormatter(logging.Formatter):
-    def format(self, record: logging.LogRecord) -> str:
-        payload: dict[str, object] = {
-            "time": datetime.fromtimestamp(record.created, UTC).isoformat(timespec="milliseconds"),
-            "level": record.levelname,
-            "logger": record.name,
-            "message": redact(record.getMessage()),
-        }
-        if record.exc_info is not None:
-            payload["exception"] = redact(self.formatException(record.exc_info))
-        return json.dumps(payload, ensure_ascii=False)
-
 
 def configure_logging(level: str = "INFO") -> None:
     """Route every ``taiyiagent`` log record to stdout as JSON; the library never does this."""
-    numeric = _LOG_LEVELS.get(level.strip().upper())
-    if numeric is None:
-        raise ConfigurationError(f"Unsupported LOG_LEVEL: {level}")
-    logger = logging.getLogger("taiyiagent")
-    logger.setLevel(numeric)
-    logger.propagate = False
-    for handler in logger.handlers[:]:
-        logger.removeHandler(handler)
-    handler = logging.StreamHandler(sys.stdout)
-    handler.setFormatter(_JsonLogFormatter())
-    logger.addHandler(handler)
+    try:
+        setup_json_logging(level)
+    except ConfigurationError as exc:
+        raise ConfigurationError(f"Unsupported LOG_LEVEL: {level}") from exc
 
 
 def build_worker(config: WorkerConfig, secrets: Mapping[str, str]) -> DigitalWorker:

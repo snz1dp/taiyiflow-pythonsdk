@@ -45,7 +45,9 @@ export TAIYIFLOW_API_KEY=your-api-key
 taiyiagent-worker --config worker.yml
 ```
 
-命令行日志为每行一个 JSON 对象，级别由 `LOG_LEVEL` 控制；配置路径也可用 `TAIYIFLOW_WORKER_CONFIG` 指定。容器、systemd、健康检查与停止顺序见[构建与部署](deployment.md#worker-健康检查)。
+命令行日志为每行一个 JSON 对象（字段 `timestamp`/`level`/`logger`/`message`，异常附 `exception`），级别由 `LOG_LEVEL` 控制；配置路径也可用 `TAIYIFLOW_WORKER_CONFIG` 指定。嵌入应用可用 `taiyiagent.setup_json_logging(level, stream)` 获得同一格式化能力，它只配置 `taiyiagent` 命名 logger，不影响 root。容器、systemd、健康检查与停止顺序见[构建与部署](deployment.md#worker-健康检查)。
+
+告警集成可实现 `WorkerHook.on_event(WorkerEvent)` 统一订阅连接（`connected`/`disconnected`/`kicked`/`refused`）、任务（`started`/`finished`）、Outbox（`flushed`/`flush_failed`）与错误事件；事件为只读快照且已脱敏，回调异常不影响执行。事件表与示例见[构建与部署](deployment.md#日志收集与监控告警)。
 
 嵌入已有 asyncio 应用：
 

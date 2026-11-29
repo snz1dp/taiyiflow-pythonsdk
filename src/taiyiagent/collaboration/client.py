@@ -37,6 +37,7 @@ OriginAvailableHandler: TypeAlias = Callable[[JsonObject], Awaitable[None] | Non
 ConnectionReadyHandler: TypeAlias = Callable[[JsonObject], Awaitable[None] | None]
 KickedHandler: TypeAlias = Callable[[str], Awaitable[None] | None]
 ConnectionErrorHandler: TypeAlias = Callable[[TransportError], Awaitable[None] | None]
+ConnectionLostHandler: TypeAlias = Callable[[], Awaitable[None] | None]
 
 
 class CollaborationPlugin:
@@ -115,6 +116,7 @@ class CollaborationPlugin:
         self._connection_ready_handler: ConnectionReadyHandler | None = None
         self._kicked_handler: KickedHandler | None = None
         self._connection_error_handler: ConnectionErrorHandler | None = None
+        self._connection_lost_handler: ConnectionLostHandler | None = None
 
     @property
     def is_connected(self) -> bool:
@@ -191,6 +193,15 @@ class CollaborationPlugin:
     def on_connection_error(self, handler: ConnectionErrorHandler) -> CollaborationPlugin:
         """Handle connection.error refusals; license_terminal_limit also stops reconnecting."""
         self._connection_error_handler = handler
+        return self
+
+    def on_connection_lost(self, handler: ConnectionLostHandler) -> CollaborationPlugin:
+        """Observe established connections dropping (socket end or inbound silence).
+
+        Fires once per lost connection, only when the link was previously
+        connected; observation only, reconnection behaviour is unchanged.
+        """
+        self._connection_lost_handler = handler
         return self
 
     async def start(self) -> None:
@@ -412,6 +423,7 @@ class CollaborationPlugin:
                 if self._running:
                     log.warning("Collaboration connection failed: %s", redact(exc))
             finally:
+                was_connected = self._connected
                 self._connected = False
                 if self._websocket is websocket:
                     self._websocket = None
@@ -420,6 +432,8 @@ class CollaborationPlugin:
                             await websocket.close()
                         except Exception:
                             log.debug("Collaboration socket cleanup failed", exc_info=True)
+                if was_connected:
+                    await self._notify_connection_lost()
             if self._running:
                 delay = self.reconnect_delay_seconds(self._reconnect_attempts)
                 self._reconnect_attempts += 1
@@ -437,8 +451,19 @@ class CollaborationPlugin:
                 if websocket is not None:
                     self._websocket = None
                     await websocket.close(code=1012, reason="inbound silence")
+                await self._notify_connection_lost()
                 continue
             await self._send_envelope("connection.ping", {})
+
+    async def _notify_connection_lost(self) -> None:
+        if self._connection_lost_handler is None:
+            return
+        try:
+            await maybe_await(self._connection_lost_handler())
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.warning("Connection-lost observer failed", exc_info=True)
 
     def reconnect_delay_seconds(self, attempt: int) -> float:
         ceiling = min(

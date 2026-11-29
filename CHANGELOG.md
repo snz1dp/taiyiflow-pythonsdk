@@ -12,6 +12,7 @@
 
 ### 新增
 
+- 可观测性（15.3）：`setup_json_logging` / `JsonLogFormatter`（包根导出）显式把 `taiyiagent` 命名 logger 配置为 JSON 行输出，库代码不配置全局 logging；Worker CLI 日志字段 `time` 统一为 `timestamp`。`WorkerHook.on_event(WorkerEvent)` 统一事件观察点（连接/任务/Outbox/错误，`taiyiagent.worker` 导出），默认空实现向后兼容。
 - 离线性能基准 `benchmarks/`（事件吞吐、工具调度、会话并发、Outbox）与 `make bench` 入口，结果记入 `benchmarks/RESULTS.md`，只做趋势参考，不进 CI 门禁。
 
 ## [0.1.0] - 未发布
