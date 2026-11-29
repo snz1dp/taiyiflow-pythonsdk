@@ -13,3 +13,6 @@ dist/
 
 # Local Worker secrets copied from deploy/worker.env.example
 deploy/worker.env
+
+# Client-local artifacts (browser screenshots, session caches)
+.snz1dp/
