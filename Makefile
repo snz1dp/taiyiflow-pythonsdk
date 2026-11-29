@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-.PHONY: help install install-dev install-audit audit sbom test test-offline test-integration lint format format-check typecheck check build clean docs-init docs-dev docs-build docs-build-gh docs-preview
+.PHONY: help install install-dev install-audit audit sbom test test-offline test-integration lint format format-check typecheck check build clean docs-init docs-dev docs-build docs-build-gh docs-preview bench
 
 ROOT_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 DOCS_DIR := $(ROOT_DIR)/docs
@@ -26,6 +26,7 @@ help:
 		'make typecheck        运行 Mypy strict 检查' \
 		'make check            运行测试、Ruff、格式与 Mypy 门禁' \
 		'make build            构建 wheel 与 sdist' \
+		'make bench            运行离线性能基准（趋势参考，非门禁）' \
 		'make docs-init        安装文档依赖' \
 		'make docs-dev         启动文档开发服务器' \
 		'make docs-build       构建文档并检查死链' \
@@ -74,6 +75,12 @@ check: test lint format-check typecheck
 
 build:
 	cd "$(ROOT_DIR)" && "$(PYTHON)" -m build
+
+bench:
+	cd "$(ROOT_DIR)" && "$(PYTHON)" benchmarks/bench_event_throughput.py
+	cd "$(ROOT_DIR)" && "$(PYTHON)" benchmarks/bench_tool_dispatch.py
+	cd "$(ROOT_DIR)" && "$(PYTHON)" benchmarks/bench_session_concurrency.py
+	cd "$(ROOT_DIR)" && "$(PYTHON)" benchmarks/bench_outbox.py
 
 docs-init:
 	cd "$(DOCS_DIR)" && "$(NPM)" install

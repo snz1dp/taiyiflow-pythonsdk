@@ -44,6 +44,10 @@ pytest -m 'not integration' --cov --cov-fail-under=82
 4. 拉取请求需通过 CI 的矩阵测试、覆盖率门禁、密钥扫描与依赖审计。
 5. 范围、公共 API 或可靠性语义的变化，先更新 `plans/001-python-sdk-implementation.md` 再实施。
 
+## 性能基准
+
+`make bench` 运行 `benchmarks/` 下的四个离线基准（事件吞吐、工具调度、会话并发、Outbox），只使用本地假流与假 REST，结果记入 `benchmarks/RESULTS.md` 并标注环境。基准只做趋势参考，不进 CI 门禁；改动会话管线、工具链或 Outbox 热路径后建议跑一次并追加记录。
+
 ## 真实环境验证
 
 `tests/integration/` 下的用例带 `integration` marker，默认跳过，只在配置了 `TAIYIFLOW_BASE_URL`、`TAIYIFLOW_API_KEY`、`TAIYIFLOW_FLOW_ID` 的真实后端环境运行。不得提交真实凭证；mock 测试通过不代表已完成平台联调。

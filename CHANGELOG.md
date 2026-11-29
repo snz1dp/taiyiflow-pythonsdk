@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+### 修复
+
+- Outbox 状态变更（`mark_reporting`/`mark_retry`/`mark_dead_letter`）的容量记账由全量重算改为增量更新，消除大规模积压下补传的 O(n²) 退化；语义与默认容量不变。
+
+### 新增
+
+- 离线性能基准 `benchmarks/`（事件吞吐、工具调度、会话并发、Outbox）与 `make bench` 入口，结果记入 `benchmarks/RESULTS.md`，只做趋势参考，不进 CI 门禁。
+
 ## [0.1.0] - 未发布
 
 首个发布候选版本。代码、契约 fixtures 与离线测试已完成；真实平台、媒体 Flow、平台技能、Chromium/CDP、MCP 服务端、协同 Worker、第三方身份与 SSO 的验收尚未完成，见[质量验证与验收](docs/verification.md)。

@@ -580,7 +580,15 @@ async def main() -> None:
 #### 15.4 性能基准
 
 - `benchmarks/`：`bench_event_throughput.py`（1000 事件/秒的流式消费延迟分布）、`bench_tool_dispatch.py`（100 个并发工具调用的调度延迟）、`bench_session_concurrency.py`（50/100/200 会话并行的内存与 CPU）、`bench_outbox.py`（10000 条 Outbox 记录的写入与补传）。
-- 使用 `pytest-benchmark` 或 `asv`；结果记入 `benchmarks/RESULTS.md`，标注硬件、OS 与 Python 版本，只做趋势参考，不做绝对门禁。预估 2 天。
+- 结果记入 `benchmarks/RESULTS.md`，标注硬件、OS 与 Python 版本，只做趋势参考，不做绝对门禁。预估 2 天。
+- 选型定案（2026-11-29）：不引入 `pytest-benchmark`/`asv`，采用独立可执行脚本 + 共享 `benchmarks/support.py`。理由：四个目标均为宏观场景（延迟分布、tracemalloc 内存、CPU 时间、万条级 Outbox），微基准计时器不适配；独立脚本不增加 dev 依赖、不进 `pytest` 默认收集，`make bench` 统一入口。脚本只依赖核心包与标准库，本地假流/假 REST（httpx MockTransport）驱动，不访问真实网络。
+- 测量口径：事件吞吐用假流按 1000 事件/秒节流，测「生产者 yield → 消费者收到」端到端延迟分布（p50/p95/p99/max）与实际吞吐；工具调度测 Permission→before→takeover→插件→after 全链 100 并发批次的单调用延迟与批次墙钟；会话并发对 50/100/200 并行会话测 tracemalloc 峰值内存与进程 CPU 时间；Outbox 对 FileReportOutbox 测 10000 条写入（含 fsync）、重启加载与经 ToolResultReporter 的补传（假 REST），容量上限显式调高到 10000 并如实标注。RESULTS.md 记录环境（CPU/OS/Python）与运行日期，注明非门禁。
+- 状态：已完成离线实施与本地验证（2026-11-29）。
+- 实施记录（2026-11-29）：
+  - 交付：`benchmarks/support.py`（假流布线、假 REST、延迟分布统计、环境标注）+ 四个基准脚本 + `benchmarks/README.md`（口径与运行方式）+ `benchmarks/RESULTS.md`（Apple M4 / macOS 27.2.1 / Python 3.13.7 首次基线）；`make bench` 入口；CONTRIBUTING 增性能基准一节；CHANGELOG `[Unreleased]` 登记；sdist 排除 `benchmarks/`；Ruff `src` 根加入 `benchmarks` 使 support 按第一方分组。
+  - 基线结果：事件吞吐 1000.1 事件/秒、p50 0.068ms / p99 7.9ms；工具调度 100 并发批次约 1ms、单调用 p50 0.006ms；会话并发 50/100/200 峰值内存 1.10/2.14/4.28 MiB（约 21 KiB/会话，近似线性）；Outbox 10000 条写入 7.0s（fsync）、重启加载 1.25s、补传 11.6s。
+  - 基准发现并修复真实缺陷：`InMemoryReportOutbox._update` 每次状态变更全量重算所有条目序列化尺寸（O(n)），万条积压下补传退化为 O(n²)，首次运行 600 秒超时；改为增量记账（旧尺寸差值），语义不变。修复后同规模补传 11.6s，Outbox/恢复/对账相关 61 用例与全量门禁通过。
+  - 验证：全量 782 passed / 40 deselected（integration），覆盖率 85.39%（门槛 82%）、Ruff check/format 全绿（190 文件）、Mypy strict 74 文件通过；四个基准脚本本地实际运行并记录。基准不进 pytest 收集与 CI 门禁。
 
 #### 15.5 长期运行测试
 

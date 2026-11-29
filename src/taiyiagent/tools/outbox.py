@@ -278,8 +278,12 @@ class InMemoryReportOutbox:
 
     def _update(self, entry: OutboxEntry) -> None:
         self._persist(entry)
+        previous = self._entries.get(entry.id)
+        previous_size = self._entry_size(previous) if previous is not None else 0
         self._entries[entry.id] = entry.copy()
-        self._total_bytes = sum(self._entry_size(item) for item in self._entries.values())
+        # Incremental accounting: a full rescan here would make every status
+        # transition O(n) in the number of stored entries.
+        self._total_bytes += self._entry_size(entry) - previous_size
 
     def _required(self, entry_id_value: str) -> OutboxEntry:
         entry = self._entries.get(entry_id_value)
