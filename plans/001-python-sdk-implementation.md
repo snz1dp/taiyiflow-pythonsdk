@@ -576,7 +576,8 @@ class WorkerHook:
 - `docs.yml` 增加 PR 触发（只构建，不部署）。
 - 实施记录（2026-11-24，用户指令范围「Phase 13+14 含 CI」）：新增 `ci.yml`（push main、PR、手动触发；`test` 作业为 Python 3.12/3.13 × Ubuntu/macOS 矩阵，依次执行 Ruff check/format、`mypy src`、`pytest -m 'not integration' --cov --cov-fail-under=82`；`audit` 作业执行 gitleaks 与 `scripts/audit_dependencies.py`）、`build.yml`（tag `v*` 与手动触发；版本一致性检查、构建、干净虚拟环境安装 wheel 与 sdist、SBOM、上传 artifact；`publish` 作业仅在 tag 推送且仓库变量 `PUBLISH_TO_PYPI == 'true'` 时发布）；`docs.yml` 增加 PR 触发，只构建不部署。
 - 验证记录：三个 workflow 通过 YAML 解析检查，本地已逐一执行其中的 Ruff、Mypy、pytest、构建、安装与审计步骤；workflow 本身尚未在 GitHub Actions 上运行，推送后首次运行结果待确认。
-- 使用方配置：PyPI 发布需仓库变量 `PUBLISH_TO_PYPI`、`PYPI_API_TOKEN` secret 与 `pypi` environment；gitleaks action 用于组织仓库需 `GITLEAKS_LICENSE`；GitLab 远端不执行这些 workflow。
+- 使用方配置：PyPI 发布需仓库变量 `PUBLISH_TO_PYPI`、`PYPI_API_TOKEN` secret 与 `pypi` environment；GitLab 远端不执行这些 workflow。
+- CI 首跑修复（2026-11-29）：GitHub Actions 首次实际运行（run 46225472745，提交 `872e73f`）中 `audit` 作业失败——`gitleaks/gitleaks-action@v2` 对组织所属仓库（含公开仓）强制要求 `GITLEAKS_LICENSE` secret，报「missing gitleaks license」。修复：`ci.yml` 改为直接下载开源 gitleaks CLI（固定 v8.30.1，linux_x64 官方 release 资产）执行 `gitleaks git --redact --exit-code 1 .`，不再依赖 action 与许可 secret；`docs/deployment.md` 同步。四个 test 矩阵作业该次运行结果见 GitHub Actions；本地沙盒禁止 curl 下载外部文件，gitleaks CLI 本地复扫未执行，密钥扫描以 CI 实际运行为准。
 - 退出条件：PR 提交后 CI 自动运行；tag 触发构建。新增或修改流水线须用户明确指令。预估 1 天。
 
 #### 14.3 安全合规基线

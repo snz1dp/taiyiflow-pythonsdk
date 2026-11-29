@@ -59,11 +59,17 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Organization repositories need a GITLEAKS_LICENSE secret; personal and public ones do not.
+      # Use the open-source gitleaks CLI directly: gitleaks-action@v2 requires a
+      # GITLEAKS_LICENSE secret for organization-owned repos (even public ones).
+      - name: Install gitleaks
+        run: |
+          GITLEAKS_VERSION=8.30.1
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            | tar -xz -C /usr/local/bin gitleaks
+          gitleaks version
+
       - name: Scan commit history for secrets
-        uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gitleaks git --redact --exit-code 1 .
 
       - name: Setup Python
         uses: actions/setup-python@v5

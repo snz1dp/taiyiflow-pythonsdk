@@ -21,7 +21,7 @@ python -m build
 | `build.yml` | 推送 `v*` 标签、手动 | 校验标签与包版本一致，构建 wheel 与 sdist，在干净虚拟环境安装校验，生成 CycloneDX SBOM 并上传产物；发布 PyPI 为可选步骤 |
 | `docs.yml` | 推送 main 的 `docs/**`、涉及 `docs/**` 的拉取请求、手动 | 构建文档；只有非拉取请求触发时部署到 GitHub Pages |
 
-发布到 PyPI 需要仓库变量 `PUBLISH_TO_PYPI` 为 `true`、secret `PYPI_API_TOKEN` 与 `pypi` 环境，默认关闭。组织仓库使用 gitleaks 需要配置 `GITLEAKS_LICENSE` secret。仓库镜像到其他托管平台时，GitHub 工作流不会随之运行，流水线状态以实际运行结果为准。
+发布到 PyPI 需要仓库变量 `PUBLISH_TO_PYPI` 为 `true`、secret `PYPI_API_TOKEN` 与 `pypi` 环境，默认关闭。密钥扫描直接安装开源 gitleaks CLI（固定版本）执行，不使用 `gitleaks-action@v2`（该 action 对组织所属仓库要求 `GITLEAKS_LICENSE` secret），因此无需额外配置许可。仓库镜像到其他托管平台时，GitHub 工作流不会随之运行，流水线状态以实际运行结果为准。
 
 本地依赖审计与 SBOM：
 
