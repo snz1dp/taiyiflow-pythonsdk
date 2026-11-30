@@ -69,6 +69,7 @@ from .transport import (
     SseStreamClient,
     StreamConnectionError,
     StreamProtocolResolver,
+    SuspendedToolCallClient,
     WebSocketStreamClient,
 )
 from .transport.capabilities import (
@@ -219,6 +220,7 @@ class TaiyiAgent:
             on_unauthorized=on_unauthorized,
         )
         self.execution = ExecutionController(self.rest, self.client_id, self.device_id)
+        self.suspended_tools = SuspendedToolCallClient(self.rest)
         self.session_api = SessionClient(self.rest)
         self.session_groups = SessionGroupClient(self.rest)
         self.models = ModelsClient(self.rest)
@@ -536,6 +538,37 @@ class TaiyiAgent:
             )
         session.run_context.available_tools = deepcopy(supply)
         request.available_tools = supply
+        # Client tools bind to the model only through client_mcp_servers;
+        # available_tools alone is a server-side MCP tool-ID selector and the
+        # backend silently drops definition objects there (Java ToolCatalog
+        # parity: {local: [definitions]} + c_local_{name} client-form names).
+        if request.client_mcp_servers is None and supply:
+            local_names = self.plugins.tool_names
+            definitions = [
+                deepcopy(item)
+                for item in supply
+                if isinstance(item, Mapping)
+                and isinstance(item.get("name"), str)
+                and item["name"] in local_names
+            ]
+            if definitions:
+                request.client_mcp_servers = {"local": definitions}
+                defined = {str(item["name"]) for item in definitions}
+                passthrough = [
+                    deepcopy(item)
+                    for item in supply
+                    if not (
+                        isinstance(item, Mapping)
+                        and isinstance(item.get("name"), str)
+                        and item["name"] in defined
+                    )
+                ]
+                request.available_tools = [
+                    item["name"]
+                    if str(item["name"]).startswith("c_")
+                    else f"c_local_{item['name']}"
+                    for item in definitions
+                ] + passthrough
         if self.skill_supplier is not None and request.client_skill_packages is None:
             query = SkillQuery(
                 flow_id=flow_id,
@@ -692,6 +725,7 @@ class TaiyiAgent:
                 in {
                     SessionState.PAUSING,
                     SessionState.PAUSED,
+                    SessionState.SUSPENDED,
                     SessionState.CANCELLED,
                     SessionState.INTERRUPTED,
                 }

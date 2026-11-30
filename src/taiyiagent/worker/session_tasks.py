@@ -20,7 +20,17 @@ from .tasks import ProgressReporter, TaskCancelledError
 
 log = logging.getLogger(__name__)
 
-_ADOPTABLE_STATES = frozenset({SessionState.IDLE, SessionState.DISCONNECTED, SessionState.ERROR})
+# SUSPENDED sessions hold no local execution; once the platform marks the
+# checkpoint resumable (tool results ready), a resume push may adopt them
+# (Phase 17.5). Waiting checkpoints never appear in the resumable list.
+_ADOPTABLE_STATES = frozenset(
+    {
+        SessionState.IDLE,
+        SessionState.DISCONNECTED,
+        SessionState.ERROR,
+        SessionState.SUSPENDED,
+    }
+)
 _ACTIVE_STATES = frozenset(
     {
         SessionState.CONNECTING,

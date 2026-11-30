@@ -145,8 +145,10 @@ class OtelIntegration:
         duration_ms: float,
         error: BaseException | None = None,
     ) -> None:
-        success = result.success if result is not None else False
+        success = bool(result.success) if result is not None else False
         span.set_attribute("tool.success", success)
+        if result is not None and result.is_suspend:
+            span.set_attribute("tool.suspended", True)
         self._tool_duration.record(duration_ms, {"tool.name": call.name, "tool.success": success})
         self.end_span(span, error)
 

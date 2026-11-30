@@ -1,0 +1,11 @@
+{
+  "event": "message",
+  "data": {
+    "name": "agent_loop_waiting",
+    "run_id": "run-0001",
+    "checkpoint_id": "checkpoint-0001",
+    "run_status": "waiting",
+    "waiting_call_ids": ["call-0003"],
+    "uncertain_call_ids": []
+  }
+}

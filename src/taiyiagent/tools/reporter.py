@@ -6,7 +6,7 @@ from enum import StrEnum
 from typing import Any
 
 from ..errors import ApiError, ReportConflictError, ToolExecutionError
-from ..models import ToolCall, ToolResult
+from ..models import ToolCall, ToolResult, ToolSuspendAck
 from ..transport import RestClient
 from .outbox import (
     InMemoryReportOutbox,
@@ -29,6 +29,7 @@ class ReportOutcome:
     entry: OutboxEntry | None
     error: Exception | None = None
     persisted: bool = True
+    suspend_ack: ToolSuspendAck | None = None
 
     @property
     def terminal(self) -> bool:
@@ -55,16 +56,26 @@ class ToolResultReporter:
 
     @staticmethod
     def build_payload(call: ToolCall, result: ToolResult) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "flow_id": call.flow_id,
             "session_id": call.session_id,
             "message_id": call.message_id,
             "run_id": call.run_id,
             "call_id": call.id,
-            "success": result.success,
-            "result": result.result,
-            "error_message": result.error,
         }
+        if result.is_suspend:
+            # Backend ignores success/result/error_message when suspend is present;
+            # sending only the suspension keeps the wire shape unambiguous.
+            payload["suspend"] = result.suspend.to_wire() if result.suspend else {}
+            return payload
+        if result.success is None:
+            # Non-suspend reports must carry an explicit success; the backend
+            # rejects the omission with 400 tool_call_success_required.
+            raise ToolExecutionError(f"Tool result for call {call.id} must set success or suspend")
+        payload["success"] = result.success
+        payload["result"] = result.result
+        payload["error_message"] = result.error
+        return payload
 
     async def report(self, call: ToolCall, result: ToolResult) -> None:
         outcome = await self.report_persisted(call, result)
@@ -116,9 +127,11 @@ class ToolResultReporter:
                 entry = self.outbox.mark_reporting(entry.id)
                 if entry.status is OutboxStatus.DEAD_LETTER:
                     return ReportOutcome(ReportStatus.DEAD_LETTER, entry)
-                await self._rest.post(self.RESULT_PATH, entry.payload)
+                response = await self._rest.post(self.RESULT_PATH, entry.payload)
                 self.outbox.delete(entry.id)
-                return ReportOutcome(ReportStatus.REPORTED, entry)
+                return ReportOutcome(
+                    ReportStatus.REPORTED, entry, suspend_ack=self._suspend_ack(response)
+                )
             except Exception as exc:
                 failure = exc
                 classification = self._classify(exc)
@@ -144,8 +157,13 @@ class ToolResultReporter:
 
     async def _direct_once(self, entry: OutboxEntry) -> ReportOutcome:
         try:
-            await self._rest.post(self.RESULT_PATH, entry.payload)
-            return ReportOutcome(ReportStatus.REPORTED, entry, persisted=False)
+            response = await self._rest.post(self.RESULT_PATH, entry.payload)
+            return ReportOutcome(
+                ReportStatus.REPORTED,
+                entry,
+                persisted=False,
+                suspend_ack=self._suspend_ack(response),
+            )
         except Exception as exc:
             classification = self._classify(exc)
             if classification == "delete":
@@ -158,6 +176,14 @@ class ToolResultReporter:
             return ReportOutcome(status, entry, exc, False)
 
     @staticmethod
+    def _suspend_ack(response: Any) -> ToolSuspendAck | None:
+        if isinstance(response, dict):
+            suspend = response.get("suspend")
+            if isinstance(suspend, dict) and suspend.get("correlation_id"):
+                return ToolSuspendAck.model_validate(suspend)
+        return None
+
+    @staticmethod
     def _classify(error: Exception) -> str:
         if not isinstance(error, ApiError):
             return "retry"
@@ -165,6 +191,9 @@ class ToolResultReporter:
             return "delete"
         if error.status_code in {401, 403, 408, 429} or error.status_code >= 500:
             return "retry"
+        # 400 tool_call_success_required / invalid_suspend_payload /
+        # invalid_approval_rule are deterministic request defects: dead letter,
+        # never retried (falls through to the default branch).
         return "dead_letter"
 
     @staticmethod

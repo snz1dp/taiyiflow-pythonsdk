@@ -347,15 +347,17 @@ class ExecutionController:
         flow_id: str | None = None,
         session_id: str | None = None,
     ) -> list[ResumableCheckpoint]:
-        response = await self._rest.get(
-            "/api/v1/run/checkpoints/resumable",
-            params={
-                "client_id": self._client_id,
-                "device_id": self._device_id,
-                "flow_id": flow_id,
-                "session_id": session_id,
-            },
-        )
+        # Omit unset filters: the backend treats an empty flow_id as a literal
+        # filter (flow_id == "") and returns no checkpoints.
+        params: dict[str, Any] = {
+            "client_id": self._client_id,
+            "device_id": self._device_id,
+        }
+        if flow_id:
+            params["flow_id"] = flow_id
+        if session_id:
+            params["session_id"] = session_id
+        response = await self._rest.get("/api/v1/run/checkpoints/resumable", params=params)
         if not isinstance(response, list):
             raise TransportError("Resumable checkpoint response must be an array")
         return [ResumableCheckpoint.model_validate(item) for item in response]

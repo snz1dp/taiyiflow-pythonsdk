@@ -46,6 +46,54 @@
 
 `StreamEvent.message_text` 只读取文本型 `data.chunk`，错误读取 `data.error`。不依赖本地化错误文本分支。
 
+## 工具挂起（SUSPEND）协议
+
+客户端工具可以回报「已受理、未完成」的挂起结果，由平台等待外部最终结果（审批投票、提供方回填或 deadline 到期）。协议权威为后端 `taiyiflow-dev` 的工具挂起结果回填与恢复实现（`b4aefdb596`）。
+
+### 挂起回报与确认
+
+- 工具返回 `ToolResult.suspended(call_id, result=..., response=..., deadline=...)`，reporter 载荷携带 `suspend`（wire 字段仅 `result`/`response`/`deadline`，extra=forbid）。`result` 内可声明 `correlation_id`（≤128，缺省 uuid）、`result_token`（提供方回填密钥，平台只存 sha256）、`approvers`（≤64）、`approval`（any/all/quorum 规则）与 `notify`。
+- `result_token` 只出现在回报载荷本身，不落日志、事件或 Outbox 明文（沿用统一脱敏链）。
+- 平台 ack 携带 `suspend:{correlation_id, deadline, notify, todo_url?}`（`ToolSuspendAck`）；挂起 ack 属瞬态确认，不入 Outbox 重放。deadline 到期由后端按失败回填，SDK 不做本地超时重报。
+- 结构化错误码 `tool_call_success_required`、`invalid_suspend_payload`、`invalid_approval_rule` 为 400 类，不重试、直接死信分类。
+- **非流式请求边界**：后端对非流式请求的 SUSPEND 一律降级为 error；SDK 不做本地降级，需要挂起语义时使用流式对话。
+
+### 检查点终态三态
+
+`agent_loop_checkpoint_created` 消息按 `pause_reason` 区分：
+
+| `pause_reason` | 会话终态 | 语义 |
+|----------------|----------|------|
+| `tool_suspend` | `SUSPENDED` | 等待外部工具结果；平台在结果齐备后经协同通道 `resume_requested`（reason=`tool_results_ready`）驱动恢复 |
+| `user` | `PAUSED` | 用户暂停，等待显式 `resume()`（`requires_user_resume=true` 同义） |
+| `network` | 既有断线恢复路径 | 按恢复策略 attach / checkpoint resume |
+
+close 事件不再无条件判完成；`agent_loop_waiting` 消息表示 resume 后结果未齐、再次挂起等待。`tool_call_status` 事件携带脱敏 `suspend_metadata` 与 `approval_tally`（前向兼容，经 `StreamEvent.tool_call_status` 读取）。
+
+`/run/checkpoints/resumable` 只返回 `paused`/`ready` 检查点；`waiting` 不在返回集，SDK 不对 waiting 检查点发起租约恢复，也不把 waiting 视为执行丢失触发安全 start。
+
+### 回填 / 查询 / 投票 REST
+
+登录态操作经 `agent.suspended_tools`（`SuspendedToolCallClient`）：
+
+| 方法 | 端点 | 说明 |
+|------|------|------|
+| `submit_results` | `POST /api/v1/run/sessions/{sid}/tool-results` | 幂等回填终态结果；`submission_id`≤64（缺省 uuid），同 id 同内容幂等、同 id 异内容拒绝；每项 `call_id`（配 run_id）与 `correlation_id` 二选一；`success=false` 必带 `error` |
+| `list_waiting` | `GET /api/v1/run/tool-calls/waiting` | 当前用户可处理的挂起调用，limit 1–200 分页 |
+| `get` | `GET /api/v1/run/tool-calls/{run_id}/{call_id}` | 详情含脱敏 `suspend_metadata`、`approval` 规则与 `tally`（any 模式为 `None`） |
+| `decide` | `POST /api/v1/run/tool-calls/{run_id}/{call_id}/decisions` | approve/reject 投票；驳回 `comment` 必填≤2000；同人同决定幂等，改投 409 `approval_already_voted` |
+
+### 外部系统回填入口（仅协议说明，不封装客户端）
+
+外部提供方使用独立入口 `POST /api/v1/external/agent-loop/tool-results`。**生产访问必须走后端 BUILD.yaml 注册的后台 JWT 网关路由**（`jwt: /taiyi/backend/api`，strip-path 到 `/api`），即请求 `http(s)://<网关>/taiyi/backend/api/v1/external/agent-loop/tool-results`，并携带网关 JWT（`Authorization: Bearer <网关JWT>`）通过网关 jwtauth 插件；匿名请求会被网关 401 拦截，不会到达后端。`/taiyi/composer/api` 是 SSO 前端路由，不适用于外部系统后台访问。
+
+到达后端后，业务鉴权二选一（网关 JWT 仅作传输层认证，结果令牌分支优先，后端忽略 JWT 身份）：
+
+- 服务账号：网关注入的 `x-app-id` 请求头，只能处理本应用所属流程的挂起调用；
+- 结果令牌：`X-Taiyi-Result-Token` 请求头，值为挂起时声明的 `result_token` 原文，按 `correlation_id` 定位调用。
+
+请求体与登录态回填一致（`submission_id` + `tool_results`，按 `correlation_id` 定位）。该入口按决策 Q16=B 不封装 SDK 客户端方法；外部系统直接按上述协议调用，网关 JWT 与结果令牌均不得写入日志。
+
 ## SSE
 
 SSE 解析支持 `event:`、多行 `data:`、封套 JSON、EOF 和错误响应，并读取 `X-TaiyiFlow-Session-id`。SSE 与 WS 使用同一 `ChatRequest` 线上模型和事件语义。

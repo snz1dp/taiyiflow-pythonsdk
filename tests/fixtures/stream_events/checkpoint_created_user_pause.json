@@ -1,0 +1,13 @@
+{
+  "event": "message",
+  "data": {
+    "name": "agent_loop_checkpoint_created",
+    "session_id": "session-0001",
+    "run_id": "run-0001",
+    "flow_id": "flow-0001",
+    "checkpoint_id": "checkpoint-0002",
+    "checkpoint_status": "paused",
+    "pause_reason": "user",
+    "requires_user_resume": true
+  }
+}

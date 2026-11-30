@@ -95,6 +95,7 @@ class SessionState(StrEnum):
     DONE = "done"
     INTERRUPTED = "interrupted"
     ERROR = "error"
+    SUSPENDED = "suspended"
 
 
 class StreamEvent(WireModel):
@@ -152,6 +153,55 @@ class StreamEvent(WireModel):
             return None
         value = self.data.get("type")
         return value if isinstance(value, str) else None
+
+    @property
+    def message_name(self) -> str | None:
+        """Named control message (``data.name``), e.g. checkpoint/waiting events."""
+        if not isinstance(self.data, dict):
+            return None
+        value = self.data.get("name")
+        return value if isinstance(value, str) else None
+
+    @property
+    def is_checkpoint_created(self) -> bool:
+        return self.message_name == "agent_loop_checkpoint_created"
+
+    @property
+    def checkpoint_pause_reason(self) -> str | None:
+        if not self.is_checkpoint_created or not isinstance(self.data, dict):
+            return None
+        value = self.data.get("pause_reason")
+        return value if isinstance(value, str) else None
+
+    @property
+    def is_user_pause_checkpoint(self) -> bool:
+        """Checkpoint of a run that stays paused until the user explicitly resumes
+        it; the server ends the stream with a ``close`` right after it (Java fc769db)."""
+        if not self.is_checkpoint_created or not isinstance(self.data, dict):
+            return False
+        return (
+            self.data.get("requires_user_resume") is True or self.data.get("pause_reason") == "user"
+        )
+
+    @property
+    def is_tool_suspend_checkpoint(self) -> bool:
+        """Checkpoint frozen while tool calls wait for external final results."""
+        return self.is_checkpoint_created and self.checkpoint_pause_reason == "tool_suspend"
+
+    @property
+    def is_agent_loop_waiting(self) -> bool:
+        """Resume reached a checkpoint whose tool results are not all in yet;
+        the server follows this message with a ``close``."""
+        return self.message_name == "agent_loop_waiting"
+
+    @property
+    def tool_call_status(self) -> dict[str, Any] | None:
+        """``tool_call_status`` message payload (``data.tool_call``); carries the
+        platform-redacted ``suspend_metadata`` and optional ``approval_tally``."""
+        if self.message_name != "tool_call_status" or not isinstance(self.data, dict):
+            return None
+        value = self.data.get("tool_call")
+        return value if isinstance(value, dict) else None
 
 
 class ChatRequest(WireModel):
@@ -318,11 +368,57 @@ class ToolCall(WireModel):
         )
 
 
+class ToolSuspendPayload(WireModel):
+    """Client tool suspension declaration (Phase 17.1).
+
+    Wire shape mirrors backend ``ToolSuspendPayload`` (extra=forbid): only
+    ``result`` / ``response`` / ``deadline``. ``result`` may carry
+    ``correlation_id`` (<=128 chars), ``result_token`` (provider backfill
+    secret; the platform keeps only its sha256), ``approvers`` (<=64),
+    ``approval`` (any/all/quorum rule) and ``notify`` (False = fully silent).
+    ``result_token`` must never be logged or persisted outside the report
+    payload itself.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    result: Any = None
+    response: str | None = None
+    deadline: str | None = None
+
+    @field_validator("deadline")
+    @classmethod
+    def _validate_deadline(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        from datetime import datetime
+
+        try:
+            datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError("suspend deadline must be an ISO 8601 timestamp") from exc
+        return value
+
+
+class ToolSuspendAck(WireModel):
+    """Server acknowledgement of a suspension report (``suspend`` in the ack).
+
+    ``todo_url`` is only present when ``notify`` is False and the platform has
+    an approval page template configured.
+    """
+
+    correlation_id: str
+    deadline: str | None = None
+    notify: bool = True
+    todo_url: str | None = None
+
+
 class ToolResult(WireModel):
     tool_call_id: str
-    success: bool
+    success: bool | None = None
     result: Any = None
     error: str | None = None
+    suspend: ToolSuspendPayload | None = None
 
     @classmethod
     def ok(cls, tool_call_id: str, result: Any = None) -> Self:
@@ -331,6 +427,103 @@ class ToolResult(WireModel):
     @classmethod
     def fail(cls, tool_call_id: str, error: str) -> Self:
         return cls(tool_call_id=tool_call_id, success=False, error=error)
+
+    @classmethod
+    def suspended(
+        cls,
+        tool_call_id: str,
+        *,
+        result: Any = None,
+        response: str | None = None,
+        deadline: str | None = None,
+    ) -> Self:
+        """Accepted-but-not-finished: the platform waits for an external final
+        result (approval vote, provider backfill or deadline expiry)."""
+        return cls(
+            tool_call_id=tool_call_id,
+            suspend=ToolSuspendPayload(result=result, response=response, deadline=deadline),
+        )
+
+    @property
+    def is_suspend(self) -> bool:
+        return self.suspend is not None
+
+
+class SuspendedToolResultItem(WireModel):
+    """One final-result backfill entry (Phase 17.3).
+
+    ``call_id`` and ``correlation_id`` are mutually exclusive locators; when
+    backfilling by ``call_id`` the run comes from the item-level or
+    request-level ``run_id``. ``success`` may be omitted when ``error`` is
+    provided (the platform then treats it as failure).
+    """
+
+    call_id: str | None = None
+    run_id: str | None = None
+    correlation_id: str | None = None
+    success: bool | None = None
+    result: Any = None
+    error: str | None = None
+
+
+class SuspendedToolResultSubmitResult(WireModel):
+    """Response of ``POST /run/sessions/{sid}/tool-results``."""
+
+    checkpoint_id: str
+    run_id: str
+    session_id: str
+    status: str
+    changed: bool
+    ready: bool
+    waiting_call_ids: list[str] = Field(default_factory=list)
+    uncertain_call_ids: list[str] = Field(default_factory=list)
+
+
+class ApprovalTally(WireModel):
+    """Multi-approver tally snapshot; ``None`` on a call means any-mode."""
+
+    approved_by: list[str] = Field(default_factory=list)
+    rejected_by: list[str] = Field(default_factory=list)
+    pending: list[str] = Field(default_factory=list)
+    approve_threshold: int = 1
+    reject_min: int = 1
+    outcome: str = "pending"
+    reason: str | None = None
+
+
+class WaitingToolCall(WireModel):
+    """Suspended tool call view (waiting list and detail share this shape).
+
+    ``result``/``response`` are the provider-declared suspension metadata with
+    secrets already stripped by the platform; ``approval`` carries the
+    any/all/quorum rule and ``tally`` is ``None`` for any-mode calls.
+    """
+
+    call_id: str
+    status: str
+    run_id: str | None = None
+    session_id: str | None = None
+    flow_id: str | None = None
+    tool_name: str | None = None
+    correlation_id: str | None = None
+    result: Any = None
+    response: str | None = None
+    suspended_at: str | None = None
+    deadline: str | None = None
+    approver_user_ids: list[str] = Field(default_factory=list)
+    approval: dict[str, Any] = Field(default_factory=dict)
+    notify: bool = True
+    tally: ApprovalTally | None = None
+
+
+class ToolDecisionResult(WireModel):
+    """Response of ``POST /run/tool-calls/{run}/{call}/decisions``."""
+
+    decision: str
+    outcome: str
+    tally: ApprovalTally | None = None
+    changed: bool = False
+    ready: bool = False
 
 
 class AgentLoopControlResult(WireModel):

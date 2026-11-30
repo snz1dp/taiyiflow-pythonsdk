@@ -8,5 +8,25 @@
     "tool_call_id": "call-0002",
     "success": false,
     "error": "Permission denied by user"
+  },
+  "suspend": {
+    "tool_call_id": "call-0003",
+    "suspend": {
+      "result": {
+        "correlation_id": "corr-0001",
+        "approvers": ["user-a", "user-b"],
+        "approval": {"mode": "quorum", "min": 2, "reject_min": 1},
+        "notify": true,
+        "amount": 1200
+      },
+      "response": "等待财务审批",
+      "deadline": "2026-11-30T10:00:00+08:00"
+    }
+  },
+  "suspend_ack": {
+    "correlation_id": "corr-0001",
+    "deadline": "2026-11-30T10:00:00+08:00",
+    "notify": false,
+    "todo_url": "https://platform.example.com/todo/corr-0001"
   }
 }

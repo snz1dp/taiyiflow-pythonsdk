@@ -8,7 +8,8 @@ from typing import Any
 # the value class excludes quotes so the closing quote survives redaction.
 _SENSITIVE = re.compile(
     r"(?i)(__TOKEN__=|authorization\s*[:=]\s*(?:bearer|basic)\s+"
-    r"|(?:api[_-]?key|access[_-]?token|persistent[_-]?token)[\"']?\s*[:=]\s*[\"']?)"
+    r"|(?:api[_-]?key|access[_-]?token|persistent[_-]?token|result[_-]?token)"
+    r"[\"']?\s*[:=]\s*[\"']?)"
     r"[^\s&;,\"']+"
 )
 

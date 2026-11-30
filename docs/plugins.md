@@ -72,6 +72,8 @@ agent = TaiyiAgent(
 
 Shell 不使用系统 shell 字符串解析，白名单按可执行命令收敛。空白名单拒绝所有命令。工作目录限制不能阻止一个已允许的程序访问其操作系统权限范围内的其他资源。
 
+`AUTO` 档高危守卫对间接执行载荷一律拦截（跨 SDK 提案 M2）：`find -exec/-execdir/-ok/-okdir`、`find -delete`，以及 `git -c`/`--config-env` 注入可执行配置键（`alias.*`、`core.pager` 等，完整清单见[权限策略](hooks.md)）。即使 `find`/`git` 在白名单内，这些形式也会被拒绝；良性用法（`find . -name '*.py'`、`git log`）不受影响。
+
 前台命令超时默认 30 秒，超时返回 `Command timed out after Ns`。构造层 `shell_command_timeout` 与 Worker YAML `tools.shell.command-timeout` 是同一能力的两层入口，必须为正。
 
 后台进程句柄是 SDK 私有句柄，不是平台 taskId，也不应被当作可长期信任的 PID。停止和清理只针对当前注册表内匹配的进程树；会话取消与 Agent/Worker 关闭会清理所属资源。
@@ -97,3 +99,58 @@ Shell 不使用系统 shell 字符串解析，白名单按可执行命令收敛�
 工具最终结果先写入有界 Outbox，再通过 REST 回报。网络失败可补传已保存结果，补传不会重新执行工具。结果冲突或重试预算耗尽进入死信；不得通过重跑副作用操作修复回报失败。
 
 `state_dir` 用于瞬态结果与 checkpoint 记录，不是长期任务历史或权威业务数据库。
+
+## 挂起工具（SUSPEND）
+
+工具可以回报「已受理、未完成」：平台把该调用挂起，等待外部最终结果（审批投票、提供方回填或 deadline 到期），会话进入 `SUSPENDED` 终态而不是 `DONE`。
+
+```python
+import os
+from taiyiagent import ToolResult
+
+
+def submit_order(context, call):
+    order_id = create_order(call.arguments)  # 已受理，等待人工审批
+    return ToolResult.suspended(
+        call.id,
+        result={
+            "order_id": order_id,
+            "approvers": ["alice", "bob"],
+            "approval": {"mode": "all"},
+            # result_token 从环境变量读取，绝不打印或写入日志
+            "result_token": os.environ["ORDER_RESULT_TOKEN"],
+        },
+        response=f"订单 {order_id} 已提交，等待审批",
+        deadline="2026-12-01T00:00:00+08:00",
+    )
+
+
+agent.register_tool("submit_order", submit_order)
+```
+
+要点：
+
+- `ToolResult.suspended(...)` 不设置 `success`；`result` 内可声明 `correlation_id`（缺省 uuid）、`result_token`、`approvers`（≤64）、`approval`（any/all/quorum）与 `notify`。`result_token` 只出现在回报载荷，统一脱敏链保证不落日志/事件/Outbox 明文。
+- 平台 ack 携带 `suspend:{correlation_id, deadline, notify, todo_url?}`；挂起 ack 不入 Outbox 重放，deadline 到期由后端按失败回填，SDK 不做本地超时重报。
+- 非流式请求的 SUSPEND 被后端一律降级为 error；需要挂起语义时使用流式对话。
+- 会话侧：`tool_suspend` 检查点 → `SUSPENDED`；结果齐备后平台经协同 `resume_requested`（reason=`tool_results_ready`）驱动恢复，SDK 不对 waiting 检查点发起租约恢复。协议细节见[传输协议参考](protocol.md#工具挂起suspend协议)。
+
+登录态回填、查询与审批投票使用 `agent.suspended_tools`：
+
+```python
+from taiyiagent import SuspendedToolResultItem
+
+waiting = await agent.suspended_tools.list_waiting(limit=50)
+detail = await agent.suspended_tools.get(run_id, call_id)  # 含 approval 规则与 tally
+await agent.suspended_tools.decide(run_id, call_id, "approve")
+await agent.suspended_tools.decide(run_id, call_id, "reject", comment="金额超限")
+
+outcome = await agent.suspended_tools.submit_results(
+    session_id,
+    [SuspendedToolResultItem(call_id=call_id, run_id=run_id, success=True, result={"ok": True})],
+)
+if outcome.ready:
+    ...  # 全部结果齐备，平台驱动恢复
+```
+
+驳回必须携带 `comment`（≤2000 字符）；同人同决定幂等，改投返回 409。外部系统（无登录态）的回填入口见[传输协议参考](protocol.md#外部系统回填入口仅协议说明不封装客户端)，SDK 不封装该入口。

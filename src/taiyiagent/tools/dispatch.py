@@ -80,7 +80,9 @@ class ToolDispatcher:
     ) -> ToolResult:
         tool_hooks = tool_hooks or []
         permission_hooks = permission_hooks or []
-        if context.allowed_tools is not None and call.name not in context.allowed_tools:
+        if context.allowed_tools is not None and not _capability_allows(
+            context.allowed_tools, call.name
+        ):
             return ToolResult.fail(call.id, "Tool is not present in the capability snapshot")
         if context.request_mode in {"ask", "plan"} and PermissionPolicy.is_mutating(call.name):
             return ToolResult.fail(
@@ -169,6 +171,15 @@ class ToolDispatcher:
             )
         except Exception as exc:
             return Approval(PermissionDecision.DENY, redact(exc))
+
+
+def _capability_allows(allowed_tools: frozenset[str], tool_name: str) -> bool:
+    """Java ToolDispatcher.capabilityAllows parity: the backend dispatches
+    client tools with the bare local name while the capability snapshot may
+    carry the client form ``c_local_{name}``; accept either spelling."""
+    if tool_name in allowed_tools:
+        return True
+    return f"c_local_{tool_name}" in allowed_tools
 
 
 def _confirmation_timeout_message(tool_name: str, timeout: float) -> str:

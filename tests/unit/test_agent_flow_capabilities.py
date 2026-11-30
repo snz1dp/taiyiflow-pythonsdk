@@ -80,7 +80,10 @@ async def test_tool_supply_filters_and_recovery_reuses_snapshot(tmp_path: Path) 
     try:
         await agent._prepare_tool_supply(session, request)
         expected = [readonly.to_json(), write.to_json()]
-        assert request.available_tools == expected
+        # Wire form: definitions bind through client_mcp_servers; available_tools
+        # carries client-form names (Java ToolCatalog parity).
+        assert request.client_mcp_servers == {"local": expected}
+        assert request.available_tools == ["c_local_search", "c_local_write_file"]
         assert session.run_context.available_tools == expected
 
         agent.plugins.unregister("search")
@@ -115,6 +118,10 @@ async def test_readonly_tool_supply_and_explicit_external_candidates(tmp_path: P
         await agent._prepare_tool_supply(session, request)
     finally:
         await agent.aclose()
+    # Explicit string candidates stay strings (Java ToolCatalog.explicit parity);
+    # only definition objects bind through client_mcp_servers. The external
+    # candidate has no local handler and passes through untouched.
+    assert request.client_mcp_servers is None
     assert request.available_tools == ["read_file", external]
 
 

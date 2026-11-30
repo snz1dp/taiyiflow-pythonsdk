@@ -1,0 +1,38 @@
+{
+  "event": "message",
+  "data": {
+    "name": "tool_call_status",
+    "run_id": "run-0001",
+    "execution_attempt_id": "attempt-0001",
+    "tool_call": {
+      "id": "run-0001.call-0003",
+      "call_id": "call-0003",
+      "call_index": 0,
+      "call_type": "client",
+      "flow_id": "flow-0001",
+      "session_id": "session-0001",
+      "run_id": "run-0001",
+      "tool_name": "expense_approval",
+      "status": "suspended",
+      "suspend_metadata": {
+        "correlation_id": "corr-0001",
+        "result": {"amount": 1200},
+        "response": "等待财务审批",
+        "suspended_at": "2026-11-29T10:00:00+08:00",
+        "deadline": "2026-11-30T10:00:00+08:00",
+        "approver_user_ids": ["user-a", "user-b"],
+        "approval": {"mode": "quorum", "min": 2, "reject_min": 1},
+        "notify": true
+      },
+      "approval_tally": {
+        "approved_by": ["user-a"],
+        "rejected_by": [],
+        "pending": ["user-b"],
+        "approve_threshold": 2,
+        "reject_min": 1,
+        "outcome": "pending",
+        "reason": null
+      }
+    }
+  }
+}
