@@ -26,6 +26,8 @@
 SDK 提供以下保护，部署方仍需按[构建与部署](docs/deployment.md)完成自己的隔离：
 
 - 工具执行统一经过权限检查、Hook 与结果回报；默认策略为 `CONFIRM`，Shell 命令白名单默认为空。
+- `READONLY` 策略为只读白名单制（fail-closed）：白名单之外的工具（MCP 工具、自定义注册工具、`run_subtask`）一律拒绝，工具目录同步隐藏；显式 `allow` 权限规则可豁免单个工具（跨 SDK 提案 H1，决策 D1-A/D3-A）。`CONFIRM` 与 ask/plan 请求模式过滤维持写操作黑名单语义。
+- `AUTO` 高危守卫覆盖间接执行载荷：`find -exec/-execdir/-ok/-okdir` 与 `find -delete` 一律拒绝（保守粒度，谓词作用域无法静态核实）；`git -c`/`--config-env` 注入可执行配置键（`alias.*`、`core.pager/editor/sshCommand/fsmonitor`、`diff.external`、`filter.*.clean/smudge/process`、`credential.helper`）拒绝，`!` 前缀 alias 定义体另按现有守卫递归复查（跨 SDK 提案 M2，决策 D2-A）。
 - File、Search 工具把路径限制在 workspace 内，并拒绝指向 workspace 外的符号链接；`list_files` 使用 `lstat`，符号链接只报自身名字，不跟随目标元数据。
 - 项目指令目录（`CLAUDE.md`/`AGENTS.md` 等）在读取前解析符号链接并复查目录包含关系，指向目录外的链接被跳过。
 - stdio MCP 不经过 shell，命令与显式环境变量默认全部拒绝。
@@ -35,8 +37,8 @@ SDK 提供以下保护，部署方仍需按[构建与部署](docs/deployment.md)
 以下情况不在 SDK 的保护范围内，属于已知的边界（与 Java SDK 行为一致的对齐项已在权威计划 14.3/Q13 登记）：
 
 - Shell、stdio MCP 的工作目录只做路径约束，不是操作系统沙盒；白名单内的命令继承当前进程的环境变量（含进程内已有的密钥），SDK 不做环境变量过滤。部署方应在受控环境中运行 Worker，避免在进程环境放置无关密钥。
-- Shell 命令白名单只比对命令名（`argv[0]`），不分析参数语义；`AUTO` 策略的高危守卫覆盖常见破坏类别，但对 `find -exec`、`find -delete`、`git -c alias.…` 等间接执行形式无覆盖（Java SDK 与桌面端同样如此，已登记为跨 SDK 对齐提案）。白名单只应加入可信命令，`AUTO` 策略仅用于完全受控的场景。
-- 权限策略按工具名区分读写：内置名单之外的工具（MCP 工具、自定义工具、`run_subtask`）在 `READONLY` 策略下视为只读并放行。使用这类工具时，应通过权限规则显式配置 `ask` 或 `deny`，或提供自定义权限 Hook。（桌面端为只读白名单制，Java/Python SDK 为写操作黑名单制；白名单化已登记为跨 SDK 对齐提案。）
+- Shell 命令白名单只比对命令名（`argv[0]`），不分析参数语义；`AUTO` 高危守卫已覆盖常见破坏类别与上述间接执行形式，但静态守卫不能穷尽所有绕过（桌面端守卫的间接执行同步由桌面团队按提案跟进）。白名单只应加入可信命令，`AUTO` 策略仅用于完全受控的场景。
+- `CONFIRM` 策略与 ask/plan 请求模式过滤按写操作黑名单分类：名单外的未分类工具不触发确认（无桌面端的「未分类 → confirm」桶）；需要更强约束时使用 `READONLY` 白名单档或显式 `ask`/`deny` 规则。
 - Streamable HTTP MCP 的目标地址由调用方指定，SDK 不限制其访问回环、链路本地或云元数据地址。SDK 自建的客户端不跟随重定向；调用方自己传入开启了重定向的 `httpx.AsyncClient` 时，自定义请求头会随重定向发往新地址。
 - 浏览器网络策略中，命中 `allowed_hosts` 的主机直接放行、不再做逐 IP 校验，存在 DNS 重绑定窗口（与 Java SDK 同构）；未命中白名单的主机仍逐地址校验。高敏环境请改用 `allowed_cidrs` 并配合网络层隔离。
 - 工具审批裁决按 call ID 关联，不绑定会话；`before` Hook 改写后的参数不再重复过权限检查。Hook 与审批回调是调用方受信代码，恶意的宿主代码不在 SDK 威胁模型内。

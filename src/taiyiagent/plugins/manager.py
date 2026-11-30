@@ -207,7 +207,10 @@ def _visible(
         metadata is None or not metadata.supports(definition.required_feature)
     ):
         return False
-    readonly_request = request_mode in {"ask", "plan"}
-    return not (readonly_request or permission_policy is PermissionPolicy.READONLY) or (
-        not PermissionPolicy.is_mutating(definition.name)
-    )
+    if request_mode in {"ask", "plan"}:
+        return not PermissionPolicy.is_mutating(definition.name)
+    if permission_policy is PermissionPolicy.READONLY:
+        # Catalog visibility mirrors the gate's fail-closed whitelist (proposal H1):
+        # unclassified tools must not be offered to the model under READONLY.
+        return PermissionPolicy.is_read_only(definition.name)
+    return True

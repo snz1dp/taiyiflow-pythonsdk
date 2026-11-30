@@ -323,6 +323,8 @@ def guard(command: str | None, analysis: AnalysisResult | None = None) -> str | 
     if message is None:
         message = _destructive_action_message(analysis, preview)
     if message is None:
+        message = _indirect_execution_message(analysis)
+    if message is None:
         message = _script_destructive_message(analysis, preview)
     if message is None:
         message = _windows_destructive_message(analysis, preview)
@@ -575,6 +577,100 @@ def _destructive_action_message(analysis: AnalysisResult, preview: str) -> str |
     return None
 
 
+_FIND_EXECUTABLES = frozenset({"find", "gfind"})
+_FIND_EXEC_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+# git -c/--config-env keys whose values are executed by git itself (proposal M2, D2-A).
+_GIT_INJECTION_KEYS = (
+    "alias.",
+    "core.pager",
+    "core.editor",
+    "core.sshcommand",
+    "core.fsmonitor",
+    "diff.external",
+    "credential.helper",
+)
+_GIT_FILTER_INJECTION = re.compile(r"^filter\..+\.(?:clean|smudge|process)(?:=.*)?$", re.ASCII)
+
+
+def _indirect_execution_message(analysis: AnalysisResult, depth: int = 0) -> str | None:
+    """Deny indirect execution payloads the argv[0] analysis cannot see (proposal M2, D2-A).
+
+    Conservative granularity: find -exec/-execdir/-ok/-okdir and -delete are denied
+    outright (predicate scope cannot be verified statically); git configuration injection
+    keys are denied, and `!`-prefixed alias bodies are additionally re-checked through the
+    existing guards with the dynamic-execution nesting budget.
+    """
+    for candidate in analysis.candidates:
+        base = candidate.executable_base
+        args = _lower_args(candidate)
+        if base in _FIND_EXECUTABLES:
+            if any(arg in _FIND_EXEC_FLAGS for arg in args):
+                return (
+                    "检测到 find 间接执行子命令（-exec/-execdir/-ok/-okdir），"
+                    "无法核实实际执行内容，当前为自动模式，拒绝执行。请切换到确认模式后再执行。"
+                )
+            if "-delete" in args:
+                return (
+                    "检测到 find -delete 批量删除，删除范围由谓词决定、无法静态核实，"
+                    "当前为自动模式，拒绝执行。请切换到确认模式后再执行。"
+                )
+        if base == "git":
+            message = _git_config_injection_message(candidate.args, depth)
+            if message is not None:
+                return message
+    return None
+
+
+def _git_config_injection_message(args: tuple[str, ...], depth: int) -> str | None:
+    for i, arg in enumerate(args):
+        value: str | None = None
+        if arg in ("-c", "--config-env") and i + 1 < len(args):
+            value = args[i + 1]
+        elif arg.startswith("-c") and len(arg) > 2 and not arg.startswith("--"):
+            value = arg[2:]
+        elif arg.startswith("--config-env="):
+            value = arg[len("--config-env=") :]
+        if value is None:
+            continue
+        key, sep, body = value.partition("=")
+        key_lower = key.strip().lower()
+        injectable = key_lower.startswith(_GIT_INJECTION_KEYS) or (
+            _GIT_FILTER_INJECTION.fullmatch(key_lower) is not None
+        )
+        if not injectable:
+            continue
+        if sep and body.lstrip().startswith("!") and depth < MAX_DYNAMIC_NESTING:
+            script = body.lstrip()[1:]
+            nested = analyze(script)
+            nested_preview = script.lower()
+            inner = _dangerous_message_for_nested(
+                nested, nested_preview
+            ) or _indirect_execution_message(nested, depth + 1)
+            if inner is not None:
+                return f"检测到 git 配置注入高危命令：{inner}"
+            if depth + 1 < MAX_DYNAMIC_NESTING:
+                deeper = _dynamic_execution_message(nested, depth + 1)
+                if deeper is not None:
+                    return f"检测到 git 配置注入高危命令：{deeper}"
+        return (
+            f"检测到 git 配置注入可执行键（{key.strip()}），当前为自动模式，拒绝执行。"
+            "请切换到确认模式后再执行。"
+        )
+    return None
+
+
+def _dangerous_message_for_nested(analysis: AnalysisResult, preview: str) -> str | None:
+    for candidate in analysis.candidates:
+        message = _dangerous_command_message(candidate)
+        if message is not None:
+            return message
+    return (
+        _destructive_action_message(analysis, preview)
+        or _reverse_shell_message(analysis, preview)
+        or _network_download_message(analysis)
+    )
+
+
 def _script_destructive_message(analysis: AnalysisResult, preview: str) -> str | None:
     if not (_candidate_bases(analysis) & SCRIPT_EXECUTABLES):
         return None
@@ -731,6 +827,9 @@ def _dynamic_execution_message(analysis: AnalysisResult, depth: int = 0) -> str 
         destructive = _destructive_action_message(nested, nested_preview)
         if destructive is not None:
             return f"检测到 {label}高危命令：{destructive}"
+        indirect = _indirect_execution_message(nested, depth)
+        if indirect is not None:
+            return f"检测到 {label}高危命令：{indirect}"
         reverse_shell = _reverse_shell_message(nested, nested_preview)
         if reverse_shell is not None:
             return f"检测到 {label}高危命令：{reverse_shell}"

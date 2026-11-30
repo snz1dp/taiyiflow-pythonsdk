@@ -202,3 +202,34 @@ async def test_agent_close_cleans_background_processes(tmp_path: Path) -> None:
     process = entry.process
     await plugin.aclose()
     assert process.returncode is not None
+
+
+# --- H1: catalog visibility mirrors the READONLY fail-closed whitelist ---
+
+
+def test_readonly_catalog_hides_unclassified_and_mutating_tools() -> None:
+    from taiyiagent import PermissionPolicy
+    from taiyiagent.plugins import PluginManager, ToolDefinition
+
+    manager = PluginManager()
+    for name in ("read_file", "search", "shell", "run_subtask", "c_srv_tool", "custom_tool"):
+        manager.register(
+            name,
+            lambda _context, call: None,
+            definition=ToolDefinition(name=name, description=name, input_schema={}),
+        )
+    visible = {
+        item["name"]
+        for item in manager.automatic_tools(None, None, None, PermissionPolicy.READONLY)
+    }
+    assert visible == {"read_file", "search"}
+    confirm_visible = {
+        item["name"] for item in manager.automatic_tools(None, None, None, PermissionPolicy.CONFIRM)
+    }
+    assert "custom_tool" in confirm_visible and "c_srv_tool" in confirm_visible
+    assert "run_subtask" in confirm_visible  # CONFIRM keeps blacklist semantics
+    ask_visible = {
+        item["name"] for item in manager.automatic_tools(None, "ask", None, PermissionPolicy.AUTO)
+    }
+    assert "run_subtask" not in ask_visible and "shell" not in ask_visible
+    assert "custom_tool" in ask_visible

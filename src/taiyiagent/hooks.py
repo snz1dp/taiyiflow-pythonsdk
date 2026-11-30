@@ -81,10 +81,18 @@ class PermissionPolicy(StrEnum):
     READONLY = "readonly"
 
     def decide(self, tool_call: ToolCall) -> PermissionDecision:
-        if self is PermissionPolicy.AUTO or not self.is_mutating(tool_call.name):
+        if self is PermissionPolicy.AUTO:
             return PermissionDecision.ALLOW
+        if self is PermissionPolicy.READONLY:
+            # Fail-closed whitelist (cross-SDK proposal H1, decision D1-A): tools outside
+            # READONLY_TOOLS (MCP, custom registrations, run_subtask) are denied.
+            return (
+                PermissionDecision.ALLOW
+                if self.is_read_only(tool_call.name)
+                else PermissionDecision.DENY
+            )
         return (
-            PermissionDecision.ASK if self is PermissionPolicy.CONFIRM else PermissionDecision.DENY
+            PermissionDecision.ASK if self.is_mutating(tool_call.name) else PermissionDecision.ALLOW
         )
 
     @classmethod
@@ -98,15 +106,30 @@ class PermissionPolicy(StrEnum):
 
     @staticmethod
     def is_mutating(tool_name: str) -> bool:
-        readonly_prefixes = {
-            "taiyiflow-in-chrome__": {"tabs_context", "read_text", "read_console"},
-            "taiyiflow-computer__": {"displays_context", "windows_context", "screenshot"},
-        }
-        for prefix, readonly in readonly_prefixes.items():
+        for prefix, readonly in _READONLY_PREFIXES.items():
             if tool_name.startswith(prefix):
                 return tool_name.removeprefix(prefix) not in readonly
         return tool_name in MUTATING_TOOLS
 
+    @staticmethod
+    def is_read_only(tool_name: str) -> bool:
+        """Whitelist classification for the READONLY policy (fail-closed).
+
+        Browser/computer tools reuse the existing prefix + read-only suffix whitelist;
+        built-in tools must appear in READONLY_TOOLS. Unknown names (MCP ``c_*`` tools,
+        custom registrations) are not read-only. ``is_mutating`` keeps its blacklist
+        semantics for CONFIRM and ask/plan request-mode filtering.
+        """
+        for prefix, readonly in _READONLY_PREFIXES.items():
+            if tool_name.startswith(prefix):
+                return tool_name.removeprefix(prefix) in readonly
+        return tool_name in READONLY_TOOLS
+
+
+_READONLY_PREFIXES = {
+    "taiyiflow-in-chrome__": {"tabs_context", "read_text", "read_console"},
+    "taiyiflow-computer__": {"displays_context", "windows_context", "screenshot"},
+}
 
 MUTATING_TOOLS = {
     "shell",
@@ -129,6 +152,34 @@ MUTATING_TOOLS = {
     "file_edit",
     "document_unstructured",
     "write_file",
+    "run_subtask",
 }
+
+# Read-only whitelist for the READONLY policy (cross-SDK proposal H1, decision D1-A).
+# Collected from the tools actually registered by the SDK plugins; desktop-only names
+# (terminal_capture/terminal_read/get_sso_token) are intentionally not included.
+READONLY_TOOLS = frozenset(
+    {
+        "read_file",
+        "glob_files",
+        "search_files",
+        "list_files",
+        "search",
+        "grep",
+        "task_list",
+        "task_output",
+        "process_list",
+        "process_output",
+        "ask_user",
+        "skill_list",
+        "skill_fetch",
+        "image_understanding",
+        "audio_understanding",
+        "video_understanding",
+        "schedule_list",
+        "schedule_runs",
+        "session_context",
+    }
+)
 
 StreamCallback = Callable[[str, StreamEvent], Awaitable[None] | None]

@@ -1,7 +1,13 @@
 """Fine-grained permission decision engine aligned with the Java SDK PermissionGate.
 
-Documented deviations from taiyiflow-electron security.js (inherited from Java):
-- no "unclassified → confirm" bucket; classification reuses PermissionPolicy.is_mutating;
+READONLY is fail-closed (cross-SDK proposal H1, decision D1-A): tools outside
+PermissionPolicy.READONLY_TOOLS are denied unless an explicit allow rule matches
+(decision D3-A: the whitelist DENY sits after rule matching so allow rules exempt).
+CONFIRM and ask/plan filtering keep the is_mutating blacklist semantics.
+
+Documented deviations from taiyiflow-electron security.js:
+- no "unclassified → confirm" bucket outside READONLY; CONFIRM classification reuses
+  PermissionPolicy.is_mutating (non-mutating → allow);
 - READONLY also denies mutating browser/computer tools (stricter than Electron);
 - the dangerous-command guard always applies (no sandbox-off networkDownload exemption);
 - skill_fetch review policy is not ported; skill supply has its own risk gating.
@@ -54,7 +60,10 @@ class PermissionGate(PermissionHook):
             return self._decide_browser(name, mutating, matched)
 
         effective = self._effective_policy(name)
-        if effective is PermissionPolicy.READONLY and mutating:
+        readonly_blocked = effective is PermissionPolicy.READONLY and not (
+            PermissionPolicy.is_read_only(name)
+        )
+        if readonly_blocked and mutating:
             return PermissionResult(PermissionDecision.DENY, f"只读模式禁止执行该工具 ({name})")
 
         if lower_name in {"file_edit", "write_file"}:
@@ -86,6 +95,14 @@ class PermissionGate(PermissionHook):
 
         if matched is PermissionRuleAction.ALLOW:
             return PermissionResult(PermissionDecision.ALLOW)
+
+        if readonly_blocked:
+            # H1/D3-A: unclassified tools are denied under READONLY after rule matching,
+            # so an explicit allow rule remains the escape hatch.
+            return PermissionResult(
+                PermissionDecision.DENY,
+                f"只读模式仅允许白名单内的只读工具 ({name})，可通过显式 allow 规则豁免",
+            )
 
         if effective is PermissionPolicy.AUTO:
             if analysis is not None:

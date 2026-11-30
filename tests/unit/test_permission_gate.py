@@ -654,3 +654,106 @@ async def test_worker_approval_hook_local_audit_receives_decision() -> None:
     assert result.decision is PermissionDecision.ALLOW
     assert result.reason == "approved by operator"
     assert recorded == [PermissionDecision.ALLOW]
+
+
+# --- H1: READONLY fail-closed whitelist (cross-SDK proposal, decisions D1-A / D3-A) ---
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["c_myserver_any_tool", "custom_write_tool", "run_subtask", "totally_unknown"],
+)
+def test_readonly_denies_unclassified_tools(name: str) -> None:
+    g = gate(PermissionPolicy.READONLY)
+    result = g.decide(call(name))
+    assert result.decision is PermissionDecision.DENY
+    assert result.reason is not None and "只读" in result.reason
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "read_file",
+        "glob_files",
+        "search_files",
+        "list_files",
+        "search",
+        "grep",
+        "task_list",
+        "task_output",
+        "process_list",
+        "process_output",
+        "ask_user",
+        "skill_list",
+        "skill_fetch",
+        "image_understanding",
+        "audio_understanding",
+        "video_understanding",
+        "schedule_list",
+        "schedule_runs",
+        "session_context",
+    ],
+)
+def test_readonly_allows_every_whitelisted_tool(name: str) -> None:
+    assert gate(PermissionPolicy.READONLY).decide(call(name)).decision is PermissionDecision.ALLOW
+
+
+def test_readonly_allow_rule_exempts_unclassified_tool() -> None:
+    g = gate(PermissionPolicy.READONLY, rule("allow", "c_myserver_any_tool"))
+    assert g.decide(call("c_myserver_any_tool")).decision is PermissionDecision.ALLOW
+    # other unclassified tools stay denied
+    assert g.decide(call("custom_write_tool")).decision is PermissionDecision.DENY
+
+
+def test_readonly_deny_and_ask_rules_still_win_for_whitelisted_tools() -> None:
+    denied = gate(PermissionPolicy.READONLY, rule("deny", "read_file"))
+    assert denied.decide(call("read_file")).decision is PermissionDecision.DENY
+    asking = gate(PermissionPolicy.READONLY, rule("ask", "read_file"))
+    assert asking.decide(call("read_file")).decision is PermissionDecision.ASK
+
+
+def test_confirm_and_auto_keep_blacklist_semantics_for_unclassified_tools() -> None:
+    assert (
+        gate(PermissionPolicy.CONFIRM).decide(call("custom_write_tool")).decision
+        is PermissionDecision.ALLOW
+    )
+    assert (
+        gate(PermissionPolicy.AUTO).decide(call("custom_write_tool")).decision
+        is PermissionDecision.ALLOW
+    )
+    # run_subtask joined MUTATING_TOOLS: CONFIRM now asks
+    assert (
+        gate(PermissionPolicy.CONFIRM).decide(call("run_subtask")).decision
+        is PermissionDecision.ASK
+    )
+
+
+def test_readonly_category_override_still_relaxes_whitelisted_denials() -> None:
+    g = gate(
+        PermissionPolicy.READONLY, category_policies={ToolCategory.SHELL: PermissionPolicy.AUTO}
+    )
+    assert g.decide(call("shell", "ls")).decision is PermissionDecision.ALLOW
+    assert g.decide(call("custom_write_tool")).decision is PermissionDecision.DENY
+
+
+def test_plain_readonly_policy_decide_is_fail_closed() -> None:
+    assert PermissionPolicy.READONLY.decide(call("c_myserver_any_tool")) is PermissionDecision.DENY
+    assert PermissionPolicy.READONLY.decide(call("run_subtask")) is PermissionDecision.DENY
+    assert PermissionPolicy.READONLY.decide(call("read_file")) is PermissionDecision.ALLOW
+
+
+def test_auto_guard_denies_indirect_execution_end_to_end() -> None:
+    g = gate(PermissionPolicy.AUTO)
+    for command in (
+        "find . -name '*.py' -exec rm -rf / {} +",
+        "find / -delete",
+        "git -c alias.x='!rm -rf /' x",
+    ):
+        result = g.decide(call("shell", command))
+        assert result.decision is PermissionDecision.DENY, command
+        assert result.reason
+    assert g.decide(call("shell", "find . -name '*.py'")).decision is PermissionDecision.ALLOW
+    assert (
+        g.decide(call("shell", "git -c color.ui=always status")).decision
+        is PermissionDecision.ALLOW
+    )

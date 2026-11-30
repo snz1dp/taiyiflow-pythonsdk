@@ -67,13 +67,17 @@ agent.on_tool(ToolHook())
 
 ## 权限策略
 
-| 策略 | 只读工具 | 写操作 |
-|------|----------|--------|
-| `READONLY` | 放行 | 拒绝 |
-| `CONFIRM` | 放行 | ASK，等待裁决 |
-| `AUTO` | 放行 | 放行 |
+| 策略 | 只读白名单内工具 | 写操作（黑名单） | 名单外未分类工具 |
+|------|------------------|------------------|------------------|
+| `READONLY` | 放行 | 拒绝 | **拒绝**（fail-closed） |
+| `CONFIRM` | 放行 | ASK，等待裁决 | 放行 |
+| `AUTO` | 放行 | 放行（过高危守卫） | 放行（过高危守卫） |
 
-默认是 `CONFIRM`。写工具包括 Shell、写文件、文件编辑、技能管理与浏览器变更操作等；浏览器读取工具按只读处理。
+默认是 `CONFIRM`。写工具包括 Shell、写文件、文件编辑、技能管理、`run_subtask` 与浏览器变更操作等；浏览器读取工具按只读处理。
+
+`READONLY` 为只读白名单制（跨 SDK 提案 H1）：白名单收录 SDK 实际注册的只读工具（`read_file`、`glob_files`、`search_files`、`list_files`、`search`、`grep`、`task_list`、`task_output`、`process_list`、`process_output`、`ask_user`、`skill_list`、`skill_fetch`、`image_understanding`、`audio_understanding`、`video_understanding`、`schedule_list`、`schedule_runs`、`session_context`）与浏览器/桌面只读后缀工具；MCP 工具（`c_*`）、自定义注册工具与其他未知名称一律拒绝，工具目录同步隐藏。
+
+**迁移提示（破坏性收紧）**：此前依赖「`READONLY` + MCP/自定义工具放行」的部署，升级后这些调用会被拒绝。逃生通道：为该工具配置显式 `allow` 规则（`PermissionRule(PermissionRuleAction.ALLOW, tool_name="c_server_tool")`，白名单拒绝判定位于规则匹配之后），或提供自定义 `PermissionHook`；也可按类别用 `category_policies` 放宽。`CONFIRM` 的 ASK 范围与 ask/plan 请求模式过滤维持写操作黑名单语义，不受影响。
 
 ### 细粒度权限设置
 
@@ -110,9 +114,9 @@ agent = TaiyiAgent(
 | `browser_permission_mode` | `ASK` | 浏览器工具：`ask`、`follow_a_plan`、`skip_all_permission_checks` |
 | `category_policies` | 空 | 按工具类别（`shell`/`file`/`browser`/`skill`/`schedule`）覆盖基础档位 |
 
-决策顺序：浏览器分支 → READONLY 拒写 → 写确认（deny 规则 → direct 放行 → ask）→ 显式 deny/ask 规则 → 不可解析命令 → 显式 allow 规则 → AUTO 高危守卫 → 非写操作放行 → ASK。显式 deny/ask 规则先于 AUTO 豁免；规则命中 deny 时其 reason 作为工具错误文本回传模型。
+决策顺序：浏览器分支 → READONLY 拒写（黑名单内写工具）→ 写确认（deny 规则 → direct 放行 → ask）→ 显式 deny/ask 规则 → 不可解析命令 → 显式 allow 规则 → READONLY 白名单外拒绝 → AUTO 高危守卫 → 非写操作放行 → ASK。显式 deny/ask 规则先于 AUTO 豁免；显式 allow 规则先于 READONLY 白名单拒绝（豁免通道）；规则命中 deny 时其 reason 作为工具错误文本回传模型。
 
-AUTO 档的 Shell 命令经过静态分析与高危命令守卫（shutdown/reboot/sudo/dd 写设备文件/rm 系统目录/fork bomb/反向 shell 等，含六类绕过加固，刻意严于 Electron）。静态不可解析的命令（未闭合引号、命令替换、变量展开、超尺寸等）在 AUTO 档仍过守卫，其余档位 ASK 并附原因。
+AUTO 档的 Shell 命令经过静态分析与高危命令守卫（shutdown/reboot/sudo/dd 写设备文件/rm 系统目录/fork bomb/反向 shell 等，含六类绕过加固，刻意严于 Electron）。间接执行载荷同样拦截（跨 SDK 提案 M2）：`find -exec/-execdir/-ok/-okdir` 与 `find -delete` 一律拒绝（保守粒度）；`git -c`/`--config-env` 注入可执行配置键（`alias.*`、`core.pager/editor/sshCommand/fsmonitor`、`diff.external`、`filter.*.clean/smudge/process`、`credential.helper`）拒绝，`!` 前缀 alias 定义体另按现有守卫递归复查。良性用法（`find . -name '*.py'`、`git -c color.ui=always status`）不受影响；确需被拦形式时切换到 `CONFIRM` 或配置显式 allow 规则。静态不可解析的命令（未闭合引号、命令替换、变量展开、超尺寸等）在 AUTO 档仍过守卫，其余档位 ASK 并附原因。
 
 设置不可变：规则只能在配置层修改，技能正文与模型参数不能反向修改权限设置。工作目录限制不是操作系统沙盒，SDK 不伪装沙盒隔离。
 
