@@ -219,6 +219,7 @@ class AgentSession:
         self._active_resume_entry: OutboxEntry | None = None
         self._active_resume_persisted = False
         self._terminal_stream_error: Exception | None = None
+        self._suspension_observed = False
         self._tool_cancellation = _ToolCancellation()
         self._resume_lease: tuple[str, str] | None = None
         self._concurrency_pending = False
@@ -272,7 +273,10 @@ class AgentSession:
         request.relation_sessions = normalize_relation_sessions(request.relation_sessions)
         self._apply_identity(request)
         request.execution_mode = "start"
-        request.message_id = request.message_id or str(uuid.uuid4())
+        # Fresh run: no upstream message exists, so message_id must stay unset
+        # unless the caller explicitly references an existing platform message
+        # (backend resolve_origin_input_message rejects unknown ids with 500).
+        # Mirrors Java AgentSessionImpl.prepareNewStart -> setMessageId(null).
         request.subscription_id = request.subscription_id or str(uuid.uuid4())
         self._context.begin(request)
         self._reset_execution_tracking()
@@ -401,7 +405,7 @@ class AgentSession:
         return self._start_from_template(input_value)
 
     async def repeat(self) -> SessionStream:
-        if self._state is SessionState.PAUSED:
+        if self._state in {SessionState.PAUSED, SessionState.SUSPENDED}:
             await self.cancel()
         self._require_restart_state(
             {
@@ -460,6 +464,7 @@ class AgentSession:
             SessionState.TOOL_CALLING,
             SessionState.PAUSING,
             SessionState.PAUSED,
+            SessionState.SUSPENDED,
             SessionState.RESUMING,
             SessionState.DISCONNECTED,
             SessionState.RESTARTING,
@@ -506,7 +511,7 @@ class AgentSession:
             client_skill_packages=deepcopy(self._context.client_skill_packages),
             run_id=str(uuid.uuid4()),
             execution_mode="start",
-            message_id=str(uuid.uuid4()),
+            # Fresh run (retry/repeat): message_id stays unset, see chat().
             subscription_id=str(uuid.uuid4()),
         )
         request.input_files = list(self._context.last_input_files)
@@ -537,6 +542,7 @@ class AgentSession:
         self._events = SessionEventQueue(self._agent.event_queue_size)
         self._terminal_notified = False
         self._terminal_stream_error = None
+        self._suspension_observed = False
         self._otel_chat_span = None
         otel = self._agent._otel
         if otel is not None:
@@ -572,12 +578,14 @@ class AgentSession:
         self._automatic_recovery_safe = True
         self._active_resume_entry = None
         self._active_resume_persisted = False
+        self._suspension_observed = False
 
     def _require_recoverable_state(self) -> SessionState:
         if self._closed:
             raise SessionClosedError("Session has been closed")
         if self._state not in {
             SessionState.PAUSED,
+            SessionState.SUSPENDED,
             SessionState.DISCONNECTED,
             SessionState.ERROR,
         }:
@@ -590,6 +598,7 @@ class AgentSession:
         if self._state not in {
             SessionState.IDLE,
             SessionState.PAUSED,
+            SessionState.SUSPENDED,
             SessionState.DISCONNECTED,
             SessionState.ERROR,
         }:
@@ -648,6 +657,27 @@ class AgentSession:
                                 self._acknowledge_resume_submission()
                                 self._context.update(event)
                                 await self._notify_stream_event(event)
+                                if event.is_user_pause_checkpoint and self._state not in {
+                                    SessionState.PAUSING,
+                                    SessionState.PAUSED,
+                                    SessionState.CANCELLED,
+                                    SessionState.INTERRUPTED,
+                                }:
+                                    # Java fc769db parity: the server marks unfinished
+                                    # calls cancelled at the pause checkpoint and ends
+                                    # the stream with close {run_finished:true}; without
+                                    # this branch the run would be misread as DONE.
+                                    self._tool_cancellation.cancel()
+                                    await self._events.put_event(event)
+                                    await self._finish(
+                                        SessionState.PAUSED, "Execution requires user resume"
+                                    )
+                                    return
+                                if event.is_tool_suspend_checkpoint or event.is_agent_loop_waiting:
+                                    # Waiting checkpoint: results arrive externally and
+                                    # the platform drives resume (resume_requested). The
+                                    # trailing close must not terminate the run as DONE.
+                                    self._suspension_observed = True
                                 server_closed = server_closed or event.is_close
                                 if event.is_error:
                                     if event.error_type == "license_expired":
@@ -678,7 +708,13 @@ class AgentSession:
                         await self._fail(self._terminal_stream_error)
                         return
                     if server_closed:
-                        await self._finish(SessionState.DONE, "Execution completed")
+                        if self._suspension_observed:
+                            await self._finish(
+                                SessionState.SUSPENDED,
+                                "Execution is waiting for external tool results",
+                            )
+                        else:
+                            await self._finish(SessionState.DONE, "Execution completed")
                         return
                     request = await self._disconnected(
                         stream, "Stream ended before the server close event"
@@ -776,6 +812,16 @@ class AgentSession:
                         self._release_resume_lease()
                         raise
                 run_status = self._text(session, "run_status") if session else None
+                if run_status == "waiting" or (
+                    checkpoint is not None and checkpoint.status == "waiting"
+                ):
+                    # Phase 17.4: waiting is not execution loss and never a safe
+                    # start; external backfill drives resume via resume_requested.
+                    await self._finish(
+                        SessionState.SUSPENDED,
+                        "Execution is waiting for external tool results",
+                    )
+                    raise _RecoveryFinished
                 if (
                     self._context.run_id is None
                     and session is not None
@@ -937,10 +983,17 @@ class AgentSession:
             raise RecoveryError("Checkpoint belongs to another session")
         if self._context.run_id and checkpoint.run_id != self._context.run_id:
             raise RecoveryError("Checkpoint belongs to another run")
+        if checkpoint.status == "waiting":
+            # Waiting checkpoints are not lease-resumable; the platform drives
+            # resume once external tool results are complete (Phase 17.4).
+            raise RecoveryError("Checkpoint is waiting for external tool results")
 
     @staticmethod
     def _usable_checkpoint(checkpoint: ResumableCheckpoint | None) -> bool:
-        return checkpoint is not None and checkpoint.status in {"ready", "paused", "waiting"}
+        # The platform's /run/checkpoints/resumable only returns paused/ready;
+        # a waiting checkpoint is never lease-resumable (Phase 17.4). Results
+        # arrive externally and the platform drives resume via resume_requested.
+        return checkpoint is not None and checkpoint.status in {"ready", "paused"}
 
     def _original_run_active(self, session: dict[str, Any] | None) -> bool:
         if session is None or self._context.run_id is None:
@@ -1039,7 +1092,7 @@ class AgentSession:
         self._terminal_notified = True
         self._state = state
         self._end_otel_chat()
-        if state is not SessionState.PAUSED:
+        if state not in {SessionState.PAUSED, SessionState.SUSPENDED}:
             await self._notify_finish()
         await self._notify_stream_close(reason)
         self._agent.sessions.remove(self)

@@ -101,7 +101,9 @@ async def test_session_streams_events_and_orders_hooks(
     assert requests[0].execution_mode == "start"
     assert requests[0].input_files == ["file.txt"]
     assert requests[0].client_id == agent.client_id
-    assert requests[0].message_id
+    # Fresh run must not fabricate message_id (backend resolves it as an
+    # upstream message reference; unknown ids fail with 500). Java parity.
+    assert requests[0].message_id is None
     assert requests[0].subscription_id
     assert stream_hook.calls == [
         "event:message",

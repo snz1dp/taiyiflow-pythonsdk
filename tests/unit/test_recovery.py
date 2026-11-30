@@ -265,7 +265,7 @@ async def test_auto_reconnect_prefers_checkpoint_and_honors_user_resume(
     respx.get("https://example.test/api/v1/run/checkpoints/resumable").mock(
         return_value=httpx.Response(
             200,
-            json=[checkpoint("waiting", waiting_call_ids=["call-1"]).model_dump(mode="json")],
+            json=[checkpoint("ready", waiting_call_ids=["call-1"]).model_dump(mode="json")],
         )
     )
     assert [item.event async for item in first] == ["message", "close"]
@@ -320,7 +320,9 @@ async def test_confirmed_execution_loss_safely_starts_new_run(
     assert restart.execution_mode == "start"
     assert restart.input_value == "hello"
     assert restart.run_id not in {None, "run-1"}
-    assert restart.message_id != requests[0].message_id
+    # Fresh runs never fabricate message_id (upstream-message reference only).
+    assert restart.message_id is None
+    assert requests[0].message_id is None
     assert restart.subscription_id != requests[0].subscription_id
     await agent.aclose()
 
@@ -446,7 +448,7 @@ async def test_unacknowledged_tool_result_is_submitted_with_resume_without_reexe
     await wait_for_pending_outbox(agent)
     await session.pause()
 
-    resumed = await session.resume(checkpoint("waiting", waiting_call_ids=["call-1"]))
+    resumed = await session.resume(checkpoint("ready", waiting_call_ids=["call-1"]))
     assert [item.event async for item in resumed] == ["close"]
     resume = requests[1]
     assert resume.execution_mode == "resume"

@@ -72,7 +72,8 @@ async def initial_hold(request: ChatRequest) -> AsyncIterator[StreamEvent]:
     await asyncio.Event().wait()
 
 
-def checkpoint(status: str = "waiting", **overrides: object) -> ResumableCheckpoint:
+def checkpoint(status: str = "ready", **overrides: object) -> ResumableCheckpoint:
+    # /run/checkpoints/resumable 只返回 paused/ready（Phase 17.4）。
     values: dict[str, object] = {
         "id": "checkpoint-1",
         "flow_id": "flow-1",
