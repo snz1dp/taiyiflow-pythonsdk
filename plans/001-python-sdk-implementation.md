@@ -1,6 +1,6 @@
 # TaiyiFlow Python SDK 实施计划
 
-> 状态：待联调（Phase 0–12 离线实现与验证完成：Phase 11 全部批次 11.1–11.5 与 Phase 12 license 适配已于 2026-11-22 完成离线实施；真实环境验收继续待使用方执行。工程化缺口修复 Phase 13（13.1–13.5）与 Phase 14（14.1–14.4）已于 2026-11-24 完成离线实施与本地验证；真实环境验收继续待使用方执行。Phase 15（15.1 测试基础设施、15.2 文档补齐、15.3 可观测性、15.4 性能基准、15.5 长期运行测试）已于 2026-11-29 全部完成离线实施与本地验证；Phase 16（16.1–16.6）已于 2026-11-29 全部完成离线实施与本地验证：16.1 Windows 文档标注随 15.2 交付，16.2 Notebook 示例、16.3 同步用法、16.4 协议版本说明、16.5 版本策略为文档与示例交付，16.6 OpenTelemetry 含代码与测试）  
+> 状态：待联调（Phase 0–12 离线实现与验证完成：Phase 11 全部批次 11.1–11.5 与 Phase 12 license 适配已于 2026-11-22 完成离线实施；真实环境验收继续待使用方执行。工程化缺口修复 Phase 13（13.1–13.5）与 Phase 14（14.1–14.4）已于 2026-11-24 完成离线实施与本地验证；真实环境验收继续待使用方执行。Phase 15（15.1 测试基础设施、15.2 文档补齐、15.3 可观测性、15.4 性能基准、15.5 长期运行测试）已于 2026-11-29 全部完成离线实施与本地验证；Phase 16（16.1–16.6）已于 2026-11-29 全部完成离线实施与本地验证：16.1 Windows 文档标注随 15.2 交付，16.2 Notebook 示例、16.3 同步用法、16.4 协议版本说明、16.5 版本策略为文档与示例交付，16.6 OpenTelemetry 含代码与测试；Phase 17（工具挂起 SUSPEND 与检查点终态对齐，17.1–17.5）已于 2026-11-29 登记并确认范围（Q14=A 全量 / Q15=A 并入 fc769db 同源修复 / Q16=B 外部入口仅文档），2026-11-30 全部完成离线实施与本地验证（931 passed，Ruff/Mypy 全绿；真实平台挂起-回填-恢复闭环待使用方按 7.2 #15 联调））  
 > 制定日期：2026-11-13（2026-11-21 新增 Phase 11–12 规划；2026-11-24 并入工程化缺口修复 Phase 13–16；同日完成 Phase 13–14 离线实施）  
 > 参考实现：`../taiyiflow-javasdk`，Phase 11 对齐目标 `9f2ebf35a6c1ac822d06975ffe917701ae1eb71b`（AH–AL）；Phase 10 基线 `1a3fcfa5423649fe22e1f1210ddd321a5f3914ba`；此前基线 `cb9b303a6fadaa4d8869d773931b5242831c37f8`  
 > 协议权威：`../taiyiflow-dev` 后端实现；Java SDK 用于功能与行为对照；Electron 用于语义仲裁  
@@ -609,6 +609,12 @@ class WorkerHook:
   - 文档：SECURITY.md 保护清单更新（lstat、指令目录、凭证权限告警、脱敏新覆盖面），边界声明由 4 条扩为 12 条（M1/M2/M5/M6/L2/L3/L4/L6/AAD/文本 handler/SSO query 约束逐项登记，H1/M2 标注跨 SDK 提案）；docs/api.md（148 项 + RedactingFormatter 行）、observability.md（RedactingFormatter 用法）、migration-from-java/troubleshooting/deployment 的脱敏范围描述同步；CHANGELOG [Unreleased] 补修复与新增条目。
   - 测试：新增 `tests/unit/test_security_hardening.py` 36 用例（redact 参数化 16 + 结构保留 3 + 换牌异常链 4 + RedactingFormatter 3 + 指令目录 5 + 凭证权限 3 + list_files lstat 1 + 导出边界 1）。
   - 验证：全量 836 passed / 47 deselected（40 integration + 7 slow），Ruff check 全绿、`ruff format --check` 197 文件通过、Mypy strict 75 个源码文件通过。跨 SDK 提案（H1 READONLY 白名单化、M2 守卫补 find/git alias 类）已于 2026-11-29 提交 Java 仓（提交 `377dfac`，`.github/prompts/proposal-taiyiflowJavaSdk-cross-sdk-security-alignment.prompt.md`，含 Java fc769db 基线离线探针复测证据），待 Java 侧决策 D1/D2/D3 后按 P4 模式跟随实施。
+- H1/M2 跟随实施（2026-11-29，D1/D2/D3 按推荐 A/A/A 定案后按 P4 模式先行落地；Java 侧代码实施待其仓库落地后核对语义一致性）：
+  - H1（D1-A/D3-A）：`hooks.py` 新增 `READONLY_TOOLS` 白名单（19 项，按 SDK 实际注册只读工具收编，桌面专有 terminal_capture/terminal_read/get_sso_token 不引入）与 `PermissionPolicy.is_read_only()`（浏览器/桌面前缀沿用只读后缀白名单）；`PermissionPolicy.decide()` READONLY 分支改 fail-closed；`MUTATING_TOOLS` 补 `run_subtask`（CONFIRM ASK、ask/plan 禁用，均收紧）；`security/gate.py` READONLY 白名单 DENY 置于显式 allow 规则匹配之后（allow 可豁免），黑名单内写工具维持原「只读模式禁止执行该工具」消息与位置；`plugins/manager.py _visible` READONLY 目录过滤同步 `is_read_only`，ask/plan 过滤维持 `is_mutating`；gate 类注释偏差清单改写。CONFIRM 未分类放行语义不变（不移植 Electron confirm 桶）。
+  - M2（D2-A 保守粒度）：`command_guard.py` 新增 `_indirect_execution_message`（插入 destructive 之后）：`find`/`gfind` 含 `-exec/-execdir/-ok/-okdir` 或 `-delete` 一律 DENY；`git -c`/`-c<value>`/`--config-env[=]` 注入键（`alias.*`、`core.pager/editor/sshCommand/fsmonitor`、`diff.external`、`filter.*.clean/smudge/process`、`credential.helper`）DENY，`!` 前缀 alias 体按现有守卫递归复查（复用 MAX_DYNAMIC_NESTING 预算）；`_dynamic_execution_message`（eval/env -S）嵌套检查联动接入间接执行判定。不扩解析器。
+  - 测试：`test_permission_gate.py` +8（未分类 DENY 参数化 4、白名单 19 项逐一 ALLOW、allow 豁免、deny/ask 规则仍优先、CONFIRM/AUTO 黑名单回归、类别覆盖、AUTO 端到端间接执行）、`test_command_guard.py` +22（deny 矩阵 17 载荷含 -execdir/-ok/--config-env/大小写/gfind 变体、良性反例 5、消息断言、alias 递归、eval 嵌套）、`test_plugins.py` +1（目录可见性三档对照）。
+  - 文档：SECURITY.md H1/M2 边界声明撤销并移入保护清单（黑名单边界改写为 CONFIRM 未分类语义）；docs/hooks.md 策略表加未分类列 + 白名单清单 + 迁移提示 + 决策顺序更新；docs/plugins.md Shell 段补间接执行拦截；CHANGELOG [Unreleased] 新增「变更（破坏性收紧）」节（READONLY 白名单化迁移指引 + run_subtask 入黑名单）与 M2 修复条目。
+  - 验证：全量 892 passed / 47 deselected（40 integration + 7 slow），Ruff check/format 全绿（197 文件）、Mypy strict 75 源码文件通过。破坏性收紧随下一个 minor 发布（0.x 阶段口径见 docs/versioning.md）。
 - 退出条件：上述文件与 CI 步骤就位，审计结论记入本文档；Q13 范围内四项加固完成离线实施与验证。预估 1–2 天（审计）+ 2–3 天（Q13 加固）。
 
 #### 14.4 工程化（决策 Q8，整体 P1）
@@ -740,6 +746,52 @@ class WorkerHook:
   - `worker.task` 覆盖 DigitalWorker 的 reserved 执行路径（`TaskExecutor.execute`，含 detached 子任务）；primary 路径不经 TaskExecutor，文档标注该边界。`setup(worker=...)` 布线 `worker._executor`；worker 内部 `_new_agent` 创建的会话 agent 不自动继承 otel（文档标注）。
   - 文档：docs/observability.md（OTel 集成、span/metric 清单、Jaeger/OTLP 接入示意、边界）；测试 `tests/unit/test_otel.py`（InMemorySpanExporter/MetricReader，覆盖五类 span、四个 metric、未安装报错路径、aclose 幂等、异常与取消、核心导入不依赖 otel）。
 
+### Phase 17 — 工具挂起（SUSPEND）与检查点终态对齐
+
+- 状态：部分联调通过（2026-11-30，17.1–17.5 全部完成离线实施与本地验证；同日真实平台闭环已验证：网关 JWT+结果令牌外部回填 12/12 PASS、Python 登录态标准脚本 `test_tool_suspend.py` 2/2 PASSED，详见第 7.2 节 #15；服务账号分支（x-app-id→Dashserv）待网关环境联调）。协议权威为后端 `../taiyiflow-dev` `b4aefdb596`（工具挂起结果回填与恢复，`01722c4093` 起含五轮审查修复；设计文档 `doc/backend/design/工具挂起结果回填与恢复实施计划.md` 与 `doc/backend/api/工具挂起结果回填与外部回调.md`）。Java SDK 主体尚无 SUSPEND 实现（仅 `fc769db` 修复用户暂停检查点识别），本阶段按后端权威独立补齐（同 Phase 12 模式），Java 落地后核对语义一致性。
+- 实施记录（2026-11-30）：
+  - 17.1：`ToolSuspendPayload`（extra=forbid，wire 仅 result/response/deadline，deadline ISO 8601 校验）、`ToolSuspendAck`、`ToolResult.suspended(...)` 工厂与 `is_suspend`；`ToolResult.success` 改 `bool | None`（破坏性，CHANGELOG 迁移指引已登记）；reporter 挂起载荷与 ack 解析、`tool_call_success_required`/`invalid_suspend_payload`/`invalid_approval_rule` 400 类不重试；result_token 走统一脱敏链。
+  - 17.2：`SessionState.SUSPENDED` 新终态；`_produce` 按 `pause_reason` 三态区分（tool_suspend→SUSPENDED、user→PAUSED 跟随 Java fc769db、network→既有恢复路径），close 不再无条件判完成；`agent_loop_waiting` 消息处理；`StreamEvent.tool_call_status`（脱敏 suspend_metadata + approval_tally 前向兼容）；`is_tool_suspend_checkpoint`/`is_agent_loop_waiting`/`checkpoint_pause_reason` 事件属性。
+  - 17.3：`transport/suspended.py` `SuspendedToolCallClient`（submit_results/list_waiting/get/decide，submission_id≤64、call_id/correlation_id 二选一、limit 1–200、驳回 comment 必填≤2000）；模型 `SuspendedToolResultItem`/`SuspendedToolResultSubmitResult`/`ApprovalTally`/`WaitingToolCall`/`ToolDecisionResult`；`agent.suspended_tools` 门面；外部入口按 Q16=B 仅 docs/protocol.md 协议说明。
+  - 17.4：waiting run 状态不视为执行丢失、不触发安全 start（`_validate_checkpoint` 拒绝 waiting 租约恢复、`_usable_checkpoint` 只认 ready/paused，与后端 resumable 返回集一致）；`ResumableCheckpoint` 增 `pause_reason`/`resume_stage`/`requires_user_resume`；挂起 ack 不入 Outbox；既有 test_recovery/test_resume_loop 的 waiting 样例按后端返回集语义修正为 ready。
+  - 17.5：Worker `_ADOPTABLE_STATES` 纳入 SUSPENDED（resume_requested reason=tool_results_ready 推送可采纳）；docs/protocol.md「工具挂起（SUSPEND）协议」节（含外部回填 x-app-id/X-Taiyi-Result-Token 说明）、docs/plugins.md「挂起工具（SUSPEND）」用法与示例（环境变量读取 result_token、不打印）；CHANGELOG 登记；联调脚本 `tests/integration/test_tool_suspend.py`（2 用例）与第 7.2 节 #15 行。
+  - 验证：新增契约/单测 39 个（test_suspend_protocol 13 + test_suspended_client 15 + test_suspend_session 11）全通过；全量 `pytest -m 'not integration and not slow'` 931 passed / 47 deselected；Ruff check/format 全绿；Mypy strict 76 源码文件通过；integration 收集 42 项（含新增 2 项）默认跳过不触网。
+- 范围决策（2026-11-29 用户确认）：Q14=A 全量对齐（17.1–17.5）；Q15=A Java `fc769db` 用户暂停检查点识别同源缺口并入 17.2；Q16=B 外部系统回填入口（`/external/agent-loop/tool-results`，x-app-id / X-Taiyi-Result-Token）不封装 SDK 客户端方法，仅在文档给出协议说明。
+
+#### 17.1 挂起生产者：协议模型与回报链
+
+- `ToolSuspendPayload` 模型（wire 字段 `result`/`response`/`deadline`，`result` 内 `correlation_id`≤128 缺省 uuid、`result_token`、`approvers`≤64、`approval` 规则 any/all/quorum、`notify`）；出站校验对齐后端 extra=forbid 与 1MB 上限；`result_token` 只出现在回报载荷，不落日志/事件/Outbox 明文（沿用脱敏链）。
+- `ToolResult` 增加挂起构造（`ToolResult.suspend(...)` 或等价工厂，success 可省略）；reporter 载荷携带 `suspend`；ack 解析 `suspend:{correlation_id,deadline,notify,todo_url?}`；新错误码 `tool_call_success_required`/`invalid_suspend_payload`/`invalid_approval_rule` 进结构化错误层与死信分类（400 不重试）。
+- 非流式请求 SUSPEND 后端一律降级 error：SDK 文档标注该边界，不做本地降级。
+- 验证：fixture 对照后端 schema 逐字段；重复挂起幂等 ack；敏感字段脱敏测试。
+
+#### 17.2 会话状态机：检查点终态三态区分（含 Java fc769db 同源修复）
+
+- `session._produce` 现状只按 close 判 DONE，不识别 `agent_loop_checkpoint_created`（Java `fc769db` 已修的同源缺口）。本批按 `pause_reason` 三态区分：`tool_suspend` → 新挂起态（SUSPENDED，含 checkpoint_id/correlation 元数据）；`user` → PAUSED（跟随 Java fc769db 语义）；`network` → 既有恢复路径。close 事件不再无条件判完成。
+- 处理 `agent_loop_waiting` 消息（resume 后结果未齐再次挂起等待）；`tool_call_status` 事件携带的脱敏 `suspend_metadata` 与 `approval_tally` 进事件模型（前向兼容）。
+- `requires_user_resume=false` 的 waiting 检查点不进入用户可见「可恢复」语义；SDK 不对其发起 checkpoint resume。
+- 验证：假 WS 服务回放 checkpoint_created + close 序列，断言三态与事件流终止语义；对照 Java fc769db 测试场景移植。
+
+#### 17.3 回填 / 查询 / 投票 REST 客户端
+
+- `POST /run/sessions/{sid}/tool-results`（登录态回填，success/error 终态、幂等）；`GET /run/tool-calls/waiting`（limit≤200 分页）；`GET /run/tool-calls/{run_id}/{call_id}`（含 suspend_metadata 与 tally）；`POST /run/tool-calls/{run_id}/{call_id}/decisions`（approve/reject，驳回 comment 必填≤2000，同人同决定幂等、改投 409）。
+- 模型：`WaitingToolCall`、`ToolCallDetail`、`ApprovalTally`、`ToolDecisionResult`；错误码层对齐（404/409/400 结构化 code）。
+- 外部入口按 Q16=B 仅文档说明（docs/protocol.md 增补），不新增客户端方法。
+- 验证：respx 对照后端路由/schema；幂等与 409 分支；comment 校验。
+
+#### 17.4 恢复对账对齐
+
+- reconciler 识别 `waiting` run 状态：不视为执行丢失、不触发安全 start；`tool_results_ready` 的 `resume_requested`（既有协同通道）驱动 attach。
+- checkpoint adapter：`/run/checkpoints/resumable` 只回 paused/ready（waiting 不在返回集），SDK 侧不得对 waiting 检查点发起租约恢复；`pause_reason`/`resume_stage`/`requires_user_resume` 字段进 checkpoint 模型。
+- Outbox 边界：挂起 ack 属瞬态确认，不入 Outbox 重放；deadline 到期由后端 worker 按失败回填，SDK 不做本地超时重报。
+- 验证：对账状态机测试补 waiting 分支；损坏/未知状态 fail-closed 回归。
+
+#### 17.5 Worker / 协同收尾与文档
+
+- Worker 侧复用既有 `resume_requested`（reason=tool_results_ready）与 `notification.deliver`（category=tool_approval / tool_approval_resolved）通道，核对默认任务路由在挂起恢复下的串行语义；不新增主备/选举抽象。
+- 文档：docs/protocol.md 挂起协议节（含外部回填协议说明）、docs/tools.md 挂起工具用法、示例（环境变量配置、不打印 result_token）；CHANGELOG 登记；联调脚本与记录表增挂起场景（标记待联调）。
+- 验证：受影响测试 + 全量门禁（pytest / ruff / mypy）；真实平台挂起-回填-恢复闭环属使用方联调范围。
+
 ## 6. 里程碑与优先级
 
 | 里程碑 | 包含阶段 | 可交付能力 |
@@ -753,6 +805,7 @@ class WorkerHook:
 | M7 可部署 | 14 | Worker 容器化与健康检查、CI/CD、安全合规基线、发布脚本与工程文件 |
 | M8 可维护 | 15 | fixtures 与鲁棒性测试、覆盖率 85% 以上、文档四件、日志与事件回调、基准与长期运行 |
 | M9 可扩展 | 16 | Windows 实验性标注、Notebook、同步用法说明、版本策略、OTel |
+| M10 挂起对齐 | 17 | SUSPEND 生产者、检查点终态三态、回填/查询/投票客户端、waiting 对账、Worker/文档收尾 |
 
 实施顺序默认 M1 → M2 → M3 → M4；M5 在既有离线实现之上按 11.1→11.5→12 增量推进，每批独立验收。M6–M9 对应工程化缺口修复：13.1–13.3 先行，14 可与 13.4/13.5 并行，15、16 依次推进。每个里程碑先交付可验证闭环，再扩展下一层；不在核心会话尚未稳定时并行堆叠 Worker 功能。
 
@@ -778,7 +831,7 @@ class WorkerHook:
 | 2 | 多会话并行和单会话取消 | `test_multi_session.py` | 事件不串流；取消一个会话不影响其他会话 | 待执行 | 待执行 |
 | 3 | 工具接管、写操作审批、拒绝和超时 | `test_tool_approval.py` | 结果经 REST 回报；拒绝或超时形成失败结果 | 待执行 | 待执行 |
 | 4 | pause/attach/resume/retry/repeat | `test_execution_control.py` | 无意外新 run，无重复工具执行 | 待执行 | 待执行 |
-| 5 | 协同任务接收、running/终态回报、断线重连与平台状态对账 | `test_collaboration.py` | 先回报 running 再执行；仅 pending 任务自动执行 | 待执行 | 待执行 |
+| 5 | 协同任务接收、running/终态回报、断线重连与平台状态对账 | `test_collaboration.py` | 先回报 running 再执行；仅 pending 任务自动执行 | 待执行（2026-11-30 已修复协同 WS 握手 Bearer 头缺口并直连实测 connection.ready，任务闭环待执行） | 待执行 |
 | 6 | Worker 身份、认证换牌、审批审计、产物上传与重启恢复 | `test_worker_lifecycle.py` | 认证换牌最多重试一次；恢复不重放已完成任务 | 待执行 | 待执行 |
 | 7 | （Phase 11）真实 Flow 上验证首帧新默认值字段实际生效（后端 extra="allow" 不报错，须以行为验证）；项目指令注入与桌面端同工作区行为一致 | `test_request_defaults.py` | 字段不报错且以行为验证；指令注入与桌面端一致 | 待执行 | 待执行 |
 | 8 | （Phase 11）平台通知投递与已读同步、跨实例 agent_loop.resume 通知与接管、媒体 29/59min 与子任务 1h 长工具不误判断流、死信平台对账闭环 | `test_notifications.py` | 首个流事件后回执；长工具不被 watchdog 误判；死信按三裁决分类 | 待执行 | 待执行 |
@@ -788,6 +841,7 @@ class WorkerHook:
 | 12 | 媒体 Flow：文档/图片理解 | `test_media_understanding.py` | 上传与理解结果正常返回 | 待执行 | 待执行 |
 | 13 | 浏览器：Chromium 基础操作 | `test_browser_tools.py` | 导航、读取与截图可用；网络策略生效 | 待执行 | 待执行 |
 | 14 | Streamable HTTP MCP | `test_mcp_http.py` | initialize 单次执行，工具调用与取消不重放 | 待执行 | 待执行 |
+| 15 | （Phase 17）工具挂起回报 ack、SUSPENDED 终态、waiting 查询、登录态回填 ready、恢复续跑不重复执行；驳回 comment 校验 | `test_tool_suspend.py` | 挂起载荷含 suspend；会话 SUSPENDED 而非 DONE；回填后 ready=true；恢复不重执行工具 | 待执行（2026-11-30 Java TS-E 联调发现后端缺陷：start 流式路径后台锁释放链 `_safe_release_session_lock → release_chat_session_execution_if_needed → release_session_execution` 不读检查点，SUSPEND 冻结后无条件写 `run_status=completed`，attach 立即收到 close `{run_finished:true}`、resume 前置校验失败。已在后端仓修复：释放前按活跃检查点判定 `final_status`（`processing/process.py` `_safe_release_session_lock`、`session/utils.py` 增可选 `final_status` 参数），新增 3 个单测，`test_session_execution_lease.py` 12 passed、`test_chat_session_execution.py` 18 passed、相关调用方 73 passed；SDK 两侧无需改动。2026-11-30 后端重启加载修复后，Java TS-E harness 复验通过：TS-1 冻结 WAITING、TS-2 回填→ready→resume→DONE 且结果进上下文、TS-4 会签、TS-5 超时、TS-6 幂等、TS-8 在途工具全 PASS（详见 Java 仓计划 TS-E 真实验收记录）；另修复空 chunk 重试误伤 tool_suspend 冻结路径（`AgentLoopToolSuspendFrozenError` 专用信号，openai_wrapper 两处冻结出口 raise、process 捕获不发 error、resume_wrapper_checkpoint 置 suspended 防误标 failed）。本行 Python `test_tool_suspend.py` 闭环仍待执行；TS-3/TS-7 外部令牌通道被本机 Kong ssoauth 拦截（anonymous=false），待网关豁免配置后联调。**2026-11-30 深夜网关 JWT+结果令牌完整闭环已验证通过（12/12 PASS，临时 harness `/tmp/tyf_ts/gw_token_loop.py`，session fb02bad8）**：外部回填走 BUILD.yaml 后台 JWT 路由 `/taiyi/backend/api/v1/external/agent-loop/tool-results`（非 ssoauth 的 composer 路由，无需网关豁免）；网关 JWT 用 ingress 管理员 RSA 私钥现签 RS256（iss=gatewayadmin，exp≤300s，3600s 被网关拒「超过最大允许范围」）；后端已修复结果令牌分支跳过服务账号解析（`external_tool_results.py`，Dashserv 9088 不可达不影响令牌回填，35 单测通过）。闭环证据：协同 WS 在线注册→takeover 声明 result_token/correlation_id→SUSPENDED→waiting 查询一致→错误令牌 401 result_token_invalid→正确令牌 200 ready=true→同 submission_id 幂等 changed=false→SDK resume 续跑 30 事件、工具不重复执行、会话 done、回填结果进上下文。环境前置：该 Flow 仅支持 client_type=desktop；client_tool 派发依赖协同 WS 在线注册（Python 须启动 CollaborationPlugin，对齐 Java enableCollaboration()）；SSO 令牌时效短需现取。服务账号分支（x-app-id→Dashserv）仍待网关环境联调。**同日 Python 标准脚本 `test_tool_suspend.py` 2/2 PASSED（19.73s，经 SSO 网关，client_type=desktop）**：登录态回填→ready→resume 续跑不重复执行、驳回 comment 校验均通过；脚本已补协同 WS 前置（support.start_collaboration，对齐 Java enableCollaboration()）并修正 resume 协程 await） | 部分通过（网关 JWT+结果令牌闭环 12/12 PASS；Python 登录态标准脚本 2/2 PASSED；服务账号分支待网关环境） |
 
 联调通过前，对应阶段标记“待联调”，不得仅凭单元测试宣称完整兼容。
 
@@ -833,10 +887,11 @@ class WorkerHook:
 - 2026-11-24 完成计划闭环核查与决策 Q1–Q12 定案（第 11 节），工程化缺口修复作为 Phase 13–16 并入本文档。核查确认：Ruff 门禁因 py312 目标报 23 项；`dist/` 产物早于 D4、元数据仍为 `>=3.11`；sdist 夹带 `docs/node_modules`。同日复跑：Python 3.13.7 与 3.12.13 各 560 个离线测试通过，Mypy strict 70 个源码文件通过，含分支覆盖率 82%。
 - 2026-11-24 按用户指令（范围「Phase 13+14 含 CI」）完成 13.1–13.5 与 14.1–14.4 离线实施，均未提交：Python 3.13.7 与 3.12.13 各 573 个离线测试通过、1 个跳过（未安装 browser extra），38 个联调用例默认不选中；Ruff check 全绿、`ruff format --check` 168 个文件通过、`mypy src` 72 个源码文件与 `mypy examples` 12 个文件通过，含分支覆盖率 82.13%；wheel 与 sdist 重建并在 Python 3.12 干净环境安装冒烟通过；文档站点构建无死链；容器构建与平台不可达场景的启停冒烟通过。验证记录、偏差与审计结论见 Phase 13、14 各小节。
 - 2026-11-29 按用户指令完成 Phase 15（15.1–15.5）离线实施与本地验证：全量 787 passed / 35 skipped、覆盖率 85%、Ruff 与 Mypy strict 全绿、pdoc + VitePress 构建无死链；`make bench` 四个基准脚本实际运行并记录基线（过程中发现并修复 Outbox O(n²) 记账缺陷），`make stress` 7 个 slow 长稳用例通过且默认 pytest 与 CI 排除。
-- 2026-11-29 按用户指令（决策 Q13，方案 B）完成 14.3 审计定向加固四批次离线实施：M3+L5（redact 扩展 + 换牌异常链切断 + `RedactingFormatter`）、M4（指令目录符号链接）、L1（凭证权限告警）、L6（`list_files` lstat）；新增 36 用例，全量 836 passed / 47 deselected，Ruff/Mypy strict 全绿；SECURITY.md 边界声明扩为 12 条，H1/M2 跨 SDK 对齐提案已提交 Java 仓（2026-11-29，`377dfac`，待决策）。实施与验证记录见 14.3 小节。
+- 2026-11-29 按用户指令（决策 Q13，方案 B）完成 14.3 审计定向加固四批次离线实施：M3+L5（redact 扩展 + 换牌异常链切断 + `RedactingFormatter`）、M4（指令目录符号链接）、L1（凭证权限告警）、L6（`list_files` lstat）；新增 36 用例，全量 836 passed / 47 deselected，Ruff/Mypy strict 全绿；SECURITY.md 边界声明扩为 12 条，H1/M2 跨 SDK 对齐提案已提交 Java 仓（2026-11-29，`377dfac`）。2026-11-29 用户确认 D1/D2/D3 按推荐 A/A/A 定案，Python 已按 P4 模式先行跟随实施 H1/M2（READONLY 白名单化 + 守卫间接执行补盲，全量 892 passed 门禁全绿）；Java 侧代码实施待其仓库落地后核对语义一致性。实施与验证记录见 14.3 小节。
 - 2026-11-29 按用户指令完成 16.6（OpenTelemetry）离线实施与本地验证：新增 `taiyiagent.otel` 与 `otel` extra、五类 span 与四个 metric 布线、`tests/unit/test_otel.py` 18 用例、`docs/observability.md` 与相关文档同步；全量 800 passed / 47 deselected（40 integration + 7 slow），Ruff check/format 全绿、Mypy strict 75 个源码文件通过、VitePress 构建无死链。核心包不依赖 OpenTelemetry，包根导出保持 147 项。验证记录与边界见 16.6 小节。
+- 2026-11-30 联调排查发现并修复协同 WS 握手鉴权缺口（对齐 Java R5 修复）：真实后端直连探针复现「WS 握手成功但收不到 connection.ready、约 15s 后关闭」，定位为生产网关/直连身份解析不识别 `__TOKEN__` query，而 Python 协同 WS 仅带 query 未带 `Authorization: Bearer` 头（Java `CollaborationPlugin` R5 已修，Python 漏跟随）。修复：`_run()` 每次连接/重连取一次令牌快照，URL query 与 Bearer 头共用（`credential_headers` 显式 Authorization 优先）；对话 WS 维持 query-only（与 Java StreamClient 一致）。验证：全量 931 passed、Ruff/Mypy 全绿；修复后 SDK 直连真实后端（127.0.0.1:7860，credential_headers 提供身份头）实测收到 connection.ready。另查实直连后端时协同 WS 身份解析只读凭证头（`get_websocket_loginuser` 不消费 `__TOKEN__`），docs/deployment.md 已补直连场景必须提供 `credential_headers` 的说明。经网关的 Bearer 头行为待使用方按 7.2 #5/#10 联调确认。
 
-下一步：Phase 13–14 的改动待用户确认提交；推送后确认 `ci.yml` 与 `docs.yml`（含新增 pdoc 步骤）首次运行结果；由使用方按第 7.2 节执行真实环境联调并回填记录表（含 Worker 容器接入真实平台后的 drain 与恢复）；14.3 审计加固已按决策 Q13（方案 B）于 2026-11-29 完成四项定向加固（M3+L5、M4、L1 权限告警、L6 lstat）的离线实施与验证（全量 836 passed，门禁全绿），H1/M2 跨 SDK 对齐提案已提交 Java 仓（`377dfac`），待 Java 侧决策 D1/D2/D3 后按 P4 模式跟随实施；14.1 的暂停状态覆盖问题仍待决策；Phase 16 剩余 16.2–16.5 待指令（16.1 文档标注已随 15.2 完成，16.6 OpenTelemetry 已于 2026-11-29 完成离线实施与本地验证）。Phase 0–12 离线实施已完成，但目标部署平台与真实环境验收未完成，联调通过前保持“待联调”，不宣称完整发布验收完成。联调发现问题时按批次修复并同步本文档状态。
+下一步：Phase 13–14 的改动待用户确认提交；推送后确认 `ci.yml` 与 `docs.yml`（含新增 pdoc 步骤）首次运行结果；由使用方按第 7.2 节执行真实环境联调并回填记录表（含 Worker 容器接入真实平台后的 drain 与恢复）；14.3 审计加固已按决策 Q13（方案 B）于 2026-11-29 完成四项定向加固（M3+L5、M4、L1 权限告警、L6 lstat）的离线实施与验证（全量 836 passed，门禁全绿），H1/M2 跨 SDK 对齐提案已提交 Java 仓（`377dfac`），D1/D2/D3 已于 2026-11-29 按推荐 A/A/A 定案（用户确认），Python 已先行跟随实施完成（见 14.3 小节 H1/M2 跟随记录），Java 侧代码实施与 Electron M2 同步待各自仓库落地后核对；14.1 的暂停状态覆盖问题仍待决策；Phase 16 剩余 16.2–16.5 待指令（16.1 文档标注已随 15.2 完成，16.6 OpenTelemetry 已于 2026-11-29 完成离线实施与本地验证）。Phase 0–12 离线实施已完成，但目标部署平台与真实环境验收未完成，联调通过前保持“待联调”，不宣称完整发布验收完成。联调发现问题时按批次修复并同步本文档状态。
 
 ## 10. Phase 11–12 审查决策点（2026-11-21 定案）
 
@@ -867,4 +922,11 @@ class WorkerHook:
 | Q10 | 联调检查清单与记录模板 | 并入第 7.2 节，每个脚本对应一项检查 |
 | Q11 | sdist 夹带 `docs/node_modules` | 列为 P0（13.3） |
 | Q12 | JSON 日志辅助函数模块名 | `taiyiagent/observability.py`，避免与标准库 `logging` 同名（15.3） |
-| Q13 | 14.3 审计发现的加固范围（2026-11-29 定案，方案 B：定向加固，不破坏 Java 对齐） | 本轮只修「纯 Python 侧、不改协议与工具链语义、只会更严不会更宽」四项：M3+L5（`redact()` 扩展覆盖 `persistent_token=`/`access_token=`/JSON 键值/Basic/URL userinfo，`_exchange()` 不把原始 httpx 异常挂入异常链，`log.exception` 异常文本统一过 redact）、M4（指令目录解析改 resolve+containment，拒符号链接逃逸）、L1（凭证 load 检查权限位，宽于 0600 记 warning 不拒绝；AAD 涉及密文格式迁移，本轮不做，登记后续项）、L6 局部（`list_files` 改 `lstat`；TOCTOU 完整修复需 dirfd 级改造，收益不成比例，文档声明）。其余项（H1/M1/M2/M5/M6/L2/L3/L4）维持与 Java 一致并在 SECURITY.md 补齐边界声明；H1（READONLY 白名单化，Electron 已是白名单制而 Java/Python 为黑名单制）与 M2（高危守卫补 `find -exec`/`find -delete`/`git -c alias` 类，已离线实测确认漏拦）整理为跨 SDK 对齐提案（已于 2026-11-29 提交 Java 仓 `377dfac`，`.github/prompts/proposal-taiyiflowJavaSdk-cross-sdk-security-alignment.prompt.md`，决策点 D1/D2/D3），待 Java 侧定案后按 P4 模式跟随，本轮不在 Python 单独实施。14.1 的 PAUSED 被 `_connection_ready`→`online()` 覆盖问题不在本决策范围，仍待单独决策 |
+| Q13 | 14.3 审计发现的加固范围（2026-11-29 定案，方案 B：定向加固，不破坏 Java 对齐） | 本轮只修「纯 Python 侧、不改协议与工具链语义、只会更严不会更宽」四项：M3+L5（`redact()` 扩展覆盖 `persistent_token=`/`access_token=`/JSON 键值/Basic/URL userinfo，`_exchange()` 不把原始 httpx 异常挂入异常链，`log.exception` 异常文本统一过 redact）、M4（指令目录解析改 resolve+containment，拒符号链接逃逸）、L1（凭证 load 检查权限位，宽于 0600 记 warning 不拒绝；AAD 涉及密文格式迁移，本轮不做，登记后续项）、L6 局部（`list_files` 改 `lstat`；TOCTOU 完整修复需 dirfd 级改造，收益不成比例，文档声明）。其余项（H1/M1/M2/M5/M6/L2/L3/L4）维持与 Java 一致并在 SECURITY.md 补齐边界声明；H1（READONLY 白名单化，Electron 已是白名单制而 Java/Python 为黑名单制）与 M2（高危守卫补 `find -exec`/`find -delete`/`git -c alias` 类，已离线实测确认漏拦）整理为跨 SDK 对齐提案（已于 2026-11-29 提交 Java 仓 `377dfac`，`.github/prompts/proposal-taiyiflowJavaSdk-cross-sdk-security-alignment.prompt.md`，决策点 D1/D2/D3）；D1/D2/D3 已于 2026-11-29 经用户确认按推荐 A/A/A 定案，Python 已按 P4 模式先行跟随实施（见 14.3 H1/M2 跟随记录），Java 代码实施待其仓库落地后核对。14.1 的 PAUSED 被 `_connection_ready`→`online()` 覆盖问题不在本决策范围，仍待单独决策 |
+## 12. Phase 17 范围决策点（2026-11-29 定案）
+
+| 编号 | 决策点 | 结论 |
+|------|--------|------|
+| Q14 | Phase 17 实施范围 | A：全量对齐 17.1–17.5（生产者 + 状态机 + 回填/查询/投票客户端 + waiting 对账 + Worker/文档收尾） |
+| Q15 | Java `fc769db` 用户暂停检查点识别的 Python 同源缺口 | A：并入 17.2 一起修（close 三态区分的前置条件） |
+| Q16 | 外部系统回填入口（`/external/agent-loop/tool-results`，x-app-id / X-Taiyi-Result-Token） | B：不封装 SDK 客户端方法，仅在 docs/protocol.md 给出协议说明（外部系统非 SDK 目标用户） |

@@ -6,7 +6,29 @@
 
 ## [Unreleased]
 
+### 变更（破坏性）
+
+- **`ToolResult.success` 类型由 `bool` 改为 `bool | None`（Phase 17.1 挂起支持）**：挂起结果（`ToolResult.suspended(...)`）不携带 `success`，由平台等待外部终态。**迁移**：对 `ToolResult.success` 做无条件布尔运算或直接断言 `is True/is False` 的调用方需先判 `result.is_suspend`（或 `success is None`）；`ToolResult.ok/fail` 行为不变。
+
+### 新增（Phase 17：工具挂起 SUSPEND 与检查点终态对齐）
+
+- 挂起生产者：`ToolResult.suspended(...)` 工厂与 `ToolSuspendPayload`（wire 字段 `result`/`response`/`deadline`，extra=forbid；`result` 内 `correlation_id`≤128、`result_token`、`approvers`≤64、`approval` any/all/quorum、`notify`）；reporter 载荷携带 `suspend`，ack 解析 `ToolSuspendAck`（`correlation_id`/`deadline`/`notify`/`todo_url`）；`result_token` 沿用统一脱敏链，不落日志/事件/Outbox 明文。新错误码 `tool_call_success_required`/`invalid_suspend_payload`/`invalid_approval_rule` 按 400 类不重试。非流式请求的 SUSPEND 由后端降级 error，SDK 不做本地降级。
+- 会话状态机三态区分（含 Java `fc769db` 用户暂停检查点识别同源修复）：`agent_loop_checkpoint_created` 按 `pause_reason` 区分 `tool_suspend` → 新终态 `SessionState.SUSPENDED`、`user` → `PAUSED`、`network` → 既有恢复路径；close 不再无条件判完成。支持 `agent_loop_waiting` 消息与 `tool_call_status` 事件（`StreamEvent.tool_call_status` 读取脱敏 `suspend_metadata` 与 `approval_tally`，前向兼容）。
+- 回填/查询/投票客户端 `agent.suspended_tools`（`SuspendedToolCallClient`，包根导出）：`submit_results`（幂等回填，`submission_id`≤64，`call_id`/`correlation_id` 二选一）、`list_waiting`（limit 1–200）、`get`（详情含 approval 规则与 tally）、`decide`（approve/reject，驳回 comment 必填≤2000，改投 409）。新模型 `SuspendedToolResultItem`、`SuspendedToolResultSubmitResult`、`ApprovalTally`、`WaitingToolCall`、`ToolDecisionResult`。外部系统回填入口（`/external/agent-loop/tool-results`，`x-app-id`/`X-Taiyi-Result-Token`）按决策 Q16=B 仅文档说明，不封装客户端。
+- 恢复对账：waiting run 状态不视为执行丢失、不触发安全 start；`/run/checkpoints/resumable` 只回 paused/ready，SDK 不对 waiting 检查点发起租约恢复；`ResumableCheckpoint` 增加 `pause_reason`/`resume_stage`/`requires_user_resume` 字段。挂起 ack 不入 Outbox 重放；deadline 到期由后端按失败回填。
+- Worker：`SUSPENDED` 会话可被平台 `resume_requested`（reason=`tool_results_ready`）推送采纳；复用既有 `notification.deliver`（tool_approval / tool_approval_resolved）通道，不新增主备/选举抽象。
+- 文档：[传输协议参考](docs/protocol.md)新增「工具挂起（SUSPEND）协议」节（含外部回填协议说明）；[插件与工具](docs/plugins.md)新增「挂起工具（SUSPEND）」用法与示例。真实平台挂起-回填-恢复闭环待使用方联调。
+
+### 变更（破坏性收紧）
+
+- **`READONLY` 策略改为只读白名单制（fail-closed，跨 SDK 对齐提案 H1，决策 D1-A/D3-A）**：白名单之外的工具（MCP `c_*` 工具、自定义注册工具、`run_subtask` 及其他未知名称）由放行改为拒绝，工具目录同步隐藏。**迁移**：依赖「READONLY + MCP/自定义工具放行」的部署需为相应工具配置显式 `allow` 权限规则（白名单拒绝判定位于规则匹配之后，allow 规则可豁免）、提供自定义 `PermissionHook`，或按类别用 `category_policies` 放宽；详见[权限策略](docs/hooks.md)。`CONFIRM` 的 ASK 范围与 ask/plan 请求模式过滤维持写操作黑名单语义，不受影响。
+- `run_subtask` 加入写操作黑名单（与桌面端对齐）：`CONFIRM` 下改为 ASK，ask/plan 请求模式下禁用并从目录隐藏——均为收紧。
+
 ### 修复
+
+- 协同 WS 握手补 `Authorization: Bearer` 头（对齐 Java SDK R5 修复）：生产网关对协同 WS 握手只认 Bearer 头，不识别 `__TOKEN__` query，此前仅带 query 的连接经网关时无法完成身份认证；现每次连接/重连动态取最新令牌注入 Bearer 头（`credential_headers` 显式提供的 Authorization 优先），`__TOKEN__` query 保留以兼容直连后端。直连后端（无网关）时协同 WS 身份解析只读凭证头，需通过 `credential_headers` 提供 `X-Credential-Username` 等身份头，详见[部署指南](docs/deployment.md)。
+
+- AUTO 高危守卫补间接执行盲区（跨 SDK 对齐提案 M2，决策 D2-A，保守粒度）：`find -exec/-execdir/-ok/-okdir` 与 `find -delete` 一律拒绝；`git -c`/`--config-env` 注入可执行配置键（`alias.*`、`core.pager/editor/sshCommand/fsmonitor`、`diff.external`、`filter.*.clean/smudge/process`、`credential.helper`）拒绝，`!` 前缀 alias 定义体另按现有守卫递归复查；`eval`/`env -S` 嵌套内的间接执行同样拦截。良性用法（`find . -name '*.py'`、`git -c color.ui=always status`、`git log`）不受影响；确需被拦形式时切换 `CONFIRM` 或配置显式 allow 规则。
 
 - Outbox 状态变更（`mark_reporting`/`mark_retry`/`mark_dead_letter`）的容量记账由全量重算改为增量更新，消除大规模积压下补传的 O(n²) 退化；语义与默认容量不变。
 - 安全加固（计划 14.3 审计决策 Q13，方案 B）：`redact()` 扩展覆盖 `access_token` / `persistent_token` 键值与 JSON 形式、`Authorization: Basic` 与 URL userinfo；persistentToken 换牌失败不再把携带令牌的原始 httpx 异常挂入异常链；项目指令目录读取前解析符号链接并复查包含关系，指向目录外的链接被跳过；加密凭证与密钥文件读取时权限宽于 0600 记录告警（不拒绝）；`list_files` 改用 `lstat`，符号链接不再跟随目标元数据。

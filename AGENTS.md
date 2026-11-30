@@ -2,7 +2,7 @@
 
 ## 当前状态
 
-本仓库已完成 Phase 0–12 的离线代码与自动化测试：Phase 0–10 按 Java SDK `cb9b303..1a3fcfa` 新变更复刻默认 Flow、媒体理解、SKILL 与可选浏览器能力；Phase 11（Java `1a3fcfa..9f2ebf3` AH–AL 对齐复刻）11.1–11.5 与 Phase 12（后端 license 授权硬限制适配）于 2026-11-22 完成离线实施。工程化缺口修复 Phase 13（13.1–13.5：Python 下界收尾、License、sdist 治理、联调脚本、核心示例）与 Phase 14（14.1–14.4：Worker 部署、CI/CD、安全合规基线、工程化）已于 2026-11-24 完成离线实施与本地验证，Ruff 门禁全绿、`dist/` 已按 3.12 下界重建；Phase 15（15.1–15.5：测试基础设施、文档补齐、可观测性、性能基准、长期运行测试）已于 2026-11-29 完成离线实施与本地验证（`make stress` 运行 slow 长稳测试，默认 pytest 与 CI 排除）；Phase 16（16.1–16.6：Windows 实验性标注、Notebook 示例、同步用法说明、协议版本说明、版本策略、OpenTelemetry）已于 2026-11-29 全部完成离线实施与本地验证（`otel` 为可选 extra，核心包不依赖）。14.3 审计加固已按决策 Q13（方案 B）于 2026-11-29 完成四项定向加固（脱敏扩展与换牌异常链、指令目录符号链接、凭证权限告警、`list_files` lstat）的离线实施与验证，H1/M2 跨 SDK 对齐提案已于 2026-11-29 提交 Java 仓（`377dfac`，待 Java 侧决策 D1/D2/D3 后按 P4 模式跟随）。CI 工作流尚未在 GitHub Actions 上实际运行（待推送），详见计划 Phase 13–16 各小节。目标部署平台、真实平台、媒体 Flow、平台技能、Chromium/CDP、MCP 服务端、协同 Worker、第三方身份与 SSO 行为仍待使用方验收。实施以 [plans/001-python-sdk-implementation.md](plans/001-python-sdk-implementation.md) 为唯一权威总计划，应随实际进度更新计划状态，不得仅修改 README 宣称功能已完成或通过真实验收。
+本仓库已完成 Phase 0–12 的离线代码与自动化测试：Phase 0–10 按 Java SDK `cb9b303..1a3fcfa` 新变更复刻默认 Flow、媒体理解、SKILL 与可选浏览器能力；Phase 11（Java `1a3fcfa..9f2ebf3` AH–AL 对齐复刻）11.1–11.5 与 Phase 12（后端 license 授权硬限制适配）于 2026-11-22 完成离线实施。工程化缺口修复 Phase 13（13.1–13.5：Python 下界收尾、License、sdist 治理、联调脚本、核心示例）与 Phase 14（14.1–14.4：Worker 部署、CI/CD、安全合规基线、工程化）已于 2026-11-24 完成离线实施与本地验证，Ruff 门禁全绿、`dist/` 已按 3.12 下界重建；Phase 15（15.1–15.5：测试基础设施、文档补齐、可观测性、性能基准、长期运行测试）已于 2026-11-29 完成离线实施与本地验证（`make stress` 运行 slow 长稳测试，默认 pytest 与 CI 排除）；Phase 16（16.1–16.6：Windows 实验性标注、Notebook 示例、同步用法说明、协议版本说明、版本策略、OpenTelemetry）已于 2026-11-29 全部完成离线实施与本地验证（`otel` 为可选 extra，核心包不依赖）。14.3 审计加固已按决策 Q13（方案 B）于 2026-11-29 完成四项定向加固（脱敏扩展与换牌异常链、指令目录符号链接、凭证权限告警、`list_files` lstat）的离线实施与验证，H1/M2 跨 SDK 对齐提案已于 2026-11-29 提交 Java 仓（`377dfac`），D1/D2/D3 同日按推荐 A/A/A 定案（用户确认），Python 已先行跟随实施：`READONLY` 改只读白名单制（fail-closed，显式 allow 规则可豁免，破坏性收紧见 CHANGELOG 迁移指引）、`run_subtask` 入写黑名单、AUTO 守卫补 `find -exec/-delete` 与 `git -c` 配置注入拦截；Java 侧代码实施待其仓库落地后核对语义一致性。Phase 17（工具挂起 SUSPEND 与检查点终态对齐，17.1–17.5：挂起生产者与回报链、检查点终态三态区分含 Java fc769db 同源修复、回填/查询/投票 REST 客户端、waiting 恢复对账、Worker/文档收尾）已于 2026-11-30 完成离线实施与本地验证（931 passed、Ruff/Mypy 全绿；`ToolResult.success` 改 `bool | None` 为破坏性变更，迁移指引见 CHANGELOG；外部回填入口按 Q16=B 仅文档说明），真实平台挂起-回填-恢复闭环待使用方按计划 7.2 #15 联调。CI 工作流尚未在 GitHub Actions 上实际运行（待推送），详见计划 Phase 13–17 各小节。目标部署平台、真实平台、媒体 Flow、平台技能、Chromium/CDP、MCP 服务端、协同 Worker、第三方身份与 SSO 行为仍待使用方验收。实施以 [plans/001-python-sdk-implementation.md](plans/001-python-sdk-implementation.md) 为唯一权威总计划，应随实际进度更新计划状态，不得仅修改 README 宣称功能已完成或通过真实验收。
 
 ## 项目定位
 
@@ -92,7 +92,7 @@ src/taiyiagent/
 ### Hook 与工具安全
 
 1. 工具链顺序固定为 `Permission -> before -> takeover 或插件 -> after -> REST 回报`。
-2. `takeover` 只有返回非 `None` 才接管；权限默认只读放行、写操作拦截。
+2. `takeover` 只有返回非 `None` 才接管；`READONLY` 只放行只读白名单内工具（名单外 fail-closed，显式 allow 规则可豁免），`CONFIRM` 写操作转 ASK。
 3. ASK 必须等待显式裁决；拒绝或超时形成失败结果并回报；未知/重复回执返回 `False`。
 4. File/Search 必须限制在 workspace 内并测试路径穿越与符号链接逃逸。
 5. Shell 不使用 `shell=True`，命令白名单默认收敛；工作目录不是操作系统沙盒。
