@@ -375,14 +375,14 @@ class CollaborationPlugin:
                 log.warning("Failed to send collaboration event %s", event, exc_info=True)
                 return False
 
-    def _build_websocket_url(self) -> str:
+    def _build_websocket_url(self, token: str | None = None) -> str:
         parsed = urlsplit(self._base_url if "://" in self._base_url else f"wss://{self._base_url}")
         scheme = {"http": "ws", "https": "wss"}.get(parsed.scheme, parsed.scheme)
         if scheme not in {"ws", "wss"}:
             raise ConfigurationError("base_url must use HTTP(S) or WS(S)")
         path = parsed.path.rstrip("/") + "/api/v1/agents/client/websocket"
         query = {
-            "__TOKEN__": self._access_token(),
+            "__TOKEN__": self._access_token() if token is None else token,
             "client-id": self._client_id,
             "device-id": self._device_id,
             "connection-role": self._role,
@@ -400,9 +400,17 @@ class CollaborationPlugin:
         while self._running:
             websocket: ClientConnection | None = None
             try:
+                # 对齐 Java R5 修复：生产网关对 WS 握手只认 Authorization: Bearer
+                # 头，不识别 __TOKEN__ query；每次重连动态取最新令牌，不缓存过期
+                # 凭证。__TOKEN__ query 保留以兼容直连后端（无网关）场景。
+                # 令牌每次连接只取一次，URL 与 Bearer 头共用同一快照。
+                token = self._access_token()
+                headers = dict(self._credential_headers)
+                if token:
+                    headers.setdefault("Authorization", f"Bearer {token}")
                 websocket = await connect(
-                    self._build_websocket_url(),
-                    additional_headers=self._credential_headers,
+                    self._build_websocket_url(token),
+                    additional_headers=headers,
                     open_timeout=self._connect_timeout,
                     close_timeout=self._connect_timeout,
                 )

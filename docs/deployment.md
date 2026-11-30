@@ -79,7 +79,7 @@ npm --prefix docs run docs:build:gh
 
 ## Dashserv 服务融合网关
 
-经 Dashserv 网关接入平台时，SDK 的鉴权方式不变：REST 使用 Bearer 令牌，对话 WS 使用 `__TOKEN__` query。网关负责注入 `X-Credential-Username`、`X-Credential-Userid`、`X-User-Scope`、`X-App-Id` 身份头，SDK 与 Worker 不伪造这些头；直连部署需要附加凭证头时使用构造层 `credential_headers`。
+经 Dashserv 网关接入平台时，SDK 的鉴权方式不变：REST 使用 Bearer 令牌，对话 WS 使用 `__TOKEN__` query；协同 WS 同时携带 `__TOKEN__` query 和 `Authorization: Bearer` 头（生产网关对协同 WS 握手只认 Bearer 头，不识别 `__TOKEN__` query；query 保留以兼容直连后端场景，对齐 Java SDK R5 修复）。网关负责注入 `X-Credential-Username`、`X-Credential-Userid`、`X-User-Scope`、`X-App-Id` 身份头，SDK 与 Worker 不伪造这些头；直连部署需要附加凭证头时使用构造层 `credential_headers`。注意：直连后端（不经网关）时，协同 WS 的身份解析只读取凭证头，`__TOKEN__` query 不会转换为身份；此场景必须通过 `credential_headers` 提供 `X-Credential-Username` 等凭证头，否则连接会停留在已握手但未就绪状态。
 
 `X-App-Id` 是网关注册的**调用身份 code**（Dashserv consumer 的 `username`），不是应用代码。后端按 `GET {gateway_dashserv_api_url}/consumers/{code}` 解析调用身份，服务账号名取解析出的 `app_code`。校验链任一环节失败均返回 401「服务账号或关联应用无效」：
 

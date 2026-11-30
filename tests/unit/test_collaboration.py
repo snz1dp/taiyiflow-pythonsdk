@@ -118,7 +118,10 @@ async def test_ready_session_recent_and_no_register_frame(
     assert "task.remote_task.v1" in query["capabilities"][0]
     assert "notification.v1" in query["capabilities"][0]
     assert "agent_loop.resume.v1" in query["capabilities"][0]
-    assert captured[0][1]["additional_headers"] == {"X-Credential": "secret"}
+    assert captured[0][1]["additional_headers"] == {
+        "X-Credential": "secret",
+        "Authorization": "Bearer token-1",
+    }
     await plugin.aclose()
 
 
@@ -263,6 +266,9 @@ async def test_reconnect_refreshes_token_and_close_cancels_task(
 
     async def connect(url: str, **kwargs: Any) -> FakeWebSocket:
         urls.append(url)
+        # 令牌每次连接只取一次（URL 与 Bearer 头共用），与 Java R5 语义一致
+        token = parse_qs(urlsplit(url).query)["__TOKEN__"][0]
+        assert kwargs["additional_headers"]["Authorization"] == f"Bearer {token}"
         if len(urls) == 2:
             connected_twice.set()
         return websockets[len(urls) - 1]
