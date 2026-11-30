@@ -37,6 +37,11 @@ def optional(name: str) -> str | None:
 
 
 def build_agent(settings: IntegrationSettings, workspace: Path, **options: Any) -> TaiyiAgent:
+    # 平台可按 Agent 配置限制 supported_client_types；默认 device 被拒时以
+    # TAIYIFLOW_IT_CLIENT_TYPE 覆盖（如 desktop/web/cli），不改平台配置。
+    client_type = optional("TAIYIFLOW_IT_CLIENT_TYPE")
+    if client_type is not None:
+        options.setdefault("client_type", client_type)
     return TaiyiAgent(
         base_url=settings.base_url,
         api_key=settings.api_key,
@@ -46,6 +51,31 @@ def build_agent(settings: IntegrationSettings, workspace: Path, **options: Any) 
         recovery_policy="manual",
         **options,
     )
+
+
+async def start_collaboration(agent: TaiyiAgent, settings: IntegrationSettings) -> Any:
+    """启动协同长连接并等待在线注册（对齐 Java enableCollaboration()）。
+
+    平台 client_tool 派发依赖协同 WS 在线注册；需要平台下发客户端工具的
+    联调用例（如工具挂起）必须先建立该连接。返回插件实例，调用方负责 aclose()。
+    """
+    from taiyiagent.collaboration.client import (
+        ROLE_COLLABORATION_WORKER,
+        CollaborationPlugin,
+    )
+
+    plugin = CollaborationPlugin(
+        settings.base_url,
+        access_token=lambda: settings.api_key,
+        role=ROLE_COLLABORATION_WORKER,
+        client_id=agent.client_id,
+        device_id=agent.device_id,
+    )
+    await plugin.start()
+    if not await wait_until(lambda: plugin.is_connected, 20.0):
+        await plugin.aclose()
+        pytest.fail("协同长连接在 20 秒内未建立（client_tool 派发前置条件）")
+    return plugin
 
 
 async def consume(
