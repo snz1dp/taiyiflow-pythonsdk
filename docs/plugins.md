@@ -153,4 +153,4 @@ if outcome.ready:
     ...  # 全部结果齐备，平台驱动恢复
 ```
 
-驳回必须携带 `comment`（≤2000 字符）；同人同决定幂等，改投返回 409。外部系统（无登录态）的回填入口见[传输协议参考](protocol.md#外部系统回填入口仅协议说明不封装客户端)，SDK 不封装该入口。
+驳回必须携带 `comment`（≤2000 字符）；同人同决定幂等，改投返回 409。外部系统（无登录态）的回填走 `agent.external_tool_results`（`ExternalToolResultClient`：`submit_with_result_token` / `submit_as_service_account`，需配置 `external_credential` 网关 JWT 供应器），用法与协议见[传输协议参考](protocol.md#外部系统回填入口agentexternal_tool_results)。

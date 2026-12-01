@@ -38,7 +38,7 @@ from .flow_run import (
 from .protocol import StreamProtocolResolver
 from .rest import ExecutionController, RestClient, append_query, path_segment
 from .sse import SseStreamClient, parse_sse_event
-from .suspended import SuspendedToolCallClient
+from .suspended import ExternalToolResultClient, SuspendedToolCallClient
 from .websocket import StreamClosedError, StreamConnectionError, WebSocketStreamClient
 
 __all__ = [
@@ -49,6 +49,7 @@ __all__ = [
     "ConfigClient",
     "Delivery",
     "ExecutionController",
+    "ExternalToolResultClient",
     "FileClient",
     "FlowMetadata",
     "FlowMetadataClient",

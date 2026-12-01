@@ -83,16 +83,35 @@ close 事件不再无条件判完成；`agent_loop_waiting` 消息表示 resume 
 | `get` | `GET /api/v1/run/tool-calls/{run_id}/{call_id}` | 详情含脱敏 `suspend_metadata`、`approval` 规则与 `tally`（any 模式为 `None`） |
 | `decide` | `POST /api/v1/run/tool-calls/{run_id}/{call_id}/decisions` | approve/reject 投票；驳回 `comment` 必填≤2000；同人同决定幂等，改投 409 `approval_already_voted` |
 
-### 外部系统回填入口（仅协议说明，不封装客户端）
+### 外部系统回填入口（`agent.external_tool_results`）
 
-外部提供方使用独立入口 `POST /api/v1/external/agent-loop/tool-results`。**生产访问必须走后端 BUILD.yaml 注册的后台 JWT 网关路由**（`jwt: /taiyi/backend/api`，strip-path 到 `/api`），即请求 `http(s)://<网关>/taiyi/backend/api/v1/external/agent-loop/tool-results`，并携带网关 JWT（`Authorization: Bearer <网关JWT>`）通过网关 jwtauth 插件；匿名请求会被网关 401 拦截，不会到达后端。`/taiyi/composer/api` 是 SSO 前端路由，不适用于外部系统后台访问。
+外部提供方使用独立入口 `POST /api/v1/external/agent-loop/tool-results`，SDK 封装为 `agent.external_tool_results`（`ExternalToolResultClient`，包根导出；决策 Q16=A，2026-12-01 改案，对齐 Java `externalToolResults()`）。**生产访问必须走后端 BUILD.yaml 注册的后台 JWT 网关路由**（`jwt: /taiyi/backend/api`，strip-path 到 `/api`），即 `base_url` 指向 `http(s)://<网关>/taiyi/backend`，请求携带网关 JWT（`Authorization: Bearer <网关JWT>`）通过网关 jwtauth 插件；匿名请求会被网关 401 拦截，不会到达后端。`/taiyi/composer/api` 是 SSO 前端路由，不适用于外部系统后台访问。
 
 到达后端后，业务鉴权二选一（网关 JWT 仅作传输层认证，结果令牌分支优先，后端忽略 JWT 身份）：
 
-- 服务账号：网关注入的 `x-app-id` 请求头，只能处理本应用所属流程的挂起调用；
-- 结果令牌：`X-Taiyi-Result-Token` 请求头，值为挂起时声明的 `result_token` 原文，按 `correlation_id` 定位调用。
+- 服务账号：`submit_as_service_account(...)`——凭证供应器提供服务账号 Bearer，网关注入 `x-app-id`，只能处理本应用所属流程的挂起调用；
+- 结果令牌：`submit_with_result_token(..., result_token=...)`——令牌只走每请求 `X-Taiyi-Result-Token` 头（值为挂起时声明的 `result_token` 原文，按 `correlation_id` 定位调用），一次性传入，不进凭证供应器、日志、异常文本或 workspace；错误令牌返回 401 `result_token_invalid`。
 
-请求体与登录态回填一致（`submission_id` + `tool_results`，按 `correlation_id` 定位）。该入口按决策 Q16=B 不封装 SDK 客户端方法；外部系统直接按上述协议调用，网关 JWT 与结果令牌均不得写入日志。
+凭证来源：`TaiyiAgent(external_credential=...)` 专用供应器（网关 JWT 或服号 Bearer，每次请求取新值，刷新归供应器自身，不走 agent 的 SSO 换牌链）；未配置时回退 agent 自身凭证——agent 凭证是 composer SSO token 时必须配置专用供应器，否则过不了后台 JWT 路由。无有效凭证时本地快速失败（`ConfigurationError`），不发匿名请求。
+
+路由基址：agent 自身走 composer SSO 路由、外部回填走后台 JWT 路由时，用 `TaiyiAgent(external_base_url="https://<网关>/taiyi/backend", external_credential=...)` 为外部客户端单独指定路由基址；未配置时沿用 agent 的 `base_url`（2026-12-01 真实网关 JWT 闭环复验实证：SSO 路由的 agent + JWT 路由的外部回填双路由组合可用）。
+
+请求体与登录态回填共享模型（`SuspendedToolResultItem` / `SuspendedToolResultSubmitResult`）；区别是 **`submission_id` 必填**（≤64，不自动生成）——外部重试必须复用同一幂等键，同 id 同内容幂等、同 id 异内容 409 `agent_loop_submit_rejected`。网关 JWT 与结果令牌均不得写入日志。
+
+```python
+agent = TaiyiAgent(
+    base_url="https://gateway.example/taiyi/composer",  # agent 自身走 SSO 路由
+    flow_id=os.environ["TAIYIFLOW_FLOW_ID"],
+    access_token=sso_token_supplier,
+    external_base_url="https://gateway.example/taiyi/backend",  # 外部回填走后台 JWT 路由
+    external_credential=gateway_jwt_supplier,  # 后台 JWT 路由专用
+)
+result = await agent.external_tool_results.submit_with_result_token(
+    [SuspendedToolResultItem(correlation_id=corr, success=True, result=payload)],
+    submission_id="provider-submit-0001",     # 重试复用同一 id
+    result_token=os.environ["TOOL_RESULT_TOKEN"],
+)
+```
 
 ## SSE
 

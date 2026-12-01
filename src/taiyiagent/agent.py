@@ -65,6 +65,7 @@ from .tools import (
 )
 from .transport import (
     ExecutionController,
+    ExternalToolResultClient,
     RestClient,
     SseStreamClient,
     StreamConnectionError,
@@ -112,6 +113,8 @@ class TaiyiAgent:
         flow_id: str | None = None,
         api_key: str | None = None,
         access_token: Callable[[], str] | None = None,
+        external_credential: Callable[[], str] | None = None,
+        external_base_url: str | None = None,
         credential_headers: Mapping[str, str] | None = None,
         timeout: float = 30.0,
         connect_timeout: float = 10.0,
@@ -221,6 +224,23 @@ class TaiyiAgent:
         )
         self.execution = ExecutionController(self.rest, self.client_id, self.device_id)
         self.suspended_tools = SuspendedToolCallClient(self.rest)
+        # External backfill channel (Phase 17.6, Q16=A): dedicated credential
+        # supplier — the gateway JWT for the backend JWT route (BUILD.yaml
+        # ``jwt: /taiyi/backend/api``) or a service-account Bearer. Production
+        # external backfill goes through that route, which the composer SSO
+        # access token cannot pass; configure ``external_credential`` when the
+        # agent's own credential is an SSO token. Defaults to the agent's
+        # credential supplier. The result token is passed per call and never
+        # held by the client.
+        # ``external_base_url`` overrides the route base when the external
+        # channel goes through a different gateway route than the agent's own
+        # (e.g. agent on the composer SSO route, backfill on the backend JWT
+        # route). Defaults to the agent's base_url.
+        self.external_tool_results = ExternalToolResultClient(
+            external_base_url or self.base_url,
+            external_credential if external_credential is not None else self._access_token,
+            timeout=timeout,
+        )
         self.session_api = SessionClient(self.rest)
         self.session_groups = SessionGroupClient(self.rest)
         self.models = ModelsClient(self.rest)
@@ -392,6 +412,7 @@ class TaiyiAgent:
         if drains:
             await asyncio.gather(*drains, return_exceptions=True)
         await self.plugins.aclose()
+        await self.external_tool_results.aclose()
         await self.rest.aclose()
         otel = self._otel
         if otel is not None:
