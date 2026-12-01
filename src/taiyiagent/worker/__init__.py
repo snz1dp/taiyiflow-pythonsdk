@@ -34,6 +34,7 @@ from .subtasks import (
 from .tasks import (
     PlatformTaskReporter,
     TaskCancelledError,
+    TaskDetachedError,
     TaskExecutionState,
     TaskExecutor,
     TaskReporter,
@@ -56,6 +57,7 @@ __all__ = [
     "SubtaskOrchestrator",
     "SubtaskTask",
     "TaskCancelledError",
+    "TaskDetachedError",
     "TaskExecutionState",
     "TaskExecutor",
     "TaskReporter",

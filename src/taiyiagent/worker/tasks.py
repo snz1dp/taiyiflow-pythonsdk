@@ -34,12 +34,28 @@ class TaskCancelledError(Exception):
     pass
 
 
+class TaskDetachedError(Exception):
+    """Local-only shutdown detach (Phase 17.7, Java TaskDetachedException parity).
+
+    The worker releases its execution slot without cancelling or reporting the
+    platform run. The task stays RUNNING server-side and a restarted instance
+    re-adopts it. Never reported as a terminal task status.
+    """
+
+
 class TaskControl(Protocol):
     async def pause(self) -> None: ...
 
     async def resume(self) -> None: ...
 
     async def cancel(self) -> None: ...
+
+    async def detach(self) -> None:
+        """Local-only detach for worker shutdown/restart: stop occupying the
+        local execution slot without cancelling the platform run. Default
+        falls back to cancel for controls without detach support (Java
+        TaskControl.detach default method parity)."""
+        await self.cancel()
 
     def invalidate(self) -> None: ...
 
@@ -243,6 +259,13 @@ class TaskExecutor:
             raise
         except TaskCancelledError:
             return await self._complete_cancellation(execution)
+        except TaskDetachedError:
+            # Local shutdown detach: never report a terminal status; the
+            # platform run stays RUNNING for restart re-adoption.
+            async with execution.lock:
+                execution.state = TaskExecutionState.REPORT_UNKNOWN
+                execution.pending_status = None
+            return execution.state
         except Exception as exc:
             if execution.cancel_requested:
                 return await self._complete_cancellation(execution)
@@ -392,6 +415,53 @@ class TaskExecutor:
                 payload={},
             )
             await self.cancel(cancel)
+
+    async def detach_all(self) -> None:
+        """Local-only shutdown detach (Phase 17.7, Java TaskExecutor.detachAll).
+
+        Release local execution slots without cancelling or reporting to the
+        platform: tasks stay RUNNING server-side; a restarted instance
+        re-adopts frozen runs via waiting-task reconciliation and active runs
+        via attach/resume. Never use for user-requested cancels.
+        """
+        for execution in list(self._executions.values()):
+            if execution.terminal:
+                continue
+            control = execution.control
+            try:
+                if control is not None:
+                    await control.detach()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.warning("Local detach failed for %s", execution.key, exc_info=True)
+            if execution.runner is not None:
+                execution.runner.cancel()
+            async with execution.lock:
+                # REPORT_UNKNOWN is non-terminal and never reported; restart
+                # reconciliation re-establishes the authoritative state from
+                # the platform snapshot.
+                execution.state = TaskExecutionState.REPORT_UNKNOWN
+                execution.pending_status = None
+
+    async def complete_adopted(
+        self, task: TaskDispatch, result: JsonValue = None, error: str | None = None
+    ) -> TaskExecutionState | None:
+        """Terminal outcome for an adopted (restart-reconciled) task whose
+        original execute() loop unwound during the previous instance's local
+        detach (Phase 17.7, Java completeAdopted). Reports exactly once and
+        never re-executes the task."""
+        key = _task_key(task)
+        execution = self._executions.get(key)
+        if execution is None:
+            execution = _Execution(key, task)
+            self._executions[key] = execution
+        async with execution.lock:
+            if execution.terminal or execution.cancel_requested:
+                return execution.state
+        if error is None:
+            return await self._complete_success(execution, result)
+        return await self._complete_failure(execution, error)
 
     async def flush_unknown_reports(self) -> None:
         for execution in list(self._executions.values()):

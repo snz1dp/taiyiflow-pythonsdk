@@ -100,6 +100,14 @@ class WorkerHook:
     async def on_task_finish(self, task: TaskDispatch, state: TaskExecutionState) -> None:
         pass
 
+    async def on_task_waiting(self, task_id: str, waiting_call_ids: list[str]) -> None:
+        """Local-only observation of a tool_suspend freeze (Phase 17.7, TS-D).
+
+        The task stays RUNNING on the platform; final results must arrive via
+        the suspended-tool clients to keep the platform audit. No platform
+        progress is reported for this notification.
+        """
+
     async def on_error(self, stage: str, error: BaseException) -> None:
         pass
 
@@ -175,7 +183,12 @@ class WorkerRuntime:
         for task in tasks:
             task.cancel()
         if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            _, pending = await asyncio.wait(tasks, timeout=5.0)
+            for _task in pending:
+                # A runner that keeps swallowing cancellation must not block
+                # shutdown forever; its platform task was already detached
+                # locally (never cancelled server-side) by TaskExecutor.
+                log.warning("Worker task ignored cancellation during shutdown; abandoning")
         self._tasks.clear()
         self._state = WorkerState.OFFLINE
         self._offline.set()
@@ -202,6 +215,7 @@ class DigitalWorker:
         base_url: str,
         auth: WorkerAuth,
         workspace: str | Path,
+        service_base_url: str | None = None,
         identity: WorkerIdentity | None = None,
         display_name: str = "",
         role: WorkerRole = WorkerRole.COLLABORATION_WORKER,
@@ -248,6 +262,7 @@ class DigitalWorker:
         if identity is None and not display_name.strip():
             raise ConfigurationError("display_name is required for worker registration")
         self.base_url = base_url.rstrip("/")
+        self._service_base_url = service_base_url
         self.auth = auth
         self.identity = identity
         self.display_name = display_name or (identity.display_name if identity else "")
@@ -336,7 +351,11 @@ class DigitalWorker:
             self._new_agent,
             on_control=self._control_changed,
             mcp_resolver=self._subtask_mcp_resolver,
+            on_task_waiting=self._task_waiting,
+            on_adopted_success=self._adopted_success,
+            on_adopted_failure=self._adopted_failure,
         )
+        self._adopt_tasks: set[asyncio.Task[None]] = set()
         self._custom_handler = task_handler
         self._executor = TaskExecutor(self, self._reporter)
         self._collaboration = collaboration
@@ -404,7 +423,7 @@ class DigitalWorker:
                     connect_timeout=self.connect_timeout,
                 )
             self._collaboration.on_task_dispatch(self._dispatch)
-            self._collaboration.on_task_snapshot(self._executor.reconcile)
+            self._collaboration.on_task_snapshot(self._task_snapshot)
             self._collaboration.on_task_cancel(self._cancel)
             self._collaboration.on_resume_requested(self._resume_agent_loop)
             self._collaboration.on_connection_ready(self._connection_ready)
@@ -460,15 +479,24 @@ class DigitalWorker:
             return
         self._closed = True
         try:
-            # In-flight tasks report their terminal state while the collaboration link is
-            # still up; the link is closed only after they have settled.
+            # Local-only detach BEFORE draining (Phase 17.7, Java stop() parity):
+            # stopping/restarting the single container instance must NOT cancel
+            # platform tasks, and frozen (SUSPENDED/PAUSED) runs would never
+            # finish on their own — waiting for them to drain would deadlock.
+            # Detached runs stay RUNNING server-side and are re-adopted after
+            # restart; active runs recover via attach/resume. User-requested
+            # cancels still go through the task.cancel channel.
+            await self._executor.detach_all()
             if not await self._runtime.drain(self.drain_timeout):
                 await self._notify_error("drain", TimeoutError("Worker drain timed out"))
-                await self._executor.cancel_all("worker-stop")
             if self._collaboration is not None:
                 await self._collaboration.aclose()
         finally:
-            await self._executor.cancel_all("worker-stop")
+            adopt_tasks = list(self._adopt_tasks)
+            for pending in adopt_tasks:
+                pending.cancel()
+            if adopt_tasks:
+                await asyncio.gather(*adopt_tasks, return_exceptions=True)
             await self._runtime.aclose()
             await self._session_handler.aclose()
             closer = getattr(self._reporter, "aclose", None)
@@ -570,6 +598,39 @@ class DigitalWorker:
         # platform's redelivery is not swallowed (stricter than Java's catch-all here).
         await self._session_handler.resume_agent_loop(request, ack)
 
+    async def _task_waiting(self, task_id: str, waiting_call_ids: list[str]) -> None:
+        await self._notify("on_task_waiting", task_id, waiting_call_ids)
+
+    async def _adopted_success(self, task: TaskDispatch, result: JsonObject) -> None:
+        # TS-7c: adopted tasks report their terminal outcome through the same
+        # TaskExecutor path (idempotent, never re-executes).
+        await self._executor.complete_adopted(task, result)
+        state = self._executor.state_of(task)
+        if state is not None:
+            await self._notify("on_task_finish", task, state)
+            await self._emit_task_event("finished", task, state)
+
+    async def _adopted_failure(self, task: TaskDispatch, error: str) -> None:
+        await self._executor.complete_adopted(task, error=error)
+        state = self._executor.state_of(task)
+        if state is not None:
+            await self._notify("on_task_finish", task, state)
+            await self._emit_task_event("finished", task, state)
+
+    def _task_snapshot(self, snapshot: JsonObject) -> None:
+        self._executor.reconcile(snapshot)
+        # TS-D: a platform-RUNNING agent-session task may be frozen with
+        # waiting suspensions from before a restart. Probe read-only and
+        # adopt a passive SUSPENDED session; never replay declarations.
+        if snapshot.get("status") != "running":
+            return
+        task = TaskDispatch.from_payload(snapshot, "task")
+        if not _is_agent_session_task(task):
+            return
+        pending = asyncio.create_task(self._session_handler.adopt_waiting_task(task))
+        self._adopt_tasks.add(pending)
+        pending.add_done_callback(self._adopt_tasks.discard)
+
     async def _control_changed(self, task: TaskDispatch, control: object, registered: bool) -> None:
         if registered:
             await self._executor.register_control(task, control)  # type: ignore[arg-type]
@@ -660,6 +721,7 @@ class DigitalWorker:
     def _new_agent(self, flow_id: str) -> TaiyiAgent:
         agent = TaiyiAgent(
             base_url=self.base_url,
+            service_base_url=self._service_base_url,
             flow_id=flow_id,
             access_token=self._access_token,
             client_id=self.client_id,
@@ -799,6 +861,11 @@ class DigitalWorker:
 
 async def _ignore_progress(progress: JsonValue) -> None:
     return None
+
+
+def _is_agent_session_task(task: TaskDispatch) -> bool:
+    """Default routing predicate (Java DigitalWorker.isAgentSessionTask parity)."""
+    return task.task_kind in {"remote_task", "dialogue_subtask"} or task.task_type == "schedule"
 
 
 def _load_or_create_instance_id(workspace: Path) -> str:

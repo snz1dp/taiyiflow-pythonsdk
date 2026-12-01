@@ -108,7 +108,7 @@ agent = TaiyiAgent(
 )
 result = await agent.external_tool_results.submit_with_result_token(
     [SuspendedToolResultItem(correlation_id=corr, success=True, result=payload)],
-    submission_id="provider-submit-0001",     # 重试复用同一 id
+    submission_id="provider-submit-0001",  # 重试复用同一 id
     result_token=os.environ["TOOL_RESULT_TOKEN"],
 )
 ```

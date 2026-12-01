@@ -37,6 +37,7 @@ from .flow_run import (
 )
 from .protocol import StreamProtocolResolver
 from .rest import ExecutionController, RestClient, append_query, path_segment
+from .service_endpoints import resolve_service_base_url
 from .sse import SseStreamClient, parse_sse_event
 from .suspended import ExternalToolResultClient, SuspendedToolCallClient
 from .websocket import StreamClosedError, StreamConnectionError, WebSocketStreamClient
@@ -89,4 +90,5 @@ __all__ = [
     "append_query",
     "parse_sse_event",
     "path_segment",
+    "resolve_service_base_url",
 ]

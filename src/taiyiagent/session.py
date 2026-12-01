@@ -484,9 +484,31 @@ class AgentSession:
         await self._notify_stream_close("Cancelled by user")
         return result
 
+    def attach_waiting(self, run_id: str) -> AgentSession:
+        """Passively adopt a platform-confirmed waiting run after a restart
+        (Phase 17.7, Java AgentSession.attachWaiting parity).
+
+        Requires a fresh session (IDLE, no run identity). No stream is opened
+        and nothing is replayed: the platform resume notification drives
+        ``resume(checkpoint)`` later; ``cancel()`` still reaches the server.
+        """
+        if self._closed:
+            raise SessionClosedError("Session has been closed")
+        if self._state is not SessionState.IDLE:
+            raise SessionConflictError(f"Waiting adoption requires a fresh session: {self.state}")
+        if not self._context.adopt_waiting_run(run_id):
+            raise SessionConflictError("A run identity is already known; cannot adopt waiting run")
+        self._agent.sessions.register(self)
+        self._state = SessionState.SUSPENDED
+        return self
+
     async def interrupt(self) -> None:
         self._tool_cancellation.cancel()
         if self._terminal_notified:
+            return
+        if self._state in {SessionState.PAUSED, SessionState.SUSPENDED}:
+            # Frozen runs stay frozen server-side (Java interruptLocally frozen
+            # short-circuit): a local interrupt must not tear down the freeze.
             return
         self._stop_local(SessionState.INTERRUPTED, "Execution interrupted")
         await self._notify_interrupt("Execution interrupted")

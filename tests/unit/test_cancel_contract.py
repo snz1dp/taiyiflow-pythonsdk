@@ -336,7 +336,9 @@ async def test_cancel_during_pause_wakes_wait_without_resuming() -> None:
         await asyncio.wait_for(runner, 1)
     assert session.chat_calls == 1
     assert session.resume_calls == 0
-    assert session.cancel_calls == 0
+    # Phase 17.7: frozen runs (PAUSED/SUSPENDED) are cancellable server-side;
+    # cancel() marks unfinished calls cancelled at the cancel checkpoint.
+    assert session.cancel_calls == 1
 
 
 @pytest.mark.asyncio

@@ -72,6 +72,7 @@ from .transport import (
     StreamProtocolResolver,
     SuspendedToolCallClient,
     WebSocketStreamClient,
+    resolve_service_base_url,
 )
 from .transport.capabilities import (
     AgentAppClient,
@@ -115,6 +116,7 @@ class TaiyiAgent:
         access_token: Callable[[], str] | None = None,
         external_credential: Callable[[], str] | None = None,
         external_base_url: str | None = None,
+        service_base_url: str | None = None,
         credential_headers: Mapping[str, str] | None = None,
         timeout: float = 30.0,
         connect_timeout: float = 10.0,
@@ -182,6 +184,11 @@ class TaiyiAgent:
         if state_dir is not None and outbox is not None:
             raise ConfigurationError("state_dir and outbox are mutually exclusive")
         self.base_url = base_url.rstrip("/")
+        # Service-channel base URL (gateway ``jwt: /taiyi/backend/api`` route,
+        # Phase 17.7 / Java c396989): explicit configuration wins; otherwise a
+        # trailing /taiyi/composer segment is replaced with /taiyi/backend and
+        # non-gateway base URLs are reused unchanged.
+        self.service_base_url = resolve_service_base_url(self.base_url, service_base_url)
         self.flow_id = flow_id.strip() if flow_id is not None else None
         self.workspace = Path(workspace or Path.cwd()).expanduser().absolute()
         self.connect_timeout = connect_timeout
@@ -232,12 +239,13 @@ class TaiyiAgent:
         # agent's own credential is an SSO token. Defaults to the agent's
         # credential supplier. The result token is passed per call and never
         # held by the client.
-        # ``external_base_url`` overrides the route base when the external
-        # channel goes through a different gateway route than the agent's own
-        # (e.g. agent on the composer SSO route, backfill on the backend JWT
-        # route). Defaults to the agent's base_url.
+        # Route base precedence (Phase 17.7): explicit ``external_base_url``
+        # wins; otherwise the service-channel address ``service_base_url``
+        # (explicit or derived: trailing /taiyi/composer -> /taiyi/backend,
+        # non-gateway base URLs reused). The composer SSO route cannot pass a
+        # gateway JWT, so external backfill defaults to the service channel.
         self.external_tool_results = ExternalToolResultClient(
-            external_base_url or self.base_url,
+            external_base_url or self.service_base_url,
             external_credential if external_credential is not None else self._access_token,
             timeout=timeout,
         )

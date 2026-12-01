@@ -58,6 +58,7 @@ def build_worker(config: WorkerConfig, secrets: Mapping[str, str]) -> DigitalWor
     )
     return DigitalWorker(
         base_url=config.base_url,
+        service_base_url=config.service_base_url or None,
         auth=config.create_auth(secrets),
         workspace=config.workspace,
         identity=identity,

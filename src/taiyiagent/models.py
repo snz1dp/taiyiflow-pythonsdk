@@ -580,6 +580,11 @@ class RunContext(WireModel):
     client_skill_packages: list[dict[str, Any]] = Field(default_factory=list)
     requested_skill_names: list[str] = Field(default_factory=list)
     skill_diagnostics: list[str] = Field(default_factory=list)
+    # Observation-only suspension tracking (Phase 17.7, Java RunContext parity):
+    # waiting/uncertain call ids from tool_call_status and agent_loop_waiting
+    # events. Never fed back into resume requests or recovery decisions.
+    waiting_call_ids: list[str] = Field(default_factory=list)
+    uncertain_call_ids: list[str] = Field(default_factory=list)
 
     def begin(self, request: ChatRequest) -> None:
         self.run_id = request.run_id
@@ -601,6 +606,8 @@ class RunContext(WireModel):
         snapshot.copy_options_from(request)
         self.options_snapshot = snapshot
         self.persisted = False
+        self.waiting_call_ids = []
+        self.uncertain_call_ids = []
 
     def next_recovery_generation(self) -> int:
         self.recovery_generation += 1
@@ -660,6 +667,48 @@ class RunContext(WireModel):
         version = event.data.get("checkpoint_version")
         if isinstance(version, int) and not isinstance(version, bool):
             self.checkpoint_version = version
+        status = event.tool_call_status
+        if status is not None:
+            call_id = _nonblank(status.get("call_id"))
+            call_status = _nonblank(status.get("status"))
+            if call_id is not None:
+                if call_status == "waiting":
+                    if call_id not in self.waiting_call_ids:
+                        self.waiting_call_ids.append(call_id)
+                elif call_status == "uncertain":
+                    if call_id not in self.uncertain_call_ids:
+                        self.uncertain_call_ids.append(call_id)
+                elif call_status is not None:
+                    # Any other status (success/error/cancelled/...) resolves the wait.
+                    if call_id in self.waiting_call_ids:
+                        self.waiting_call_ids.remove(call_id)
+                    if call_id in self.uncertain_call_ids:
+                        self.uncertain_call_ids.remove(call_id)
+        elif event.is_agent_loop_waiting:
+            self._replace_ids(self.waiting_call_ids, event.data.get("waiting_call_ids"))
+            self._replace_ids(self.uncertain_call_ids, event.data.get("uncertain_call_ids"))
+
+    @staticmethod
+    def _replace_ids(target: list[str], values: Any) -> None:
+        if not isinstance(values, list):
+            return
+        replacement = [item for item in values if _nonblank(item) is not None]
+        target[:] = replacement
+
+    def adopt_waiting_run(self, run_id: str) -> bool:
+        """Restart reconciliation of a platform-confirmed waiting freeze
+        (Phase 17.7, Java RunContext.adoptWaitingRun parity).
+
+        Only valid while no run identity is known locally. Deliberately does
+        not adopt the snapshot's call ids: they may be stale after a restart
+        and could wrongly re-trigger the missed-event freeze fallback.
+        """
+        if self.run_id is not None or not run_id.strip():
+            return False
+        self.run_id = run_id
+        self.waiting_call_ids = []
+        self.uncertain_call_ids = []
+        return True
 
 
 def _nonblank(value: Any) -> str | None:

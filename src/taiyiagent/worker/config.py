@@ -335,6 +335,11 @@ class WorkerConfig:
     auth: WorkerAuthConfig
     identity: WorkerIdentityConfig
     workspace: Path
+    # Service-channel base URL for external tool-result backfill (worker.yml
+    # ``service-base-url``, gateway jwt: /taiyi/backend/api route). Optional:
+    # when unset, derived from base_url (trailing /taiyi/composer ->
+    # /taiyi/backend); see taiyiagent.transport.resolve_service_base_url.
+    service_base_url: str = ""
     client_id: str = ""
     device_id: str = ""
     recovery_policy: RecoveryPolicy = RecoveryPolicy.AUTO
@@ -392,6 +397,7 @@ class WorkerConfig:
                     abilities=_strings(identity_values.get("abilities")),
                 ),
                 workspace=_required_path(values, "workspace"),
+                service_base_url=_text(values, "service_base_url"),
                 client_id=_text(values, "client_id"),
                 device_id=_text(values, "device_id"),
                 recovery_policy=_enum(

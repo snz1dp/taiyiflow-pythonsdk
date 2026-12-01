@@ -640,7 +640,10 @@ async def _worker_with_inflight_task(
 
 
 @pytest.mark.asyncio
-async def test_shutdown_drains_inflight_tasks_before_closing_the_connection(tmp_path: Path) -> None:
+async def test_shutdown_detaches_inflight_tasks_without_terminal_reports(tmp_path: Path) -> None:
+    # Phase 17.7 (Java stop()/detachAll parity): stopping the single container
+    # instance must NOT cancel or terminally report platform tasks. Detached
+    # runs stay RUNNING server-side for restart re-adoption.
     trace = Trace()
     worker, collaboration, handler = await _worker_with_inflight_task(tmp_path, trace)
     health = json.dumps(worker.health_status())
@@ -658,7 +661,6 @@ async def test_shutdown_drains_inflight_tasks_before_closing_the_connection(tmp_
     assert trace.events == [
         "running",
         "execute",
-        "success",
         "connection-closed",
         "resources-released",
     ]
@@ -682,20 +684,41 @@ async def test_reconnect_during_shutdown_does_not_resume_accepting_tasks(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_drain_timeout_cancels_and_reports_before_closing_the_connection(
-    tmp_path: Path,
-) -> None:
+async def test_drain_timeout_never_cancels_platform_tasks(tmp_path: Path) -> None:
+    # Phase 17.7: a stuck local runner may delay drain, but shutdown must never
+    # cancel platform tasks; the runtime forces local cleanup afterwards.
     trace = Trace()
-    worker, collaboration, _ = await _worker_with_inflight_task(tmp_path, trace, drain_timeout=0.05)
+    worker, collaboration, handler = await _worker_with_inflight_task(
+        tmp_path, trace, drain_timeout=0.05
+    )
 
-    await asyncio.wait_for(worker.aclose(), 5)
+    # Simulate a runtime task that ignores cancellation (e.g. shielding a
+    # critical section): drain times out but shutdown must proceed without
+    # cancelling or reporting the platform task.
+    stubborn_started = asyncio.Event()
+    stubborn_stop = asyncio.Event()
+
+    async def stubborn() -> None:
+        stubborn_started.set()
+        while not stubborn_stop.is_set():
+            try:
+                await asyncio.shield(asyncio.sleep(0.02))
+            except asyncio.CancelledError:
+                continue
+
+    worker._runtime.submit(stubborn)  # noqa: SLF001
+    await asyncio.wait_for(stubborn_started.wait(), 1)
+
+    try:
+        await asyncio.wait_for(worker.aclose(), 15)
+    finally:
+        stubborn_stop.set()
     assert collaboration.closed
     assert [stage for stage, _ in trace.errors] == ["drain"]
     assert isinstance(trace.errors[0][1], TimeoutError)
     assert trace.events == [
         "running",
         "execute",
-        "cancelled",
         "connection-closed",
         "resources-released",
     ]
