@@ -26,6 +26,8 @@
 
 ### 修复
 
+- 文件上传契约对齐后端（对齐 Java SDK R4 修复 `8275dca`）：`FileClient.upload` 的 `session_id` 由 multipart 表单字段改为 **query 参数**（后端 FastAPI bare str 声明，表单字段会被忽略导致 422）；上传响应解析兼容 camelCase `flowId`（后端 `UploadFileResponse` 的 Pydantic serialization alias，此前只认 `flow_id` 会误报缺失）与 snake_case `flow_id`。媒体理解插件与 Worker `upload_artifact` 复用同一客户端，一并生效。
+- 协同任务状态机对齐（对齐 Java SDK R5 D-STATE 修复 `8275dca`）：平台生命周期为 `dispatched → acknowledged → running → success`，带 `expected_version` 时严格校验流转。`CollaborationTaskClient` 新增 `acknowledged()`（dispatched → acknowledged）与 `progress()`（仅 `status_payload`、不带 `status`，避免 `running → running` 409）；`PlatformTaskReporter.running(task, progress)` 带进度时改走进度回报，不带进度保持 `status=running` 流转；`TaskReporter` 协议补 `acknowledged()` 默认回退 `running`（兼容自定义 reporter）。执行器仍只回报 running——派单受理时的 WS `task.ack` 已把任务置 acknowledged，不再 REST 重复回报（409）。定时任务无 acknowledged 生命周期，沿用 running 语义。
 - 协同 WS 握手补 `Authorization: Bearer` 头（对齐 Java SDK R5 修复）：生产网关对协同 WS 握手只认 Bearer 头，不识别 `__TOKEN__` query，此前仅带 query 的连接经网关时无法完成身份认证；现每次连接/重连动态取最新令牌注入 Bearer 头（`credential_headers` 显式提供的 Authorization 优先），`__TOKEN__` query 保留以兼容直连后端。直连后端（无网关）时协同 WS 身份解析只读凭证头，需通过 `credential_headers` 提供 `X-Credential-Username` 等身份头，详见[部署指南](docs/deployment.md)。
 
 - AUTO 高危守卫补间接执行盲区（跨 SDK 对齐提案 M2，决策 D2-A，保守粒度）：`find -exec/-execdir/-ok/-okdir` 与 `find -delete` 一律拒绝；`git -c`/`--config-env` 注入可执行配置键（`alias.*`、`core.pager/editor/sshCommand/fsmonitor`、`diff.external`、`filter.*.clean/smudge/process`、`credential.helper`）拒绝，`!` 前缀 alias 定义体另按现有守卫递归复查；`eval`/`env -S` 嵌套内的间接执行同样拦截。良性用法（`find . -name '*.py'`、`git -c color.ui=always status`、`git log`）不受影响；确需被拦形式时切换 `CONFIRM` 或配置显式 allow 规则。

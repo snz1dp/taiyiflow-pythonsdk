@@ -10,7 +10,7 @@ from typing import TypeAlias, cast
 
 from ..errors import ApiError, ConfigurationError, ProtocolError
 from .config import FlowMetadata, ServiceConfig
-from .rest import RestClient, path_segment
+from .rest import RestClient, append_query, path_segment
 
 JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
 JsonObject: TypeAlias = dict[str, JsonValue]
@@ -269,13 +269,18 @@ class FileClient:
     ) -> UploadedFile:
         source = Path(file)
         await _validate_upload(source, limits, allowed_extensions)
-        fields: dict[str, object] = {"session_id": session_id}
+        # Backend declares session_id as a query parameter (FastAPI bare str),
+        # not a form field (Java R4 fix, 8275dca).
+        fields: dict[str, object] = {}
         if remote_path and remote_path.strip():
             fields["file_path"] = remote_path
         content_type = mimetypes.guess_type(source.name)[0] or "application/octet-stream"
         response = _object(
             await self._rest.post_multipart(
-                f"/api/v1/agents/upload/{path_segment(flow_id)}",
+                append_query(
+                    f"/api/v1/agents/upload/{path_segment(flow_id)}",
+                    {"session_id": session_id},
+                ),
                 fields=fields,
                 field_name="file",
                 filename=source.name,
@@ -284,7 +289,9 @@ class FileClient:
             ),
             "Upload file",
         )
-        uploaded_flow_id = response.get("flow_id")
+        # Backend UploadFileResponse serializes camelCase flowId (Pydantic
+        # serialization alias); accept snake_case for forward compatibility.
+        uploaded_flow_id = response.get("flow_id", response.get("flowId"))
         file_path = response.get("file_path")
         if not isinstance(uploaded_flow_id, str) or not isinstance(file_path, str):
             raise ProtocolError("Upload file response is missing flow_id or file_path")
@@ -398,6 +405,17 @@ class CollaborationTaskClient:
         _put_version(payload, expected_version)
         return _json(await self._rest.post(self._path(task_id) + "/cancel", payload))
 
+    async def acknowledged(self, task_id: str, *, expected_version: int | None = None) -> JsonValue:
+        """Report dispatched -> acknowledged (Java R5 D-STATE, 8275dca).
+
+        The platform lifecycle is dispatched -> acknowledged -> running ->
+        success; with expected_version the transition is validated strictly,
+        so dispatched cannot jump straight to running (409).
+        """
+        payload: JsonObject = {"status": "acknowledged"}
+        _put_version(payload, expected_version)
+        return _json(await self._rest.patch(self._path(task_id), payload))
+
     async def running(
         self,
         task_id: str,
@@ -406,6 +424,25 @@ class CollaborationTaskClient:
         expected_version: int | None = None,
     ) -> JsonValue:
         payload: JsonObject = {"status": "running"}
+        if progress is not None:
+            payload["status_payload"] = _object_payload(progress, "progress")
+        _put_version(payload, expected_version)
+        return _json(await self._rest.patch(self._path(task_id), payload))
+
+    async def progress(
+        self,
+        task_id: str,
+        progress: JsonValue = None,
+        *,
+        expected_version: int | None = None,
+    ) -> JsonValue:
+        """In-flight progress update: status_payload only, no status field.
+
+        The platform rejects running -> running transitions (409); omitting
+        status skips the transition check and only advances version/progress
+        (Java R5 D-STATE, 8275dca).
+        """
+        payload: JsonObject = {}
         if progress is not None:
             payload["status_payload"] = _object_payload(progress, "progress")
         _put_version(payload, expected_version)

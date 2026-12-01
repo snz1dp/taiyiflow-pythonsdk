@@ -255,11 +255,12 @@ async def test_collaboration_status_payloads_and_expected_versions() -> None:
         await client.get("task")
         await client.list(filters={"status": "pending"})
         await client.cancel("task", "request", expected_version=2)
+        await client.acknowledged("task", expected_version=3)
         await client.running("task")
-        await client.running("task", {"percent": 50}, expected_version=3)
-        await client.success("task", "done", expected_version=4)
-        await client.failure("task", " ", expected_version=5)
-        await client.cancelled("task", "cancel-request", expected_version=6)
+        await client.progress("task", {"percent": 50}, expected_version=4)
+        await client.success("task", "done", expected_version=5)
+        await client.failure("task", " ", expected_version=6)
+        await client.cancelled("task", "cancel-request", expected_version=7)
     finally:
         await client._rest.aclose()
     assert collection_route.call_count == 2
@@ -269,12 +270,14 @@ async def test_collaboration_status_payloads_and_expected_versions() -> None:
         "expected_version": 2,
     }
     bodies = [json.loads(call.request.content) for call in update_route.calls]
-    assert bodies[0] == {"status": "running"}
-    assert bodies[1]["status_payload"] == {"percent": 50}
-    assert bodies[2]["result_payload"] == {"result": "done"}
-    assert bodies[3]["error_message"] == "Task execution failed"
-    assert bodies[4]["status_payload"] == {"cancel_request_id": "cancel-request"}
-    assert [body["expected_version"] for body in bodies[1:]] == [3, 4, 5, 6]
+    assert bodies[0] == {"status": "acknowledged", "expected_version": 3}
+    assert bodies[1] == {"status": "running"}
+    # Progress updates carry status_payload only, no status field (D-STATE).
+    assert bodies[2] == {"status_payload": {"percent": 50}, "expected_version": 4}
+    assert bodies[3]["result_payload"] == {"result": "done"}
+    assert bodies[4]["error_message"] == "Task execution failed"
+    assert bodies[5]["status_payload"] == {"cancel_request_id": "cancel-request"}
+    assert [body["expected_version"] for body in bodies[3:]] == [5, 6, 7]
 
 
 @pytest.mark.asyncio
@@ -285,10 +288,14 @@ async def test_file_upload_and_download(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST":
             assert request.url.path == "/api/v1/agents/upload/flow"
-            assert b'name="session_id"' in request.content
+            # Backend declares session_id as a query parameter (FastAPI bare
+            # str), not a form field (Java R4 fix, 8275dca).
+            assert request.url.params["session_id"] == "session"
+            assert b'name="session_id"' not in request.content
             assert b'name="file_path"' in request.content
             assert b'name="file"; filename="hello.txt"' in request.content
-            return httpx.Response(201, json={"flow_id": "flow", "file_path": "flow/session/a.txt"})
+            # Backend UploadFileResponse serializes camelCase flowId (alias).
+            return httpx.Response(201, json={"flowId": "flow", "file_path": "flow/session/a.txt"})
         assert request.url.raw_path == b"/api/v1/agents/download/flow/session/folder/a%20b.txt"
         return httpx.Response(200, content=b"downloaded")
 

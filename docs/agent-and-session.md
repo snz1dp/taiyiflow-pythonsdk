@@ -217,10 +217,10 @@ async with TaiyiAgent(...) as agent:
 | `session_groups` | 会话分组查询、创建、更新、删除与移动会话 |
 | `models` | Flow 可用模型列表 |
 | `skills` / `memories` / `config` | 技能、记忆与服务端配置 |
-| `files` | 文件上传与下载 |
+| `files` | 文件上传与下载；`session_id` 走 query 参数（后端 FastAPI bare str 契约），上传响应兼容 camelCase `flowId`（Pydantic alias）与 snake_case `flow_id` |
 | `flow_metadata_api` | Flow Metadata；也可使用 `get_flow_metadata()` 缓存接口 |
 | `mcp_servers` | 平台 MCP server 配置 |
-| `collaboration_tasks` / `schedules` | 协同任务与定时任务 |
+| `collaboration_tasks` / `schedules` | 协同任务与定时任务；任务状态机 `dispatched → acknowledged → running → success`，`acknowledged()` 回报受理、`progress()` 仅更新 `status_payload`（不带 `status`，避免 `running → running` 409） |
 | `execution` | run 执行控制与可恢复 checkpoint |
 | `tool_call_records` | 平台工具调用记录查询（死信对账依据） |
 | `notifications` | 平台通知 REST 兜底：`recent(limit)`、`mark_read(notification_id)` |

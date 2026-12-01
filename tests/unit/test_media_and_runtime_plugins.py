@@ -85,7 +85,9 @@ async def test_image_upload_uses_business_flow_and_understanding_uses_image_flow
     assert result.success
     assert result.result["text"] == "visible text"
     assert result.result["uploaded_files"][0]["remote_path"] == "remote/image.png"
-    assert b'name="session_id"\r\n\r\nsession-1' in upload.calls[0].request.content
+    # session_id travels as a query parameter, not a form field (Java R4 fix).
+    assert upload.calls[0].request.url.params["session_id"] == "session-1"
+    assert b'name="session_id"' not in upload.calls[0].request.content
     request_body = json.loads(submitted.calls[0].request.content)
     assert request_body["async"] is True
     assert request_body["files"] == ["remote/image.png"]

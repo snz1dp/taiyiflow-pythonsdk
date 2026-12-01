@@ -403,7 +403,7 @@ def reporter_for(rest_client: httpx.AsyncClient) -> PlatformTaskReporter:
 
 @respx.mock
 async def test_reporter_running_success_with_version_guard() -> None:
-    snapshot = {"status": "pending", "version": 7}
+    snapshot = {"status": "acknowledged", "version": 7}
     respx.get(TASK_PATH).mock(return_value=httpx.Response(200, json=snapshot))
     patch = respx.patch(TASK_PATH).mock(return_value=httpx.Response(200, json={}))
     async with httpx.AsyncClient() as client:
@@ -411,13 +411,45 @@ async def test_reporter_running_success_with_version_guard() -> None:
         await reporter.running(dispatch(), {"percent": 10})
         await reporter.success(dispatch(), {"answer": 42})
     bodies = [json.loads(call.request.content) for call in patch.calls]
+    # D-STATE (Java 8275dca): running with progress is an in-flight progress
+    # update — status_payload only, no status field (running -> running 409).
     assert bodies[0] == {
-        "status": "running",
         "status_payload": {"percent": 10},
         "expected_version": 7,
     }
     assert bodies[1]["status"] == "success"
     assert bodies[1]["result_payload"] == {"answer": 42}
+
+
+@respx.mock
+async def test_reporter_acknowledged_and_running_transition() -> None:
+    respx.get(TASK_PATH).mock(
+        side_effect=[
+            httpx.Response(200, json={"status": "dispatched", "version": 2}),
+            httpx.Response(200, json={"status": "acknowledged", "version": 3}),
+        ]
+    )
+    patch = respx.patch(TASK_PATH).mock(return_value=httpx.Response(200, json={}))
+    async with httpx.AsyncClient() as client:
+        reporter = reporter_for(client)
+        await reporter.acknowledged(dispatch())
+        await reporter.running(dispatch())
+    bodies = [json.loads(call.request.content) for call in patch.calls]
+    assert bodies[0] == {"status": "acknowledged", "expected_version": 2}
+    # Without progress, running keeps status=running (acknowledged -> running).
+    assert bodies[1] == {"status": "running", "expected_version": 3}
+
+
+@respx.mock
+async def test_reporter_acknowledged_schedule_keeps_running() -> None:
+    report = respx.post(f"{BASE}/api/v1/agents/client/schedules/runs/run-1/report").mock(
+        return_value=httpx.Response(200, json={})
+    )
+    task = dispatch("sched", task_type="schedule", run_record_id="run-1")
+    async with httpx.AsyncClient() as client:
+        reporter = reporter_for(client)
+        await reporter.acknowledged(task)
+    assert json.loads(report.calls[0].request.content) == {"status": "running"}
 
 
 @respx.mock

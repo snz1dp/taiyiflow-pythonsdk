@@ -11,6 +11,7 @@ sequenceDiagram
     participant H as Task Handler
     participant A as Approval Adapter
     P->>W: task.dispatch
+    W->>P: WS task.ack（平台置 acknowledged）
     W->>P: running 回报
     alt running 回报成功
         W->>H: execute(task, progress)
@@ -28,7 +29,7 @@ sequenceDiagram
 - 自定义 task handler 优先；默认任务路由到 Flow 会话，同 flow + session 串行。
 - `concurrency` 限制同时执行的操作数，超出并发的已接任务进入有界队列。
 - `execution.stream-idle-timeout`（默认 1200 秒，0 关闭空闲检查）与 `execution.tool-execution-timeout`（可选，仅大于推导值时生效）透传给每个 Flow 会话的流空闲看门狗；工具执行期按 `max(31 分钟, 注册工具最大时长 + 60 秒)` 推导，见 [Agent 与 Session](agent-and-session.md)。
-- 任务必须先成功回报 running 才执行。
+- 任务必须先成功回报 running 才执行。平台任务状态机为 `dispatched → acknowledged → running → success`（带 `expected_version` 时严格校验流转）：派单受理后协同连接自动发送 WS `task.ack`，平台据此置 `acknowledged`；执行器随后只回报 `running`（`acknowledged → running`），不再 REST 回报 `acknowledged`，也不从 `dispatched` 直跳 `running`（两者均 409）。运行中进度回报只更新 `status_payload`、不带 `status` 字段（平台不允许 `running → running` 流转）；`CollaborationTaskClient` 提供 `acknowledged()`/`progress()` 薄封装，`TaskReporter.acknowledged()` 默认回退 `running` 以兼容自定义 reporter。定时任务无 acknowledged 生命周期，沿用 running 语义。
 - 取消契约：取消先于派单到达时进入有界 pending-cancel 登记（超容量驱逐最旧并告警），派单登记时应用；启动入口、running 回报成功后开流前、success 回报前三处复查取消标记；控制注册时同步重放已登记的取消/暂停，注册失效或终态时使控制失效。重复 cancel_request_id 幂等，版本回退拒绝，终态不再取消。
 - 平台驱动恢复：`agent_loop.resume_requested` 经 per-session 闸门串行处理；执行中回 `already_running`，无匹配检查点或 run 不符回 `ignored_stale`，Worker PAUSED/OFFLINE 回 `ignored_stopped`；`accepted` 仅在首个流事件后回执。恢复流由会话执行持有的后台任务消费，关闭时统一取消。
 - 连接 ready 后先补传 Outbox 与死信对账，再执行单飞并行恢复轮（每会话独立任务，单会话失败计入 pending 不中断整轮，MANUAL 策略下同样生效），最后上线接任务。恢复受 checkpoint 租约保护，见 [执行控制与恢复](execution-control.md)。

@@ -56,6 +56,17 @@ class WorkerTaskHandler(Protocol):
 
 
 class TaskReporter(Protocol):
+    async def acknowledged(self, task: TaskDispatch) -> None:
+        """Report dispatched -> acknowledged (Java R5 D-STATE, 8275dca).
+
+        The platform lifecycle is dispatched -> acknowledged -> running ->
+        success. The WS ``task.ack`` sent on dispatch acceptance already moves
+        the task to acknowledged, so TaskExecutor only reports running;
+        custom reporters may override this for REST-only flows. The default
+        falls back to running for compatibility.
+        """
+        await self.running(task)
+
     async def running(self, task: TaskDispatch, progress: JsonValue = None) -> None: ...
 
     async def success(self, task: TaskDispatch, result: JsonValue) -> None: ...
@@ -201,6 +212,12 @@ class TaskExecutor:
         if cancelled:
             return await self._complete_cancellation(execution)
         try:
+            # Java R5 D-STATE (8275dca): the platform lifecycle is
+            # dispatched -> acknowledged -> running -> success. The WS
+            # task.ack sent on dispatch acceptance already moved the task to
+            # acknowledged, so only report running here (acknowledged ->
+            # running). Never REST-report acknowledged again (409), and never
+            # jump dispatched -> running (409).
             await self._reporter.running(execution.task)
         except asyncio.CancelledError:
             if not execution.cancel_requested:
@@ -522,11 +539,25 @@ class PlatformTaskReporter:
         self._tasks = CollaborationTaskClient(self._rest)
         self._schedules = ScheduleClient(self._rest)
 
+    async def acknowledged(self, task: TaskDispatch) -> None:
+        if _is_schedule(task):
+            # Schedules have no acknowledged lifecycle; keep running semantics.
+            await self._report_schedule(task, {"status": "running"})
+            return
+        await self._report_task(task, "acknowledged")
+
     async def running(self, task: TaskDispatch, progress: JsonValue = None) -> None:
         if _is_schedule(task):
             await self._report_schedule(task, {"status": "running"})
             return
-        await self._report_task(task, "running", progress=progress)
+        # Java R5 D-STATE (8275dca): a running report with progress is an
+        # in-flight progress update; the platform rejects running -> running
+        # (409), so send status_payload only (no status). Without progress it
+        # is the acknowledged -> running transition and keeps status=running.
+        if progress is not None:
+            await self._report_task(task, "progress", progress=progress)
+        else:
+            await self._report_task(task, "running")
 
     async def success(self, task: TaskDispatch, result: JsonValue) -> None:
         payload = _object_payload(result, "result")
@@ -583,8 +614,14 @@ class PlatformTaskReporter:
                     version if isinstance(version, int) and not isinstance(version, bool) else None
                 )
                 try:
-                    if status == "running":
-                        await self._tasks.running(task.task_id, progress, expected_version=expected)
+                    if status == "acknowledged":
+                        await self._tasks.acknowledged(task.task_id, expected_version=expected)
+                    elif status == "running":
+                        await self._tasks.running(task.task_id, expected_version=expected)
+                    elif status == "progress":
+                        await self._tasks.progress(
+                            task.task_id, progress, expected_version=expected
+                        )
                     elif status == "success":
                         await self._tasks.success(task.task_id, result, expected_version=expected)
                     elif status == "failed":
