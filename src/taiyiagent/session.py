@@ -572,6 +572,13 @@ class AgentSession:
         self._terminal_notified = False
         self._terminal_stream_error = None
         self._suspension_observed = False
+        # A real resume/restart supersedes the attach snapshot; its terminal close is
+        # authoritative. attach() keeps the snapshot observable so its run_finished=true
+        # close is not misread DONE (Java d6aa402 D-AI2-SNAPSHOT). A fresh start clears
+        # the snapshot via RunContext.begin(); only resume needs the explicit consume
+        # (Java restart mode maps to Python's start template path).
+        if request.execution_mode == "resume":
+            self._context.consume_snapshot()
         self._otel_chat_span = None
         otel = self._agent._otel
         if otel is not None:
@@ -742,6 +749,25 @@ class AgentSession:
                                 SessionState.SUSPENDED,
                                 "Execution is waiting for external tool results",
                             )
+                        elif (
+                            request.execution_mode == "attach"
+                            and self._context.is_snapshot_resumable
+                        ):
+                            # Attach to a network-frozen run (Java d6aa402): the run_snapshot
+                            # proved run_status=ready with a ready auto-resumable checkpoint,
+                            # and the attach stream closes with run_finished=true merely
+                            # because the subscription ended (the producer loop is not
+                            # executing). The model has NOT continued — only an explicit
+                            # resume(checkpoint) drives it forward. Settle DISCONNECTED
+                            # (recoverable) instead of a false DONE so the caller/worker can
+                            # discover the checkpoint and resume; AUTO recovery resumes it.
+                            try:
+                                request = await self._disconnected(
+                                    stream, "attach-snapshot-resumable"
+                                )
+                            except _RecoveryFinished:
+                                return
+                            continue
                         else:
                             await self._finish(SessionState.DONE, "Execution completed")
                         return

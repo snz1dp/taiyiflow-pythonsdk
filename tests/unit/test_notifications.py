@@ -10,7 +10,7 @@ from taiyiagent import ApiError, NotificationClient, TaiyiAgent
 from taiyiagent.transport import RestClient
 
 BASE = "https://example.test"
-RECENT_PATH = f"{BASE}/api/v1/agents/client/notifications/recent"
+RECENT_PATH = f"{BASE}/api/v1/client/notifications/recent"
 
 
 def delivery_node() -> dict[str, object]:
@@ -92,16 +92,16 @@ async def test_recent_tolerates_missing_and_invalid_items() -> None:
 
 @respx.mock
 async def test_mark_read_posts_notification_id_and_surfaces_missing() -> None:
-    route = respx.post(f"{BASE}/api/v1/agents/client/notifications/n-1/read").mock(
+    route = respx.post(f"{BASE}/api/v1/client/notifications/n-1/read").mock(
         return_value=httpx.Response(
             200,
             json={"notification_id": "n-1", "read_at": "2026-11-21T11:00:00+00:00"},
         )
     )
-    empty = respx.post(f"{BASE}/api/v1/agents/client/notifications/n-2/read").mock(
+    empty = respx.post(f"{BASE}/api/v1/client/notifications/n-2/read").mock(
         return_value=httpx.Response(200, json={})
     )
-    missing = respx.post(f"{BASE}/api/v1/agents/client/notifications/missing/read").mock(
+    missing = respx.post(f"{BASE}/api/v1/client/notifications/missing/read").mock(
         return_value=httpx.Response(404, json={"detail": "客户端通知不存在或已过期"})
     )
     client = NotificationClient(RestClient(BASE, api_key="key"))

@@ -44,6 +44,10 @@ async for event in await session.resume(checkpoint):
 
 没有可恢复 checkpoint 时应明确失败或交由人工处理，不能改成 `chat()` 伪装恢复。
 
+### attach 到冻结快照不误判完成
+
+attach 时后端会下发 `run_snapshot` 权威态（`run_status` + 最新 checkpoint）。若快照证明 run 冻结在可自动续跑的 ready 检查点（网络冻结场景），attach 流的 `close {run_finished:true}` 只是订阅结束，模型并未继续执行：MANUAL 下会话落 `DISCONNECTED`（可继续 attach 或 `resume(checkpoint)`），AUTO 直接走检查点恢复；`resume()` 或新 start 开始后快照即被消费，恢复执行自身的终态 close 才判 DONE。快照兜底仅限 attach 模式的流：resume 流的终态 close 一律权威判 DONE（即使平台检查点列表消费滞后仍列出同一 ready 检查点），不会反复重连重跑；后续 attach 收到新 `run_snapshot` 会重置消费标志。`run_status=running` 的快照不触发该分支。协议细节见[传输协议参考](protocol.md#attach-快照恢复语义run_snapshot)。
+
 ## MANUAL 与 AUTO
 
 默认 `MANUAL`，由调用方决定何时 attach、resume、retry 或 repeat。

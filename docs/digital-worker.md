@@ -31,7 +31,9 @@ sequenceDiagram
 - `execution.stream-idle-timeout`（默认 1200 秒，0 关闭空闲检查）与 `execution.tool-execution-timeout`（可选，仅大于推导值时生效）透传给每个 Flow 会话的流空闲看门狗；工具执行期按 `max(31 分钟, 注册工具最大时长 + 60 秒)` 推导，见 [Agent 与 Session](agent-and-session.md)。
 - 任务必须先成功回报 running 才执行。平台任务状态机为 `dispatched → acknowledged → running → success`（带 `expected_version` 时严格校验流转）：派单受理后协同连接自动发送 WS `task.ack`，平台据此置 `acknowledged`；执行器随后只回报 `running`（`acknowledged → running`），不再 REST 回报 `acknowledged`，也不从 `dispatched` 直跳 `running`（两者均 409）。运行中进度回报只更新 `status_payload`、不带 `status` 字段（平台不允许 `running → running` 流转）；`CollaborationTaskClient` 提供 `acknowledged()`/`progress()` 薄封装，`TaskReporter.acknowledged()` 默认回退 `running` 以兼容自定义 reporter。定时任务无 acknowledged 生命周期，沿用 running 语义。
 - 取消契约：取消先于派单到达时进入有界 pending-cancel 登记（超容量驱逐最旧并告警），派单登记时应用；启动入口、running 回报成功后开流前、success 回报前三处复查取消标记；控制注册时同步重放已登记的取消/暂停，注册失效或终态时使控制失效。重复 cancel_request_id 幂等，版本回退拒绝，终态不再取消。
-- 平台驱动恢复：`agent_loop.resume_requested` 经 per-session 闸门串行处理；执行中回 `already_running`，无匹配检查点或 run 不符回 `ignored_stale`，Worker PAUSED/OFFLINE 回 `ignored_stopped`；`accepted` 仅在首个流事件后回执。恢复流由会话执行持有的后台任务消费，关闭时统一取消。
+- 平台驱动恢复：`agent_loop.resume_requested` 经 per-session 闸门串行处理；执行中回 `already_running`，无匹配检查点或 run 不符回 `ignored_stale`，Worker PAUSED/OFFLINE 回 `ignored_stopped`；`accepted` 仅在首个流事件后回执。恢复流由会话执行持有的后台任务消费，关闭时统一取消。SUSPENDED（工具挂起冻结）会话不视为执行中：平台 `tool_results_ready` 的 resume 通知即唤醒源，走 checkpoint 恢复而非 `already_running`。
+- 挂起任务冻结与收养（对齐 Java `bc2baa8` TS-D）：默认任务路由的会话进入 SUSPENDED/PAUSED 时任务保持 RUNNING 等待唤醒，冻结期不回报终态、零平台进度；`WorkerHook.on_task_waiting(task_id, waiting_call_ids)` 本地单次通知（防重，观察者异常隔离）。重启对账对 running 的 agent-session 任务只读探查 `tool-calls/waiting`，命中则被动收养（`AgentSession.attach_waiting`，零重放零回报），探查失败 fail-closed 留待下轮；收养会话被平台 resume 驱动到终态后单次回报（`complete_adopted`，绝不重执行）。冻结任务的 cancel 仍发起远端取消；`interrupt()` 对冻结态为 no-op，保持服务端冻结。
+- stop() 本地脱离（对齐 Java `568225e` TS-7）：`DigitalWorker.aclose()` 先 `detach_all()` 本地脱离在途任务（不回报终态，平台任务保持 RUNNING，由平台恢复机制接管），再有界 drain；冻结任务不自行结束，用户取消仍走 task.cancel 通道。`TaskControl.detach()` 默认回退 cancel，自定义 handler 可覆写。
 - 连接 ready 后先补传 Outbox 与死信对账，再执行单飞并行恢复轮（每会话独立任务，单会话失败计入 pending 不中断整轮，MANUAL 策略下同样生效），最后上线接任务。恢复受 checkpoint 租约保护，见 [执行控制与恢复](execution-control.md)。
 - 重连只自动执行平台明确 pending 且未取消的任务；其他状态只对账，不重放。
 - 终态回报失败进入不确定状态，不通过重跑任务修复。
@@ -59,12 +61,13 @@ from taiyiagent.worker.cli import run_worker
 await run_worker("worker.yml")
 ```
 
-SIGINT/SIGTERM 触发有界 drain、任务取消与资源关闭。进程重启不等于任务已恢复，状态不明时必须等待对账或人工处理。
+SIGINT/SIGTERM 触发先本地脱离在途任务（不回报终态，平台保持 RUNNING）、再有界 drain 与资源关闭。进程重启不等于任务已恢复，状态不明时必须等待对账或人工处理。
 
 ## 最小 worker.yml
 
 ```yaml
 base-url: https://your-platform.example.com
+# service-base-url: https://gateway.example.com/taiyi/backend
 workspace: ./worker-workspace
 state-dir: ./worker-state
 client-id: worker-client-1
@@ -146,6 +149,8 @@ outbox:
 ```
 
 `token-secret` 是环境变量名称，不是密钥本身。时长支持数值秒或 ISO-8601 `PT` 格式。
+
+`service-base-url` 是外部工具结果回填的服务通道基址（网关 `jwt:` 路由，如 `/taiyi/backend`）。可选：未配置时从 `base-url` 推导——尾段 `/taiyi/composer` 替换为 `/taiyi/backend`，非网关地址原样复用（`taiyiagent.transport.resolve_service_base_url`，对齐 Java `c396989` ServiceEndpoints）。`TaiyiAgent(service_base_url=...)` 与 `DigitalWorker(service_base_url=...)` 同样支持；外部回填客户端基址优先级为 `external_base_url` > `service_base_url`（含推导）> `base_url`。
 
 ## 身份与扩展 SPI
 

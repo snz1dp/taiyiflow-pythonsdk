@@ -691,9 +691,14 @@ class NotificationReadResult:
 
 
 class NotificationClient:
-    """Notification REST fallback for restart unread pull."""
+    """Notification REST fallback for restart unread pull
+    (GET /api/v1/client/notifications/recent, POST /api/v1/client/notifications/{id}/read).
 
-    _BASE = "/api/v1/agents/client/notifications"
+    Backend authority: api/v1/client_notification.py (prefix "/client/notifications");
+    Electron uses the same path (src/stores/notification-sync.js). Java bc4ab4d parity.
+    """
+
+    _BASE = "/api/v1/client/notifications"
 
     def __init__(self, rest: RestClient) -> None:
         self._rest = rest

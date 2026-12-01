@@ -273,7 +273,7 @@ SDK 提供可选的 OpenTelemetry 集成（`otel` extra），导出 `chat_durati
 | 授权拒绝 | 日志/异常 `license_expired`、`license_terminal_limit` | 出现即通知运维，SDK 不会自动重试 |
 | drain 超时 | `on_error("drain", TimeoutError)` 诊断事件 | 出现即检查停止宽限配置 |
 
-嵌入应用可注册 `WorkerHook` 把事件接入自己的告警系统。除既有 `on_ready`/`on_task_start`/`on_task_finish`/`on_error`/`on_stop` 外，统一观察点 `on_event(WorkerEvent)` 覆盖四类事件（`WorkerEventKind`）：
+嵌入应用可注册 `WorkerHook` 把事件接入自己的告警系统。除既有 `on_ready`/`on_task_start`/`on_task_finish`/`on_task_waiting`/`on_error`/`on_stop` 外，统一观察点 `on_event(WorkerEvent)` 覆盖四类事件（`WorkerEventKind`）。`on_task_waiting(task_id, waiting_call_ids)` 在默认任务路由的会话进入工具挂起冻结时本地单次通知（防重，任务保持 RUNNING，见[数字员工](digital-worker.md)）：
 
 | kind | action | detail 关键字段 |
 |------|--------|-----------------|

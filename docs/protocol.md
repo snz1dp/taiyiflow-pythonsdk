@@ -70,6 +70,19 @@
 
 close 事件不再无条件判完成；`agent_loop_waiting` 消息表示 resume 后结果未齐、再次挂起等待。`tool_call_status` 事件携带脱敏 `suspend_metadata` 与 `approval_tally`（前向兼容，经 `StreamEvent.tool_call_status` 读取）。
 
+### attach 快照恢复语义（run_snapshot）
+
+attach 时后端下发 `message` 事件 `data.name=run_snapshot`，携带权威执行态 `run_status` 与最新 `checkpoint`（后端 `services/agent_loop/events.py` `_run_snapshot`）。当快照证明 run 冻结在可自动续跑的检查点（`run_status=ready` 且 checkpoint `status=ready`、`requires_user_resume` 非真、`waiting_call_ids`/`uncertain_call_ids` 均空）时，attach 流随后的 `close {run_finished:true}` 只表示订阅结束（生产循环未在执行），**不代表模型已完成**：
+
+- MANUAL：会话落 `DISCONNECTED`（可恢复），调用方可继续 `attach()` 观察或 `resume(checkpoint)` 续跑；快照中的 checkpoint id/version 已记入 `RunContext`。
+- AUTO：按既有恢复链直接发现检查点并 resume。
+- `resume()` / 新 start 开始后快照即被消费（`RunContext.consume_snapshot()`），恢复执行自身的终态 close 才是权威完成信号，不会再次触发快照兜底。
+- 快照兜底**仅适用于 attach 模式的流**：resume 流的 `close {run_finished:true}` 一律按权威终态判 DONE，即使平台检查点列表仍返回同一 ready 检查点（列表消费滞后），也不会再次进入断开重连——否则 AUTO 恢复会陷入 resume→close→重连→resume 死循环。
+- 后续 attach 收到**新的** `run_snapshot` 时会重置已消费标志：新快照是新的权威观察，取代旧快照的消费态，避免早前 resume 留下的陈旧标志把新的冻结快照误判为不可恢复。
+- `run_status=running` 等非冻结快照不触发该分支，attach close 按正常完成处理。
+
+读取入口：`StreamEvent.is_run_snapshot` / `run_status` / `snapshot_checkpoint`；判定入口：`RunContext.is_snapshot_resumable`（对齐 Java `d6aa402` D-AI2-SNAPSHOT）。
+
 `/run/checkpoints/resumable` 只返回 `paused`/`ready` 检查点；`waiting` 不在返回集，SDK 不对 waiting 检查点发起租约恢复，也不把 waiting 视为执行丢失触发安全 start。
 
 ### 回填 / 查询 / 投票 REST
@@ -89,12 +102,12 @@ close 事件不再无条件判完成；`agent_loop_waiting` 消息表示 resume 
 
 到达后端后，业务鉴权二选一（网关 JWT 仅作传输层认证，结果令牌分支优先，后端忽略 JWT 身份）：
 
-- 服务账号：`submit_as_service_account(...)`——凭证供应器提供服务账号 Bearer，网关注入 `x-app-id`，只能处理本应用所属流程的挂起调用；
+- 服务账号：`submit_as_service_account(...)`——凭证供应器提供服务账号网关 JWT（`iss` 为 Dashserv consumer 的凭证 key，非 username），网关 jwtauth 验签后注入 `x-app-id = consumer.username`（客户端自行携带的 `x-app-id` 头无效）；后端经 Dashserv 取 consumer 的 `app_code`，再校验 xeai 功能节点与内部应用均启用，只能处理本应用所属流程的挂起调用，异应用返回 403 `tool_call_forbidden`，consumer 无 `app_code` 返回 401（2026-12-01 真实网关闭环复验实证）；
 - 结果令牌：`submit_with_result_token(..., result_token=...)`——令牌只走每请求 `X-Taiyi-Result-Token` 头（值为挂起时声明的 `result_token` 原文，按 `correlation_id` 定位调用），一次性传入，不进凭证供应器、日志、异常文本或 workspace；错误令牌返回 401 `result_token_invalid`。
 
 凭证来源：`TaiyiAgent(external_credential=...)` 专用供应器（网关 JWT 或服号 Bearer，每次请求取新值，刷新归供应器自身，不走 agent 的 SSO 换牌链）；未配置时回退 agent 自身凭证——agent 凭证是 composer SSO token 时必须配置专用供应器，否则过不了后台 JWT 路由。无有效凭证时本地快速失败（`ConfigurationError`），不发匿名请求。
 
-路由基址：agent 自身走 composer SSO 路由、外部回填走后台 JWT 路由时，用 `TaiyiAgent(external_base_url="https://<网关>/taiyi/backend", external_credential=...)` 为外部客户端单独指定路由基址；未配置时沿用 agent 的 `base_url`（2026-12-01 真实网关 JWT 闭环复验实证：SSO 路由的 agent + JWT 路由的外部回填双路由组合可用）。
+路由基址：agent 自身走 composer SSO 路由、外部回填走后台 JWT 路由时，用 `TaiyiAgent(external_base_url="https://<网关>/taiyi/backend", external_credential=...)` 为外部客户端单独指定路由基址（2026-12-01 真实网关 JWT 闭环复验实证：SSO 路由的 agent + JWT 路由的外部回填双路由组合可用）。外部客户端基址优先级为 `external_base_url` > `service_base_url`（含推导）> `base_url`：`TaiyiAgent(service_base_url=...)` 显式指定服务通道基址；未指定时由 `resolve_service_base_url` 从 `base_url` 推导——尾段 `/taiyi/composer` 替换为 `/taiyi/backend`（网关双通道约定，对齐 Java `c396989` ServiceEndpoints），非网关地址原样复用。Worker 侧对应 worker.yml `service-base-url`（见[数字员工](digital-worker.md)）。
 
 请求体与登录态回填共享模型（`SuspendedToolResultItem` / `SuspendedToolResultSubmitResult`）；区别是 **`submission_id` 必填**（≤64，不自动生成）——外部重试必须复用同一幂等键，同 id 同内容幂等、同 id 异内容 409 `agent_loop_submit_rejected`。网关 JWT 与结果令牌均不得写入日志。
 

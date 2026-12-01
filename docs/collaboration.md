@@ -69,7 +69,7 @@ await collaboration.mark_notification_read(delivery_id)  # WS 用 delivery_id
 await collaboration.fetch_recent_notifications(limit=50, cursor=None)  # limit 1–100
 ```
 
-REST 兜底走 `agent.notifications`（`NotificationClient`）：`recent(limit)` 与 `mark_read(notification_id)`。**REST 已读用 notification_id，WS 已读用 delivery_id**，两者不可混用。REST 兜底由调用方按需发起，SDK 不自动切换。
+REST 兜底走 `agent.notifications`（`NotificationClient`）：`recent(limit)`（`GET /api/v1/client/notifications/recent`）与 `mark_read(notification_id)`（`POST /api/v1/client/notifications/{id}/read`）。路径权威为后端 `api/v1/client_notification.py`（前缀 `/client/notifications`，与桌面端一致；对齐 Java `bc4ab4d` 纠正，旧 `/api/v1/agents/client/notifications` 路径不存在）。**REST 已读用 notification_id，WS 已读用 delivery_id**，两者不可混用。REST 兜底由调用方按需发起，SDK 不自动切换。
 
 ## 平台驱动恢复（agent_loop.resume.v1）
 

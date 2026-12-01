@@ -1,4 +1,7 @@
 base-url: http://taiyiflow-platform:8080
+# Service-channel base URL for external tool-result backfill (gateway jwt: route).
+# Optional: derived from base-url when unset (trailing /taiyi/composer -> /taiyi/backend).
+# service-base-url: https://gateway.example.com/taiyi/backend
 workspace: /var/lib/taiyiflow/worker
 state-dir: /var/lib/taiyiflow/state
 client-id: python-worker-1

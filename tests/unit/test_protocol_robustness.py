@@ -17,7 +17,7 @@ from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 from websockets.frames import Close
 
 from taiyiagent.errors import ProtocolError
-from taiyiagent.models import ChatRequest, StreamEvent, ToolCall
+from taiyiagent.models import ChatRequest, RunContext, StreamEvent, ToolCall
 from taiyiagent.transport import RestClient, SseStreamClient
 from taiyiagent.transport.sse import parse_sse_event
 from taiyiagent.transport.websocket import (
@@ -417,3 +417,118 @@ def test_run_context_ignores_events_from_other_runs() -> None:
     context.update(StreamEvent(event="message", data="text"))
     context.update(StreamEvent(event="message", data={"run_id": "  ", "event_id": ""}))
     assert context.after_event_id == "evt-1"
+
+
+# ---------------------------------------------------------------------------
+# run_snapshot authoritative state (Java d6aa402 D-AI2-SNAPSHOT parity)
+# ---------------------------------------------------------------------------
+
+
+def _run_snapshot(run_status: str, checkpoint: dict[str, object] | None) -> StreamEvent:
+    return StreamEvent(
+        event="message",
+        data={
+            "name": "run_snapshot",
+            "run_id": "run-1",
+            "run_status": run_status,
+            "checkpoint": checkpoint,
+        },
+    )
+
+
+def _ready_checkpoint(**overrides: object) -> dict[str, object]:
+    values: dict[str, object] = {
+        "id": "cp-1",
+        "version": 1,
+        "status": "ready",
+        "resume_stage": "request_model",
+        "waiting_call_ids": [],
+        "uncertain_call_ids": [],
+        "requires_user_resume": False,
+    }
+    values.update(overrides)
+    return values
+
+
+def _started_context() -> RunContext:
+    context = RunContext()
+    context.begin(ChatRequest(input_value="hello", session_id="session-1", run_id="run-1"))
+    return context
+
+
+def test_ready_snapshot_with_resumable_checkpoint_is_recoverable_not_done() -> None:
+    context = _started_context()
+    assert not context.is_snapshot_resumable
+
+    context.update(_run_snapshot("ready", _ready_checkpoint()))
+
+    assert context.is_snapshot_resumable
+    assert context.checkpoint_id == "cp-1"
+    assert context.checkpoint_version == 1
+
+
+def test_snapshot_not_resumable_when_run_still_running() -> None:
+    context = _started_context()
+    context.update(_run_snapshot("running", _ready_checkpoint()))
+    assert not context.is_snapshot_resumable
+
+
+def test_snapshot_not_resumable_when_checkpoint_still_waiting() -> None:
+    context = _started_context()
+    context.update(
+        _run_snapshot("ready", _ready_checkpoint(status="waiting", waiting_call_ids=["c-1"]))
+    )
+    assert not context.is_snapshot_resumable
+
+
+def test_snapshot_not_resumable_when_user_resume_required() -> None:
+    context = _started_context()
+    context.update(_run_snapshot("ready", _ready_checkpoint(requires_user_resume=True)))
+    assert not context.is_snapshot_resumable
+
+
+def test_snapshot_without_checkpoint_is_not_resumable() -> None:
+    context = _started_context()
+    context.update(_run_snapshot("ready", None))
+    assert not context.is_snapshot_resumable
+
+
+def test_snapshot_non_array_call_ids_do_not_block_recovery() -> None:
+    # Java d6aa402 isEmptyArray parity: a malformed non-array value counts as
+    # "no outstanding calls" and must not block the frozen-snapshot fallback.
+    context = _started_context()
+    context.update(
+        _run_snapshot("ready", _ready_checkpoint(waiting_call_ids="oops", uncertain_call_ids=7))
+    )
+    assert context.is_snapshot_resumable
+
+
+def test_consume_snapshot_makes_resumed_close_authoritative() -> None:
+    context = _started_context()
+    context.update(_run_snapshot("ready", _ready_checkpoint()))
+    assert context.is_snapshot_resumable
+
+    context.consume_snapshot()
+    assert not context.is_snapshot_resumable
+
+
+def test_fresh_snapshot_supersedes_consumed_one() -> None:
+    # A later attach replays a NEW run_snapshot: it must reset snapshot_consumed,
+    # otherwise a stale consumed flag from an earlier resume would make the frozen
+    # ready snapshot read as non-resumable and missettle DONE.
+    context = _started_context()
+    context.update(_run_snapshot("ready", _ready_checkpoint()))
+    context.consume_snapshot()
+    assert not context.is_snapshot_resumable
+
+    context.update(_run_snapshot("ready", _ready_checkpoint()))
+    assert context.is_snapshot_resumable
+
+
+def test_begin_resets_snapshot() -> None:
+    context = _started_context()
+    context.update(_run_snapshot("ready", _ready_checkpoint()))
+    assert context.is_snapshot_resumable
+
+    context.begin(ChatRequest(input_value="again", session_id="session-1", run_id="run-2"))
+    assert not context.is_snapshot_resumable

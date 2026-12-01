@@ -203,6 +203,30 @@ class StreamEvent(WireModel):
         value = self.data.get("tool_call")
         return value if isinstance(value, dict) else None
 
+    @property
+    def is_run_snapshot(self) -> bool:
+        """``message`` event with ``data.name=run_snapshot``: the authoritative run
+        state delivered on attach (run_status + latest checkpoint). Used to
+        distinguish a run merely frozen at a resumable checkpoint from one that
+        genuinely finished (Java d6aa402 D-AI2-SNAPSHOT)."""
+        return self.message_name == "run_snapshot"
+
+    @property
+    def run_status(self) -> str | None:
+        """``run_status`` of a run_snapshot event (ready/running/network_freezing/...)."""
+        if not self.is_run_snapshot or not isinstance(self.data, dict):
+            return None
+        value = self.data.get("run_status")
+        return value if isinstance(value, str) else None
+
+    @property
+    def snapshot_checkpoint(self) -> dict[str, Any] | None:
+        """The ``checkpoint`` object of a run_snapshot event, or None when the run has none."""
+        if not self.is_run_snapshot or not isinstance(self.data, dict):
+            return None
+        value = self.data.get("checkpoint")
+        return value if isinstance(value, dict) else None
+
 
 class ChatRequest(WireModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
@@ -585,6 +609,16 @@ class RunContext(WireModel):
     # events. Never fed back into resume requests or recovery decisions.
     waiting_call_ids: list[str] = Field(default_factory=list)
     uncertain_call_ids: list[str] = Field(default_factory=list)
+    # Authoritative run state from the attach run_snapshot (Java d6aa402
+    # D-AI2-SNAPSHOT): a run frozen at a resumable checkpoint reports
+    # run_status=ready with a ready checkpoint even though the attach stream
+    # closes with run_finished=true. The close handler must not misread DONE.
+    snapshot_run_status: str | None = None
+    snapshot_checkpoint_resumable: bool = False
+    # The run_snapshot is an attach-time observation. Once a resume/restart
+    # begins it is stale: the resumed run's own terminal close must finalize
+    # DONE, not re-trigger the attach-snapshot DISCONNECTED fallback.
+    snapshot_consumed: bool = False
 
     def begin(self, request: ChatRequest) -> None:
         self.run_id = request.run_id
@@ -608,6 +642,9 @@ class RunContext(WireModel):
         self.persisted = False
         self.waiting_call_ids = []
         self.uncertain_call_ids = []
+        self.snapshot_run_status = None
+        self.snapshot_checkpoint_resumable = False
+        self.snapshot_consumed = False
 
     def next_recovery_generation(self) -> int:
         self.recovery_generation += 1
@@ -687,6 +724,52 @@ class RunContext(WireModel):
         elif event.is_agent_loop_waiting:
             self._replace_ids(self.waiting_call_ids, event.data.get("waiting_call_ids"))
             self._replace_ids(self.uncertain_call_ids, event.data.get("uncertain_call_ids"))
+        elif event.is_run_snapshot:
+            # A fresh snapshot is a new observation and supersedes any consumed
+            # one; otherwise a stale snapshot_consumed=True (set when an earlier
+            # resume began) would make a later attach's frozen ready snapshot
+            # read as non-resumable and missettle DONE (Java d6aa402 parity).
+            self.snapshot_consumed = False
+            self.snapshot_run_status = event.run_status
+            checkpoint = event.snapshot_checkpoint
+            self.snapshot_checkpoint_resumable = (
+                checkpoint is not None
+                and checkpoint.get("status") == "ready"
+                and checkpoint.get("requires_user_resume") is not True
+                and self._is_empty_array(checkpoint.get("waiting_call_ids"))
+                and self._is_empty_array(checkpoint.get("uncertain_call_ids"))
+            )
+            if checkpoint is not None:
+                snapshot_checkpoint_id = _nonblank(checkpoint.get("id"))
+                if snapshot_checkpoint_id is not None:
+                    self.checkpoint_id = snapshot_checkpoint_id
+                snapshot_version = checkpoint.get("version")
+                if isinstance(snapshot_version, int) and not isinstance(snapshot_version, bool):
+                    self.checkpoint_version = snapshot_version
+
+    @property
+    def is_snapshot_resumable(self) -> bool:
+        """True when the attach run_snapshot proved the run is frozen at a ready,
+        auto-resumable checkpoint (run_status=ready). The attach stream's
+        run_finished=true close only means the subscription ended; the model
+        still needs an explicit resume(checkpoint) to continue."""
+        return (
+            self.snapshot_checkpoint_resumable
+            and self.snapshot_run_status == "ready"
+            and not self.snapshot_consumed
+        )
+
+    def consume_snapshot(self) -> None:
+        """Mark the attach snapshot consumed: a resume/restart has begun, so its
+        terminal close is authoritative (Java d6aa402 RunContext parity)."""
+        self.snapshot_consumed = True
+
+    @staticmethod
+    def _is_empty_array(value: Any) -> bool:
+        # Java d6aa402 isEmptyArray parity: null, non-array, or empty array all
+        # count as "no outstanding calls"; a malformed non-array value must not
+        # block the frozen-snapshot recovery fallback.
+        return value is None or not isinstance(value, list) or not value
 
     @staticmethod
     def _replace_ids(target: list[str], values: Any) -> None:

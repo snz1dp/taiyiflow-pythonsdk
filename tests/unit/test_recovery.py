@@ -582,3 +582,252 @@ async def test_idle_session_recovers_stored_checkpoint_without_tool_dispatch(
     assert requests[0].tool_results[0]["result"] == "stored-result"
     assert agent.outbox.list_all() == []
     await agent.aclose()
+
+
+# ---------------------------------------------------------------------------
+# attach run_snapshot recovery (Java d6aa402 D-AI2-SNAPSHOT parity)
+# ---------------------------------------------------------------------------
+
+
+async def initial_run_and_eof(request: ChatRequest) -> AsyncIterator[StreamEvent]:
+    # Java initialRunAndEof parity: the first run ends by EOF without a server close,
+    # so the MANUAL session settles DISCONNECTED and stays attachable.
+    yield event(
+        "message",
+        chunk="working",
+        run_id="run-1",
+        execution_attempt_id="attempt-1",
+        event_id="event-1",
+    )
+
+
+def snapshot_event(run_status: str) -> StreamEvent:
+    return StreamEvent(
+        event="message",
+        data={
+            "name": "run_snapshot",
+            "session_id": "session-1",
+            "run_id": "run-1",
+            "run_status": run_status,
+            "checkpoint": {
+                "id": "checkpoint-1",
+                "version": 1,
+                "status": "ready",
+                "resume_stage": "request_model",
+                "waiting_call_ids": [],
+                "uncertain_call_ids": [],
+                "requires_user_resume": False,
+            },
+        },
+    )
+
+
+async def snapshot_then_close(request: ChatRequest, run_status: str) -> AsyncIterator[StreamEvent]:
+    yield snapshot_event(run_status)
+    yield event("close", run_finished=True)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_attach_to_ready_snapshot_settles_disconnected_not_done(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Network-frozen run: attach replays a run_snapshot with run_status=ready and a ready
+    # auto-resumable checkpoint, then closes with run_finished=true (subscription ended).
+    # The model has NOT continued; the session must settle DISCONNECTED (recoverable),
+    # never a false DONE, so the caller can discover the checkpoint and resume.
+    agent = make_agent(tmp_path)
+    requests: list[ChatRequest] = []
+
+    def factory(request: ChatRequest) -> AsyncIterator[StreamEvent]:
+        if request.execution_mode == "start":
+            return initial_run_and_eof(request)
+        return snapshot_then_close(request, "ready")
+
+    patch_stream(monkeypatch, agent, factory, requests)
+    session = agent.session("session-1")
+    first = session.chat("hello")
+    assert [item.event async for item in first] == ["message"]
+    assert session.state is SessionState.DISCONNECTED
+
+    attached = await session.attach()
+    assert [item.event async for item in attached] == ["message", "close"]
+    assert session.state is SessionState.DISCONNECTED
+    assert requests[1].execution_mode == "attach"
+    await agent.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_attach_to_running_snapshot_still_completes_done(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A run_snapshot with run_status=running (producer loop still executing) is NOT a frozen
+    # checkpoint; the attach close is a normal completion and must settle DONE.
+    agent = make_agent(tmp_path)
+    requests: list[ChatRequest] = []
+
+    def factory(request: ChatRequest) -> AsyncIterator[StreamEvent]:
+        if request.execution_mode == "start":
+            return initial_run_and_eof(request)
+        return snapshot_then_close(request, "running")
+
+    patch_stream(monkeypatch, agent, factory, requests)
+    session = agent.session("session-1")
+    first = session.chat("hello")
+    assert [item.event async for item in first] == ["message"]
+    assert session.state is SessionState.DISCONNECTED
+
+    attached = await session.attach()
+    assert [item.event async for item in attached] == ["message", "close"]
+    assert session.state is SessionState.DONE
+    await agent.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_resume_after_ready_snapshot_completes_done(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # attach settles DISCONNECTED via the ready snapshot; the subsequent resume(checkpoint)
+    # consumes the snapshot so its own run_finished=true close is authoritative -> DONE.
+    respx.get("https://example.test/api/v1/run/checkpoints/resumable").mock(
+        return_value=httpx.Response(
+            200, json=[checkpoint("ready", version=1).model_dump(mode="json")]
+        )
+    )
+    agent = make_agent(tmp_path)
+    requests: list[ChatRequest] = []
+
+    def factory(request: ChatRequest) -> AsyncIterator[StreamEvent]:
+        if request.execution_mode == "start":
+            return initial_run_and_eof(request)
+        if request.execution_mode == "attach":
+            return snapshot_then_close(request, "ready")
+        return complete(request)
+
+    patch_stream(monkeypatch, agent, factory, requests)
+    session = agent.session("session-1")
+    first = session.chat("hello")
+    assert [item.event async for item in first] == ["message"]
+    assert session.state is SessionState.DISCONNECTED
+
+    attached = await session.attach()
+    assert [item.event async for item in attached] == ["message", "close"]
+    assert session.state is SessionState.DISCONNECTED
+
+    resumed = await session.resume()
+    assert [item.event async for item in resumed] == ["close"]
+    assert session.state is SessionState.DONE
+    assert requests[2].execution_mode == "resume"
+    assert requests[2].checkpoint_id == "checkpoint-1"
+    await agent.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_auto_attach_to_ready_snapshot_resumes_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # AUTO parity: attach to a network-frozen ready snapshot must not settle DONE;
+    # recovery discovers the ready checkpoint and resumes it directly.
+    checkpoints_route = respx.get("https://example.test/api/v1/run/checkpoints/resumable").mock(
+        return_value=httpx.Response(200, json=[])
+    )
+    respx.get("https://example.test/api/v1/agents/flows/flow-1/sessions/session-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "run_status": "running",
+                "executing": True,
+                "executing_run_id": "run-1",
+                "execution_attempt_id": "attempt-2",
+            },
+        )
+    )
+    agent = make_agent(tmp_path, recovery_policy="auto")
+    requests: list[ChatRequest] = []
+    attach_count = 0
+
+    def factory(request: ChatRequest) -> AsyncIterator[StreamEvent]:
+        nonlocal attach_count
+        if request.execution_mode == "start":
+            return initial_run_and_eof(request)
+        if request.execution_mode == "attach":
+            attach_count += 1
+            # First attach (initial EOF recovery) sees the run still executing; the
+            # second attach replays the frozen ready snapshot after the run froze.
+            return snapshot_then_close(request, "ready" if attach_count > 1 else "running")
+        return complete(request)
+
+    patch_stream(monkeypatch, agent, factory, requests)
+    session = agent.session("session-1")
+    first = session.chat("hello")
+    # Initial EOF recovery attaches to the still-running run (running snapshot -> DONE).
+    assert [item.event async for item in first] == ["message", "message", "close"]
+    assert session.state is SessionState.DONE
+
+    # The run then froze at a ready checkpoint: a fresh attach replays the frozen
+    # ready snapshot, and AUTO recovery must resume the checkpoint, not misread DONE.
+    checkpoints_route.mock(
+        return_value=httpx.Response(
+            200, json=[checkpoint("ready", version=1).model_dump(mode="json")]
+        )
+    )
+    session._state = SessionState.DISCONNECTED
+    session._terminal_notified = False
+    attached = await session.attach()
+    assert [item.event async for item in attached] == ["message", "close", "close"]
+    assert session.state is SessionState.DONE
+    assert requests[2].execution_mode == "attach"
+    assert requests[3].execution_mode == "resume"
+    assert requests[3].checkpoint_id == "checkpoint-1"
+    await agent.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_auto_resume_close_is_done_even_if_checkpoint_still_listed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Regression: after AUTO recovery resumes a frozen ready checkpoint, the resumed
+    # stream's run_finished=true close is authoritative DONE even if the platform
+    # still lists the same ready checkpoint (stale listing). The snapshot fallback
+    # must only apply to attach-mode streams; otherwise the session loops
+    # resume -> close -> disconnected -> resume forever.
+    respx.get("https://example.test/api/v1/run/checkpoints/resumable").mock(
+        return_value=httpx.Response(
+            200, json=[checkpoint("ready", version=1).model_dump(mode="json")]
+        )
+    )
+    respx.get("https://example.test/api/v1/agents/flows/flow-1/sessions/session-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "run_status": "ready",
+                "executing": False,
+                "executing_run_id": "run-1",
+            },
+        )
+    )
+    agent = make_agent(tmp_path, recovery_policy="auto")
+    requests: list[ChatRequest] = []
+
+    def factory(request: ChatRequest) -> AsyncIterator[StreamEvent]:
+        if request.execution_mode == "start":
+            return initial_run_and_eof(request)
+        if request.execution_mode == "attach":
+            return snapshot_then_close(request, "ready")
+        return complete(request)
+
+    patch_stream(monkeypatch, agent, factory, requests)
+    session = agent.session("session-1")
+    first = session.chat("hello")
+    # Initial EOF recovery finds the ready checkpoint directly and resumes it; the
+    # resumed close must settle DONE despite the checkpoint still being listed.
+    assert [item.event async for item in first] == ["message", "close"]
+    assert session.state is SessionState.DONE
+    modes = [request.execution_mode for request in requests]
+    assert modes == ["start", "resume"]
+    assert requests[1].checkpoint_id == "checkpoint-1"
+    await agent.aclose()
