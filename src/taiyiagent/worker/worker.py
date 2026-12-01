@@ -46,6 +46,7 @@ from ..transport import (
     PlatformProbeClient,
     QuotaCreditClient,
     RestClient,
+    SuspendedToolCallClient,
     ToolCallRecordClient,
     UploadedFile,
 )
@@ -581,7 +582,9 @@ class DigitalWorker:
                 reporter = ToolResultReporter(self._rest, outbox=self._outbox)
                 outcomes = await reporter.flush()
                 reconciled = await reconcile_outbox_dead_letters(
-                    self._outbox, ToolCallRecordClient(self._rest)
+                    self._outbox,
+                    ToolCallRecordClient(self._rest),
+                    SuspendedToolCallClient(self._rest),
                 )
                 await self._emit_event(
                     WorkerEventKind.OUTBOX,

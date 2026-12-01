@@ -227,6 +227,22 @@ async def test_reporter_treats_paused_call_as_delivered() -> None:
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_reporter_treats_cancelled_call_as_delivered() -> None:
+    # Cancelled agent loop: same deterministic discard as tool_call_paused
+    # (backend 9a77f158e6 machine code), never queued or replayed.
+    route = respx.post("https://example.test/api/v1/agents/client/call/result").mock(
+        return_value=httpx.Response(400, json={"detail": {"code": "tool_call_cancelled"}})
+    )
+    rest = RestClient("https://example.test", "secret")
+    reporter = ToolResultReporter(rest, max_retries=0)
+    await reporter.report(call(), ToolResult.ok("call-1"))
+    assert route.call_count == 1
+    assert reporter.outbox.list_all() == []
+    await rest.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_reporter_failure_is_not_silent() -> None:
     respx.post("https://example.test/api/v1/agents/client/call/result").mock(
         return_value=httpx.Response(400, json={"detail": "invalid"})

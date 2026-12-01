@@ -187,7 +187,13 @@ class ToolResultReporter:
     def _classify(error: Exception) -> str:
         if not isinstance(error, ApiError):
             return "retry"
-        if error.status_code == 400 and error.detail_code == "tool_call_paused":
+        if error.status_code == 400 and error.detail_code in {
+            "tool_call_paused",
+            "tool_call_cancelled",
+        }:
+            # Deterministic terminal rejections: the platform voided the call
+            # (user pause freeze or cancelled agent loop). Discard, never replay
+            # (mirrors Electron TERMINAL_REJECT_CODES / Java R5 follow-up).
             return "delete"
         if error.status_code in {401, 403, 408, 429} or error.status_code >= 500:
             return "retry"

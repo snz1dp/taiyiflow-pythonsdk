@@ -6,6 +6,7 @@ from typing import Any
 from ..errors import ApiError, ReportConflictError
 from ..models import ResumableCheckpoint
 from ..transport import ToolCallRecordClient
+from ..transport.suspended import SuspendedToolCallClient
 from .outbox import (
     InMemoryReportOutbox,
     OutboxEntry,
@@ -95,7 +96,11 @@ class CheckpointToolResultsAdapter:
         flow_id: str,
         session_id: str,
         records: ToolCallRecordClient,
+        suspended_calls: SuspendedToolCallClient | None = None,
     ) -> PreparedToolResults:
+        """``suspended_calls`` is an optional run/call-keyed fallback for records
+        whose message_id was rebound by the backend after a cancelled loop;
+        see :class:`PlatformResultReconciler`."""
         short_circuit = self._base_checks(entry, checkpoint, flow_id, session_id)
         if short_circuit is not None:
             return short_circuit
@@ -109,7 +114,9 @@ class CheckpointToolResultsAdapter:
             call_ids = {call_id for call_id in not_waiting if isinstance(call_id, str)}
             if len(call_ids) != len(not_waiting):
                 self._conflict(entry, "call-not-waiting-or-uncertain")
-            verdict = await PlatformResultReconciler(records).classify_checkpoint_calls(
+            verdict = await PlatformResultReconciler(
+                records, suspended_calls
+            ).classify_checkpoint_calls(
                 entry.payload, flow_id, session_id, checkpoint.run_id, call_ids
             )
             if verdict is ReconcileVerdict.UNKNOWN:

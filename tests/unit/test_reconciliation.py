@@ -32,7 +32,7 @@ from taiyiagent.tools.outbox import (
     checkpoint_results_entry,
     client_result_entry,
 )
-from taiyiagent.transport import RestClient
+from taiyiagent.transport import RestClient, SuspendedToolCallClient
 from taiyiagent.worker import DigitalWorker, WorkerAuth, WorkerIdentity
 
 BASE = "https://example.test"
@@ -152,6 +152,8 @@ async def test_record_client_validates_paging() -> None:
         (["success", "error"], ReconcileVerdict.RECEIVED),
         (["success", "client_paused"], ReconcileVerdict.DISCARD_PAUSED),
         (["client_paused"], ReconcileVerdict.DISCARD_PAUSED),
+        (["cancelled"], ReconcileVerdict.DISCARD_PAUSED),
+        (["success", "cancelled"], ReconcileVerdict.DISCARD_PAUSED),
         (["waiting"], ReconcileVerdict.UNKNOWN),
         (["client_offline"], ReconcileVerdict.UNKNOWN),
         (["uncertain"], ReconcileVerdict.UNKNOWN),
@@ -450,3 +452,116 @@ async def test_worker_connection_ready_reconciles_shared_outbox(tmp_path: Path) 
     assert worker.state.value == "online"
     assert FileReportOutbox(tmp_path / "state").find(entry.id) is None
     await worker.aclose()
+
+
+# --- Java R5 follow-up (backend 9a77f158e6): cancelled rejection + run/call fallback ---
+
+FALLBACK_PATH = f"{BASE}/api/v1/run/tool-calls/run-1/call-1"
+
+
+def suspend_payload(call_id: str = "call-1") -> dict[str, object]:
+    payload = client_payload(call_id)
+    del payload["success"]
+    del payload["result"]
+    del payload["error_message"]
+    payload["suspend"] = {"result": {"correlation_id": "corr-1"}, "response": "等待审批"}
+    return payload
+
+
+@respx.mock
+async def test_cancelled_dead_letter_is_discarded_without_replay() -> None:
+    outbox = InMemoryReportOutbox()
+    entry = outbox.put(client_result_entry(client_payload()))
+    outbox.mark_dead_letter(entry.id, "http-400")
+    respx.get(RECORDS_PATH).mock(return_value=page([record("call-1", "cancelled")], total=1))
+    resolved = await reconcile_outbox_dead_letters(
+        outbox, ToolCallRecordClient(RestClient(BASE, api_key="key"))
+    )
+    assert resolved == 1
+    assert outbox.find(entry.id) is None
+
+
+@respx.mock
+async def test_rebound_message_id_falls_back_to_run_call_lookup() -> None:
+    # The message-scoped query finds nothing: the backend rebound message_id
+    # after cancellation (dangling-anchor settlement). The run/call-keyed
+    # fallback proves the cancelled terminal state; discard, never replay.
+    respx.get(RECORDS_PATH).mock(return_value=page([], total=0))
+    fallback = respx.get(FALLBACK_PATH).mock(
+        return_value=httpx.Response(
+            200, json={"run_id": "run-1", "call_id": "call-1", "status": "cancelled"}
+        )
+    )
+    reconciler = PlatformResultReconciler(
+        ToolCallRecordClient(RestClient(BASE, api_key="key")),
+        SuspendedToolCallClient(RestClient(BASE, api_key="key")),
+    )
+    assert (
+        await reconciler.classify_client_payload(client_payload())
+        is ReconcileVerdict.DISCARD_PAUSED
+    )
+    assert fallback.call_count == 1
+
+
+@respx.mock
+async def test_run_call_fallback_non_deterministic_state_stays_unknown() -> None:
+    respx.get(RECORDS_PATH).mock(return_value=page([], total=0))
+    respx.get(FALLBACK_PATH).mock(
+        return_value=httpx.Response(
+            200, json={"run_id": "run-1", "call_id": "call-1", "status": "dispatching"}
+        )
+    )
+    reconciler = PlatformResultReconciler(
+        ToolCallRecordClient(RestClient(BASE, api_key="key")),
+        SuspendedToolCallClient(RestClient(BASE, api_key="key")),
+    )
+    assert await reconciler.classify_client_payload(client_payload()) is ReconcileVerdict.UNKNOWN
+
+
+@respx.mock
+async def test_run_call_fallback_failure_stays_unknown() -> None:
+    respx.get(RECORDS_PATH).mock(return_value=page([], total=0))
+    respx.get(FALLBACK_PATH).mock(return_value=httpx.Response(500))
+    reconciler = PlatformResultReconciler(
+        ToolCallRecordClient(RestClient(BASE, api_key="key")),
+        SuspendedToolCallClient(RestClient(BASE, api_key="key")),
+    )
+    assert await reconciler.classify_client_payload(client_payload()) is ReconcileVerdict.UNKNOWN
+
+
+@respx.mock
+async def test_suspend_declaration_dead_letter_resolves_only_when_accepted() -> None:
+    outbox = InMemoryReportOutbox()
+    accepted = outbox.put(client_result_entry(suspend_payload("call-1")))
+    outbox.mark_dead_letter(accepted.id, "http-404")
+    unknown = outbox.put(client_result_entry(suspend_payload("call-2")))
+    outbox.mark_dead_letter(unknown.id, "http-404")
+    respx.get(RECORDS_PATH).mock(
+        return_value=page([record("call-1", "waiting"), record("call-2", "pending")], total=2)
+    )
+    resolved = await reconcile_outbox_dead_letters(
+        outbox, ToolCallRecordClient(RestClient(BASE, api_key="key"))
+    )
+    # waiting proves the declaration was accepted (never re-posted); pending
+    # is not deterministic: the entry stays for manual reconciliation.
+    assert resolved == 1
+    assert outbox.find(accepted.id) is None
+    assert outbox.find(unknown.id) is not None
+
+
+@respx.mock
+async def test_suspend_accepted_via_run_call_fallback_after_rebind() -> None:
+    respx.get(RECORDS_PATH).mock(return_value=page([], total=0))
+    respx.get(FALLBACK_PATH).mock(
+        return_value=httpx.Response(
+            200, json={"run_id": "run-1", "call_id": "call-1", "status": "waiting"}
+        )
+    )
+    reconciler = PlatformResultReconciler(
+        ToolCallRecordClient(RestClient(BASE, api_key="key")),
+        SuspendedToolCallClient(RestClient(BASE, api_key="key")),
+    )
+    assert await reconciler.suspend_accepted(suspend_payload()) is True
+    incomplete = suspend_payload()
+    del incomplete["run_id"]
+    assert await reconciler.suspend_accepted(incomplete) is False

@@ -502,6 +502,17 @@ class ToolCallRecord:
     def frozen_paused(self) -> bool:
         return self.status == "client_paused"
 
+    @property
+    def cancelled(self) -> bool:
+        """Cancelled agent loop: late results are rejected with tool_call_cancelled."""
+        return self.status == "cancelled"
+
+    @property
+    def suspend_accepted(self) -> bool:
+        """Platform accepted a suspend declaration (waiting/uncertain proves receipt;
+        terminal states prove later resolution). Never a final result by itself."""
+        return self.status in {"waiting", "uncertain"} or self.result_received or self.cancelled
+
     @classmethod
     def from_json(cls, value: JsonObject) -> ToolCallRecord:
         return cls(

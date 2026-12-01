@@ -126,7 +126,9 @@ agent = TaiyiAgent(..., state_dir="./agent-state")
 
 Outbox 有单条字节、条目数、总字节和重试上限；损坏记录隔离。workspace/state 不保存权威业务结果或长期任务历史。
 
-死信不是终局：`agent.reconcile_dead_letters()` 用 `agent.tool_call_records` 查询平台工具调用记录，按三裁决分类——平台全部接收（RECEIVED）删除本地死信、平台暂停冻结（DISCARD_PAUSED）丢弃、缺记录或状态未知（UNKNOWN）保留人工对账。只分类不重放，不重新执行工具；检查点补传只重放 outstanding（waiting/uncertain）条目，剔除已接收与暂停冻结的 call_id。
+死信不是终局：`agent.reconcile_dead_letters()` 用 `agent.tool_call_records` 查询平台工具调用记录，按三裁决分类——平台全部接收（RECEIVED）删除本地死信、平台暂停冻结或已取消（DISCARD_PAUSED）丢弃、缺记录或状态未知（UNKNOWN）保留人工对账。只分类不重放，不重新执行工具；检查点补传只重放 outstanding（waiting/uncertain）条目，剔除已接收、暂停冻结与已取消的 call_id。
+
+智能体循环被取消后，后端悬空锚点收尾会把在途记录的 message_id 重绑到存活消息，原 message 维度可能查不到记录：对账自动经 `GET /run/tool-calls/{run}/{call}` 按 run/call 键兜底查询，仅 success/error/client_paused/cancelled/waiting/uncertain 等确定性状态用于裁决，其余（含查询失败）保持 UNKNOWN 不重放。迟到结果回报被平台以 400 `tool_call_paused` / `tool_call_cancelled` 拒绝时直接丢弃，不入补偿队列。挂起声明（suspend）死信只在平台证明声明已受理（waiting/uncertain/终态）时关闭，声明本身绝不重放——最终结果经外部回填通道到达。
 
 ## 异步 FlowRun 的不确定性
 

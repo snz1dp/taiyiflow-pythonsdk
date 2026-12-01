@@ -317,8 +317,14 @@ class TaiyiAgent:
         return NotificationClient(self.rest)
 
     async def reconcile_dead_letters(self) -> int:
-        """Resolve dead-letter outbox entries against platform tool call records."""
-        return await reconcile_outbox_dead_letters(self.outbox, self.tool_call_records)
+        """Resolve dead-letter outbox entries against platform tool call records.
+
+        The run/call-keyed fallback covers records whose message_id was rebound
+        by the backend after a cancelled loop (dangling-anchor settlement).
+        """
+        return await reconcile_outbox_dead_letters(
+            self.outbox, self.tool_call_records, self.suspended_tools
+        )
 
     async def flush_resume_reports(self) -> None:
         """Resume persisted checkpoint submissions for this flow without executing any tools."""

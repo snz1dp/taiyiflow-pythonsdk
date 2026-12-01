@@ -359,7 +359,7 @@ class AgentSession:
             )
             if checkpoint is None:
                 verdict = await PlatformResultReconciler(
-                    self._agent.tool_call_records
+                    self._agent.tool_call_records, self._agent.suspended_tools
                 ).classify_checkpoint_payload(entry.payload, flow_id, self.session_id, entry.run_id)
                 if verdict is not ReconcileVerdict.UNKNOWN:
                     self._agent.outbox.delete(entry.id)
@@ -369,7 +369,12 @@ class AgentSession:
                 raise RecoveryError(f"Checkpoint is not resumable: {entry.checkpoint_id}")
             adapter = CheckpointToolResultsAdapter(self._agent.outbox)
             prepared = await adapter.reconcile_with_records(
-                entry, checkpoint, flow_id, self.session_id, self._agent.tool_call_records
+                entry,
+                checkpoint,
+                flow_id,
+                self.session_id,
+                self._agent.tool_call_records,
+                self._agent.suspended_tools,
             )
             if self._agent.outbox.find(entry.id) is None:
                 self._state = SessionState.DONE
