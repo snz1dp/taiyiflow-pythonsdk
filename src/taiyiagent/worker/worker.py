@@ -13,7 +13,7 @@ from ..browser import BrowserSettings
 from ..collaboration import CollaborationPlugin, ResumeRequest, TaskCancel, TaskDispatch
 from ..collaboration.client import ROLE_PRIMARY_CLI
 from ..defaults import RequestDefaults
-from ..errors import ConfigurationError, TransportError, redact
+from ..errors import ConfigurationError, LicenseExpiredError, TransportError, redact
 from ..hooks import PermissionHook, PermissionPolicy, maybe_await
 from ..models import RecoveryPolicy
 from ..security import PermissionGate, PermissionSettings
@@ -642,6 +642,17 @@ class DigitalWorker:
             )
             return
         self._subtask_server_parallelism = config.max_parallelism_subtask()
+        summary = config.license()
+        if summary is not None and summary.expired:
+            # Pre-warning only: /config.license is display-grade and the endpoint is
+            # license-exempt; startup is not blocked (mirrors Java DigitalWorker).
+            await self._notify_error(
+                "license",
+                LicenseExpiredError(
+                    "平台授权已到期或尚未生效（/config.license.expired），"
+                    "对话与任务执行将被拒绝，请联系厂商核对授权"
+                ),
+            )
 
     def _new_agent(self, flow_id: str) -> TaiyiAgent:
         agent = TaiyiAgent(

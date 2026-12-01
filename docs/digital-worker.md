@@ -35,6 +35,7 @@ sequenceDiagram
 - 重连只自动执行平台明确 pending 且未取消的任务；其他状态只对账，不重放。
 - 终态回报失败进入不确定状态，不通过重跑任务修复。
 - 授权拒绝（对话 `license_expired`、协同 `license_terminal_limit`、REST 403）不触发重连、重试或恢复 start，见 [执行控制与恢复](execution-control.md#license-授权硬限制)。
+- 启动拉取 `/config` 时若 `license.expired=true`，经 `WorkerHook.on_error("license", LicenseExpiredError(...))` 发出非阻塞到期预警（不阻断启动，对话与任务执行仍会被入口 403 硬拒绝）。
 - 任务、结果、产物、checkpoint 和记忆以平台为权威。
 
 ## 安装与启动

@@ -35,6 +35,7 @@
 
 ### 新增
 
+- License 到期专门识别与预警（对齐 Java SDK `1830900`）：REST/SSE 403 的 detail 精确等于后端授权守卫常量（已到期/尚未生效两条文案）时，终态错误由通用 `ApiError(403)` 升级为 `LicenseExpiredError`（`code="license_expired"`，detail 保留原文案）；WS close 4003 兜底的 reason 含授权文案时同样升级。其他 403/4003（权限、配额、模型 key）保持 `ApiError`/`StreamClosedError`，不重试语义不变。`DigitalWorker` 启动拉取 `/config` 时若 `license.expired=true`，经 `WorkerHook.on_error("license", ...)` 发非阻塞到期预警，不阻断启动。识别仅做后端常量精确等值匹配，不做子串/模糊文案分支。
 - `RedactingFormatter`（包根导出）：纯文本日志 formatter，消息与异常 traceback 统一脱敏，供保留文本 handler 的调用方显式挂载；库代码不自动安装。
 - 离线性能基准 `benchmarks/`（事件吞吐、工具调度、会话并发、Outbox）与 `make bench` 入口，结果记入 `benchmarks/RESULTS.md`，只做趋势参考，不进 CI 门禁。
 - 长期运行测试 `tests/unit/test_long_running.py`（`slow` marker，`make stress` 触发）：1000 次会话生命周期循环（tracemalloc 泄漏检查）、100 次 WS 断线重连（本地回环假服务）、10000 条 Outbox 容量控制与补传、模拟 30 分钟持续事件流与慢消费者背压；默认 pytest 与 CI 排除。

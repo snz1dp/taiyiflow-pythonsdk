@@ -184,14 +184,76 @@ async def test_rest_403_license_refusal_not_retried(tmp_path: Path) -> None:
     )
     agent = make_agent(tmp_path, recovery_policy=RecoveryPolicy.AUTO)
     session = agent.session("session-1")
-    with pytest.raises(ApiError) as excinfo:
+    with pytest.raises(LicenseExpiredError) as excinfo:
         async for _ in session.chat("hello"):
             pass
-    assert excinfo.value.status_code == 403
+    assert excinfo.value.code == "license_expired"
     assert excinfo.value.detail == "产品服务授权已到期，请联系厂商购买授权"
     assert session.state is SessionState.ERROR
     assert route.call_count == 1
     await agent.aclose()
+
+
+@respx.mock
+async def test_rest_403_license_not_started_maps_license_error(tmp_path: Path) -> None:
+    route = respx.post(BASE + "/api/v1/run/flow-id/stream").mock(
+        return_value=httpx.Response(
+            403, json={"detail": "产品服务授权尚未生效，请核对授权开始时间"}
+        )
+    )
+    agent = make_agent(tmp_path, recovery_policy=RecoveryPolicy.AUTO)
+    session = agent.session("session-1")
+    with pytest.raises(LicenseExpiredError) as excinfo:
+        async for _ in session.chat("hello"):
+            pass
+    assert excinfo.value.detail == "产品服务授权尚未生效，请核对授权开始时间"
+    assert session.state is SessionState.ERROR
+    assert route.call_count == 1
+    await agent.aclose()
+
+
+@respx.mock
+async def test_rest_403_non_license_stays_api_error(tmp_path: Path) -> None:
+    respx.post(BASE + "/api/v1/run/flow-id/stream").mock(
+        return_value=httpx.Response(403, json={"detail": "无权访问此智能服务应用"})
+    )
+    agent = make_agent(tmp_path, recovery_policy=RecoveryPolicy.AUTO)
+    session = agent.session("session-1")
+    with pytest.raises(ApiError) as excinfo:
+        async for _ in session.chat("hello"):
+            pass
+    assert excinfo.value.status_code == 403
+    assert not isinstance(excinfo.value, LicenseError)
+    assert session.state is SessionState.ERROR
+    await agent.aclose()
+
+
+def test_as_license_error_classification() -> None:
+    expired = AgentSession._as_license_error(
+        ApiError(403, "产品服务授权已到期，请联系厂商购买授权")
+    )
+    assert isinstance(expired, LicenseExpiredError)
+    assert expired.code == "license_expired"
+    not_started = AgentSession._as_license_error(
+        ApiError(403, "产品服务授权尚未生效，请核对授权开始时间")
+    )
+    assert isinstance(not_started, LicenseExpiredError)
+    # Non-license 403, other status codes and substring-only matches pass through.
+    plain = ApiError(403, "无权访问此智能服务应用")
+    assert AgentSession._as_license_error(plain) is plain
+    other = ApiError(401, "产品服务授权已到期，请联系厂商购买授权")
+    assert AgentSession._as_license_error(other) is other
+    padded = ApiError(403, "前缀 产品服务授权已到期，请联系厂商购买授权 后缀")
+    assert AgentSession._as_license_error(padded) is padded
+    # Close-4003 fallback: the backend appends the license detail to the close reason.
+    closed = StreamClosedError("产品服务授权已到期，请联系厂商购买授权", 4003)
+    mapped = AgentSession._as_license_error(closed)
+    assert isinstance(mapped, LicenseExpiredError)
+    assert mapped.detail == "产品服务授权已到期，请联系厂商购买授权"
+    generic_close = StreamClosedError("无权访问此智能服务应用", 4003)
+    assert AgentSession._as_license_error(generic_close) is generic_close
+    recoverable_close = StreamClosedError("产品服务授权已到期，请联系厂商购买授权", 1006)
+    assert AgentSession._as_license_error(recoverable_close) is recoverable_close
 
 
 def test_nonrecoverable_classification() -> None:

@@ -19,6 +19,8 @@ from .errors import (
     ReportConflictError,
     SessionClosedError,
     SessionConflictError,
+    is_license_detail,
+    license_error_from_close_reason,
 )
 from .hooks import PermissionHook, SessionHook, StreamHook, ToolExecutionHook, maybe_await
 from .models import (
@@ -1098,7 +1100,21 @@ class AgentSession:
         self._agent.sessions.remove(self)
         await self._events.close(reason)
 
+    @staticmethod
+    def _as_license_error(error: Exception) -> Exception:
+        """Surface a license-derived HTTP 403 (REST/SSE) or close-4003 reason as the
+        distinct terminal type; other errors pass through unchanged."""
+        if isinstance(error, ApiError) and error.status_code == 403:
+            if is_license_detail(error.detail):
+                return LicenseExpiredError(str(error.detail), detail=error.detail)
+        if isinstance(error, StreamClosedError) and error.close_code == 4003:
+            license_error = license_error_from_close_reason(str(error))
+            if license_error is not None:
+                return license_error
+        return error
+
     async def _fail(self, error: Exception) -> None:
+        error = self._as_license_error(error)
         self._release_resume_lease()
         self._terminal_notified = True
         self._state = SessionState.ERROR

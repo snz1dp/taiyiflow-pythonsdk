@@ -10,7 +10,7 @@ import pytest
 import respx
 
 from taiyiagent import TaiyiAgent
-from taiyiagent.errors import ConfigurationError
+from taiyiagent.errors import ConfigurationError, LicenseExpiredError
 from taiyiagent.models import StreamProtocol
 from taiyiagent.plugins import PluginManager, ShellPlugin, register_builtin_plugins
 from taiyiagent.worker import DigitalWorker, WorkerAuth, WorkerIdentity
@@ -208,6 +208,47 @@ async def test_load_subtask_quota_failure_keeps_local(tmp_path: Path) -> None:
     await worker._load_subtask_quota()
     assert worker._subtask_server_parallelism is None
     await worker.aclose()
+
+
+class _RecordingHook:
+    def __init__(self) -> None:
+        self.errors: list[tuple[str, BaseException]] = []
+
+    async def on_error(self, stage: str, error: BaseException) -> None:
+        self.errors.append((stage, error))
+
+
+@respx.mock
+async def test_expired_license_warns_without_blocking(tmp_path: Path) -> None:
+    respx.get(BASE + "/api/v1/config").mock(
+        return_value=httpx.Response(
+            200, json={"max_parallelism_subtask": 5, "license": {"expired": True}}
+        )
+    )
+    hook = _RecordingHook()
+    worker = make_worker(tmp_path, worker_hooks=[hook])
+    await worker._load_subtask_quota()
+    assert worker._subtask_server_parallelism == 5
+    assert len(hook.errors) == 1
+    stage, error = hook.errors[0]
+    assert stage == "license"
+    assert isinstance(error, LicenseExpiredError)
+    assert error.code == "license_expired"
+    await worker.aclose()
+
+
+@respx.mock
+async def test_active_or_absent_license_does_not_warn(tmp_path: Path) -> None:
+    for license_payload in (None, {"expired": False}, {}):
+        payload: dict[str, Any] = {"max_parallelism_subtask": 5}
+        if license_payload is not None:
+            payload["license"] = license_payload
+        respx.get(BASE + "/api/v1/config").mock(return_value=httpx.Response(200, json=payload))
+        hook = _RecordingHook()
+        worker = make_worker(tmp_path, worker_hooks=[hook])
+        await worker._load_subtask_quota()
+        assert hook.errors == []
+        await worker.aclose()
 
 
 def test_yaml_shell_timeout_reaches_shell_plugin(tmp_path: Path) -> None:

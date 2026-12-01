@@ -52,6 +52,32 @@ class LicenseError(TransportError):
         super().__init__(message)
 
 
+# Backend license-guard constants (settings/utils.py): the REST/SSE 403 detail is a plain
+# string without a structured code, so exact-equality against these backend constants is
+# the only stable signal (mirrors Java LicenseExpiredException.isLicenseDetail).
+LICENSE_EXPIRED_DETAIL = "产品服务授权已到期，请联系厂商购买授权"
+LICENSE_NOT_STARTED_DETAIL = "产品服务授权尚未生效，请核对授权开始时间"
+
+
+def is_license_detail(detail: Any) -> bool:
+    """True when a REST/SSE 403 detail exactly matches a backend license-guard constant."""
+    return isinstance(detail, str) and detail in (
+        LICENSE_EXPIRED_DETAIL,
+        LICENSE_NOT_STARTED_DETAIL,
+    )
+
+
+def license_error_from_close_reason(reason: str | None) -> LicenseExpiredError | None:
+    """Detect a license refusal embedded in a WS close reason (close 4003 fallback)."""
+    if not reason:
+        return None
+    if LICENSE_EXPIRED_DETAIL in reason:
+        return LicenseExpiredError(LICENSE_EXPIRED_DETAIL, detail=reason)
+    if LICENSE_NOT_STARTED_DETAIL in reason:
+        return LicenseExpiredError(LICENSE_NOT_STARTED_DETAIL, detail=reason)
+    return None
+
+
 class LicenseExpiredError(LicenseError):
     def __init__(self, message: str = "", *, detail: Any = None) -> None:
         super().__init__(message, code="license_expired", detail=detail)

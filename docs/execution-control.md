@@ -76,12 +76,14 @@ RESUMING 建流后 `resume_establish_timeout`（默认 60 秒，0 禁用）内�
 
 | 信号 | 映射 | 行为 |
 |------|------|------|
-| REST run/SSE 入口 HTTP 403（detail 为中文文案、无结构化 code） | `ApiError(status_code=403)` | 不重试、不换牌（仅 401 触发一次换牌）、不恢复 |
+| REST run/SSE 入口 HTTP 403，detail 精确等于后端授权守卫常量（已到期/尚未生效两条文案） | `LicenseExpiredError`（`code="license_expired"`，detail 保留原文案） | 会话置 ERROR，不重试、不换牌（仅 401 触发一次换牌）、不恢复 |
+| REST run/SSE 入口其他 HTTP 403（权限、配额等，detail 不匹配授权常量） | `ApiError(status_code=403)` | 不重试、不换牌、不恢复 |
 | 对话流 error 事件 `data.type="license_expired"`（随后 close 4003） | `LicenseExpiredError`（`code="license_expired"`） | 会话置 ERROR，不触发 AUTO 恢复 |
 | 协同 WS `connection.error` 且 `error_code="license_terminal_limit"` | `LicenseTerminalLimitError`（`code="license_terminal_limit"`） | 协同插件停止重连，经 `on_connection_error` 回调通知调用方 |
 
-- 4003 关闭码兜底（error 事件推送失败时）映射为 `StreamClosedError(close_code=4003)`，同样不可恢复。4003 同时覆盖权限、配额与模型 key 拒绝，这些入口拒绝一律不自动重试。
-- REST 403 无法与其他 403 结构化区分，SDK **不依赖本地化文案分支**；建议使用方以 `/api/v1/config` 的 license 摘要预检。
+- 4003 关闭码兜底（error 事件推送失败时）映射为 `StreamClosedError(close_code=4003)`，同样不可恢复；若关闭 reason 中包含后端授权常量文案，终态错误升级为 `LicenseExpiredError`。4003 同时覆盖权限、配额与模型 key 拒绝，这些入口拒绝一律不自动重试。
+- REST/SSE 403 的授权识别按**后端授权守卫常量的精确等值匹配**（`产品服务授权已到期，请联系厂商购买授权` / `产品服务授权尚未生效，请核对授权开始时间`，与后端 `settings/utils.py` 及 Java `LicenseExpiredException.isLicenseDetail` 同源），不做子串或模糊文案分支；其他 403 保持 `ApiError`。建议使用方以 `/api/v1/config` 的 license 摘要预检。
+- `DigitalWorker` 启动拉取 `/config` 时若 `license.expired=true`，经 `WorkerHook.on_error("license", LicenseExpiredError(...))` 发出**非阻塞到期预警**（`/config` 为授权豁免入口，摘要仅展示级），不阻断启动；对话与任务执行仍会在入口被 403 硬拒绝。
 - `LicenseError`（`LicenseExpiredError`/`LicenseTerminalLimitError` 的基类）属于不可恢复错误：不触发自动重试、换牌重试或恢复 start。
 - **门控只拦新执行入口**：授权到期不阻断在途执行的 attach/resume、执行控制与工具结果回报；执行丢失后的安全 start 会命中 403 并失败关闭。到期时平台可能在已生成回答尾部追加警示文本（普通 message 文本，不是 error 事件），SDK 按正常文本透传。
 - `probes.version()` 返回的 `support`/`end` 字段携带授权信息与服务截止时间，可作为 `/config` license 摘要之外的预检来源。
