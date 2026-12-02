@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 变更（破坏性收紧，Phase 19.1：git 配置注入守卫矩阵扩充，2026-12-02）
+
+- **AUTO 高危守卫的 `git -c`/`--config-env` 注入键矩阵扩充**（对齐 Electron `ff1c50e2` / Java `a80fcd2`，三层拦截）：① 固定键由 5 个扩至 17 个精确匹配（新增 `core.askpass/gitProxy/hooksPath/alternateRefsCommand`、`sequence.editor`、`interactive.diffFilter`、`gpg.program`、`gpg.ssh.program`、`sendemail.sendmailcmd`、`uploadpack.packObjectsHook`、`instaweb.httpd`、`man.cmd`）；② 整段前缀拦截 `alias.`/`credential.`/`pager.`（原仅 `alias.` 前缀 + `credential.helper` 单键，`credential.<url>.helper`、`pager.<cmd>` 等此前放行）；③ 子键族由 `filter.*.clean/smudge/process` 1 族扩至 8 族（新增 `diff.*.textconv/command`、`difftool.*.cmd`、`mergetool.*.cmd/path`、`browser.*.cmd/path`、`man.*.cmd/path`、`merge.*.driver`、`tar.*.command`）。固定键改精确匹配（原前缀匹配），`core.pageroff` 等良性近似键不再误拦。④ `--config-env` 命中注入键**直接拒绝**：其值是环境变量名而非配置值，真实载荷在 argv 中不可见，`!` 前缀复查无法覆盖（原按 `-c` 同路径处理，无 `!` 前缀时放行）。**迁移**：AUTO 档依赖上述被拦形式的自动化需切换 `CONFIRM` 档（ASK 裁决不受影响）或配置显式 allow 权限规则；良性键（`user.name`、`color.ui`、`--config-env user.name=NAME_ENV` 等）不受影响。守卫口径见[权限策略](docs/hooks.md)与 SECURITY.md。
+
 ### 新增（Phase 18：Electron 工具契约差距补齐，2026-12-02）
 
 - **read_file 读取契约**（18.1）：可选 `start_line`/`end_line` 按行窗口、`max_bytes` 输出上限；GBK/Big5/UTF-16/32（含 BOM）自动编码探测转换（返回 `encoding`）；二进制文件返回 `binary: true` 而非报错；结果携带 `total_lines`/`total_bytes` 元数据；超限按 UTF-8 字符边界安全截断（`truncated: true`）。workspace 与符号链接守卫不变。

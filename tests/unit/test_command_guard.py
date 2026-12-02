@@ -534,3 +534,106 @@ def test_git_alias_nested_dynamic_execution_is_denied() -> None:
 
 def test_indirect_execution_inside_eval_is_denied() -> None:
     assert_denied("eval find / -delete")
+
+
+# ---------- git injection key coverage (Electron ff1c50e2 / Java a80fcd2 alignment) ----------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # fixed keys added by the matrix expansion (previously allowed)
+        "git -c core.askpass='askpass.sh' fetch",
+        "git -c core.gitProxy='proxy.sh' fetch",
+        "git -c core.hooksPath=/tmp/hooks commit -m msg",
+        "git -c core.alternateRefsCommand='refs.sh' push",
+        "git -c sequence.editor='editor.sh' rebase -i HEAD~2",
+        "git -c interactive.diffFilter='filter.sh' add -p",
+        "git -c gpg.program='gpg.sh' commit -S -m msg",
+        "git -c gpg.ssh.program='ssh-sign.sh' commit -S -m msg",
+        "git -c sendemail.sendmailcmd='mail.sh' send-email HEAD~1",
+        "git -c uploadpack.packObjectsHook='hook.sh' upload-pack .",
+        "git -c instaweb.httpd='httpd.sh' instaweb",
+        "git -c man.cmd='man.sh' help log",
+        # whole-section denial: sub-keys embed arbitrary substrings
+        "git -c credential.https://evil.example.helper='steal' pull",
+        "git -c credential.https://evil.example.username='x' pull",
+        "git -c pager.log='!evil' log",
+        "git -c pager.branch='less -F' branch",
+        # sub-key families beyond filter.*
+        "git -c diff.evil.textconv='conv.sh' diff",
+        "git -c diff.evil.command='cmd.sh' diff",
+        "git -c difftool.evil.cmd='tool.sh $LOCAL $REMOTE' difftool",
+        "git -c mergetool.evil.cmd='merge.sh' mergetool",
+        "git -c mergetool.evil.path='/tmp/merge' mergetool",
+        "git -c browser.evil.cmd='open.sh' web--browse http://x",
+        "git -c browser.evil.path='/tmp/open' web--browse http://x",
+        "git -c man.evil.cmd='man.sh' help log",
+        "git -c man.evil.path='/tmp/man' help log",
+        "git -c merge.evil.driver='driver.sh %O %A %B' merge feature",
+        "git -c tar.gz.command='gzip-evil' archive --format=tar.gz HEAD",
+        # case-insensitivity across the new layers
+        "git -c Core.AskPass='askpass.sh' fetch",
+        "git -c Credential.https://evil.example.helper='steal' pull",
+        "git -c Diff.Evil.TextConv='conv.sh' diff",
+        # attached -c form
+        "git -ccore.hooksPath=/tmp/hooks commit -m msg",
+    ],
+)
+def test_git_injection_key_coverage_is_denied(command: str) -> None:
+    assert_denied(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # benign keys must stay allowed: exact-match fixed keys, no over-broad prefixes
+        "git -c core.pageroff=x log",
+        "git -c core.editorx=vim commit -m msg",
+        "git -c gpg.programx=x commit -m msg",
+        "git -c credentials.helper=x pull",
+        "git -c pagers.log=x log",
+        "git -c diff.externalx=x diff",
+        "git -c filterx.evil.clean=x add .",
+        "git -c merge.evil.driverx=x merge feature",
+        "git -c tar.gz.commandx=x archive HEAD",
+    ],
+)
+def test_benign_git_config_keys_remain_allowed(command: str) -> None:
+    assert_allowed(command)
+
+
+# ---------- --config-env outright denial (fromEnv branch) ----------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # separated form (previously parsed as plain -c: env-var name hid the payload)
+        "git --config-env core.askpass=ASKPASS_ENV fetch",
+        "git --config-env core.hooksPath=HOOKS_ENV commit -m msg",
+        "git --config-env pager.log=PAGER_ENV log",
+        "git --config-env credential.https://evil.example.helper=CRED_ENV pull",
+        "git --config-env merge.evil.driver=DRIVER_ENV merge feature",
+        # attached form
+        "git --config-env=core.gitproxy=PROXY_ENV fetch",
+        "git --config-env=gpg.program=GPG_ENV commit -S -m msg",
+    ],
+)
+def test_git_config_env_injection_keys_are_denied_outright(command: str) -> None:
+    message = guard(command)
+    assert message is not None, f"should deny: {command}"
+    assert "--config-env" in message
+    assert "无法静态核实" in message
+
+
+def test_git_config_env_benign_key_remains_allowed() -> None:
+    assert_allowed("git --config-env user.name=NAME_ENV commit -m msg")
+    assert_allowed("git --config-env=color.ui=COLOR_ENV status")
+
+
+def test_git_config_env_denial_does_not_depend_on_bang_prefix() -> None:
+    # env-var name never starts with '!'; denial must trigger on the key alone
+    message = guard("git --config-env core.pager=PAGER_ENV log")
+    assert message is not None
+    assert "core.pager" in message

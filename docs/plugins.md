@@ -98,7 +98,7 @@ CRLF/LF 自适应与 `expected_sha256_before` 乐观并发校验语义保持不�
 
 Shell 不使用系统 shell 字符串解析，白名单按可执行命令收敛。空白名单拒绝所有命令。工作目录限制不能阻止一个已允许的程序访问其操作系统权限范围内的其他资源。
 
-`AUTO` 档高危守卫对间接执行载荷一律拦截（跨 SDK 提案 M2）：`find -exec/-execdir/-ok/-okdir`、`find -delete`，以及 `git -c`/`--config-env` 注入可执行配置键（`alias.*`、`core.pager` 等，完整清单见[权限策略](hooks.md)）。即使 `find`/`git` 在白名单内，这些形式也会被拒绝；良性用法（`find . -name '*.py'`、`git log`）不受影响。
+`AUTO` 档高危守卫对间接执行载荷一律拦截（跨 SDK 提案 M2）：`find -exec/-execdir/-ok/-okdir`、`find -delete`，以及 `git -c`/`--config-env` 注入可执行配置键（17 固定键 + `alias./credential./pager.` 整段 + 8 子键族三层矩阵，`--config-env` 命中即拒；完整清单见[权限策略](hooks.md)）。即使 `find`/`git` 在白名单内，这些形式也会被拒绝；良性用法（`find . -name '*.py'`、`git log`）不受影响。
 
 `AUTO` 档同时拦截显式 `env` 中的加载器类变量（`LD_*`/`DYLD_*`/`NODE_OPTIONS`/`PYTHON*`/`PERL5*`/`BASH_ENV`/`GIT_CONFIG_*`/`GIT_SSH*` 等）：这类变量可在被分析命令之外加载任意代码，命中即拒绝并提示切换确认模式；`CONFIRM` 档仍走 ASK 由用户裁决。
 

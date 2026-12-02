@@ -116,7 +116,13 @@ agent = TaiyiAgent(
 
 决策顺序：浏览器分支 → READONLY 拒写（黑名单内写工具）→ 写确认（deny 规则 → direct 放行 → ask）→ 显式 deny/ask 规则 → 不可解析命令 → 显式 allow 规则 → READONLY 白名单外拒绝 → AUTO 高危守卫 → 非写操作放行 → ASK。显式 deny/ask 规则先于 AUTO 豁免；显式 allow 规则先于 READONLY 白名单拒绝（豁免通道）；规则命中 deny 时其 reason 作为工具错误文本回传模型。
 
-AUTO 档的 Shell 命令经过静态分析与高危命令守卫（shutdown/reboot/sudo/dd 写设备文件/rm 系统目录/fork bomb/反向 shell 等，含六类绕过加固，刻意严于 Electron）。间接执行载荷同样拦截（跨 SDK 提案 M2）：`find -exec/-execdir/-ok/-okdir` 与 `find -delete` 一律拒绝（保守粒度）；`git -c`/`--config-env` 注入可执行配置键（`alias.*`、`core.pager/editor/sshCommand/fsmonitor`、`diff.external`、`filter.*.clean/smudge/process`、`credential.helper`）拒绝，`!` 前缀 alias 定义体另按现有守卫递归复查。良性用法（`find . -name '*.py'`、`git -c color.ui=always status`）不受影响；确需被拦形式时切换到 `CONFIRM` 或配置显式 allow 规则。静态不可解析的命令（未闭合引号、命令替换、变量展开、超尺寸等）在 AUTO 档仍过守卫，其余档位 ASK 并附原因。
+AUTO 档的 Shell 命令经过静态分析与高危命令守卫（shutdown/reboot/sudo/dd 写设备文件/rm 系统目录/fork bomb/反向 shell 等，含六类绕过加固，刻意严于 Electron）。间接执行载荷同样拦截（跨 SDK 提案 M2）：`find -exec/-execdir/-ok/-okdir` 与 `find -delete` 一律拒绝（保守粒度）；`git -c`/`--config-env` 注入可执行配置键按三层矩阵拒绝（对齐 Electron `ff1c50e2` / Java `a80fcd2`，大小写不敏感）：
+
+- **17 个固定键**（精确匹配）：`core.editor/pager/sshCommand/fsmonitor/askpass/gitProxy/hooksPath/alternateRefsCommand`、`diff.external`、`sequence.editor`、`interactive.diffFilter`、`gpg.program`、`gpg.ssh.program`、`sendemail.sendmailcmd`、`uploadpack.packObjectsHook`、`instaweb.httpd`、`man.cmd`。
+- **整段前缀**：`alias.`、`credential.`、`pager.`（段内子键可嵌任意子串，如 `credential.<url>.helper`、`pager.<cmd>`，逐键穷举不可靠）。
+- **8 个子键族**：`filter.*.clean/smudge/process`、`diff.*.textconv/command`、`difftool.*.cmd`、`mergetool.*.cmd/path`、`browser.*.cmd/path`、`man.*.cmd/path`、`merge.*.driver`、`tar.*.command`。
+
+`--config-env` 命中注入键**直接拒绝**——其值是环境变量名而非配置值，真实载荷在 argv 中不可见，`!` 前缀复查无法覆盖；`-c` 的 `!` 前缀 alias 定义体另按现有守卫递归复查。良性用法（`find . -name '*.py'`、`git -c color.ui=always status`、`git --config-env user.name=NAME_ENV commit`）不受影响；确需被拦形式时切换到 `CONFIRM` 或配置显式 allow 规则。静态不可解析的命令（未闭合引号、命令替换、变量展开、超尺寸等）在 AUTO 档仍过守卫，其余档位 ASK 并附原因。
 
 设置不可变：规则只能在配置层修改，技能正文与模型参数不能反向修改权限设置。工作目录限制不是操作系统沙盒，SDK 不伪装沙盒隔离。
 

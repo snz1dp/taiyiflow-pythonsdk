@@ -612,17 +612,53 @@ def _destructive_action_message(analysis: AnalysisResult, preview: str) -> str |
 
 _FIND_EXECUTABLES = frozenset({"find", "gfind"})
 _FIND_EXEC_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
-# git -c/--config-env keys whose values are executed by git itself (proposal M2, D2-A).
-_GIT_INJECTION_KEYS = (
-    "alias.",
-    "core.pager",
-    "core.editor",
-    "core.sshcommand",
-    "core.fsmonitor",
-    "diff.external",
-    "credential.helper",
+# Fixed git -c/--config-env keys whose values are executed by git itself (proposal M2,
+# D2-A; matrix aligned with Electron ff1c50e2 / Java a80fcd2). All lowercase; compared
+# after .lower().
+_GIT_INJECTION_KEYS = frozenset(
+    {
+        "core.editor",
+        "core.pager",
+        "core.sshcommand",
+        "core.fsmonitor",
+        "core.askpass",
+        "core.gitproxy",
+        "core.hookspath",
+        "core.alternaterefscommand",
+        "diff.external",
+        "sequence.editor",
+        "interactive.difffilter",
+        "gpg.program",
+        "gpg.ssh.program",
+        "sendemail.sendmailcmd",
+        "uploadpack.packobjectshook",
+        "instaweb.httpd",
+        "man.cmd",
+    }
 )
-_GIT_FILTER_INJECTION = re.compile(r"^filter\..+\.(?:clean|smudge|process)(?:=.*)?$", re.ASCII)
+# Whole sections denied outright: sub-key names may embed arbitrary substrings
+# (credential.<url>.helper, pager.<cmd>), so per-key enumeration is unreliable.
+_GIT_INJECTION_SECTIONS = ("alias.", "credential.", "pager.")
+# Keys shaped <section>.<name>.<executable-subkey>; key is already cut at the first '='.
+_GIT_INJECTION_SUBKEYS = re.compile(
+    r"^(?:filter\..+\.(?:clean|smudge|process)"
+    r"|diff\..+\.(?:textconv|command)"
+    r"|difftool\..+\.cmd"
+    r"|mergetool\..+\.(?:cmd|path)"
+    r"|browser\..+\.(?:cmd|path)"
+    r"|man\..+\.(?:cmd|path)"
+    r"|merge\..+\.driver"
+    r"|tar\..+\.command)$",
+    re.ASCII,
+)
+
+
+def _is_git_injection_key(key_lower: str) -> bool:
+    return (
+        key_lower in _GIT_INJECTION_KEYS
+        or key_lower.startswith(_GIT_INJECTION_SECTIONS)
+        or _GIT_INJECTION_SUBKEYS.fullmatch(key_lower) is not None
+    )
 
 
 def _indirect_execution_message(analysis: AnalysisResult, depth: int = 0) -> str | None:
@@ -657,21 +693,29 @@ def _indirect_execution_message(analysis: AnalysisResult, depth: int = 0) -> str
 def _git_config_injection_message(args: tuple[str, ...], depth: int) -> str | None:
     for i, arg in enumerate(args):
         value: str | None = None
+        from_env = False
         if arg in ("-c", "--config-env") and i + 1 < len(args):
             value = args[i + 1]
+            from_env = arg == "--config-env"
         elif arg.startswith("-c") and len(arg) > 2 and not arg.startswith("--"):
             value = arg[2:]
         elif arg.startswith("--config-env="):
             value = arg[len("--config-env=") :]
+            from_env = True
         if value is None:
             continue
         key, sep, body = value.partition("=")
         key_lower = key.strip().lower()
-        injectable = key_lower.startswith(_GIT_INJECTION_KEYS) or (
-            _GIT_FILTER_INJECTION.fullmatch(key_lower) is not None
-        )
-        if not injectable:
+        if not _is_git_injection_key(key_lower):
             continue
+        # --config-env carries an environment-variable name, not the config value: the
+        # real payload is invisible in argv and the '!' re-check cannot see it, so deny
+        # outright (Electron ff1c50e2 / Java a80fcd2 fromEnv branch).
+        if from_env:
+            return (
+                f"检测到 git 配置注入可执行键（{key.strip()}，值由 --config-env 从环境变量读取、"
+                "无法静态核实），当前为自动模式，拒绝执行。请切换到确认模式后再执行。"
+            )
         if sep and body.lstrip().startswith("!") and depth < MAX_DYNAMIC_NESTING:
             script = body.lstrip()[1:]
             nested = analyze(script)

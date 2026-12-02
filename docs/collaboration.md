@@ -85,6 +85,8 @@ await collaboration.fetch_recent_notifications(limit=50, cursor=None)  # limit 1
 
 REST 兜底走 `agent.notifications`（`NotificationClient`）：`recent(limit)`（`GET /api/v1/client/notifications/recent`）与 `mark_read(notification_id)`（`POST /api/v1/client/notifications/{id}/read`）。路径权威为后端 `api/v1/client_notification.py`（前缀 `/client/notifications`，与桌面端一致；对齐 Java `bc4ab4d` 纠正，旧 `/api/v1/agents/client/notifications` 路径不存在）。**REST 已读用 notification_id，WS 已读用 delivery_id**，两者不可混用。REST 兜底由调用方按需发起，SDK 不自动切换。
 
+**通知中心扩展不纳入 SDK 客户端面（决策 Q23=B，2026-12-02）**：后端新增的 `/recent` offset/tab 分页、`/counts` 未读计数、`notification.read_sync` 跨终端已读同步事件主要服务桌面通知中心 UI，SDK 无 UI 面，与 Java SDK 保持一致不封装（协同插件对 `read_sync` 落入未知消息忽略分支，不影响既有事件处理）。`notification_forbidden`/`notification_expired` 拆分错误码经 `ApiError` 结构化 `code` 透传，调用方按 code 分支即可，无需 SDK 改动。如后续需要跨终端已读一致性，可评估增加纯观察回调（不改默认行为）。
+
 ## 平台驱动恢复（agent_loop.resume.v1）
 
 `agent_loop.resume_requested` 要求 `notification_id`、`checkpoint_id` 非空且 `checkpoint_version` 为正整数，否则丢弃。入站按 notification 原子认领（LRU 1000），依次判定：

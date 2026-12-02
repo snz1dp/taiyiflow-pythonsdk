@@ -27,7 +27,7 @@ SDK 提供以下保护，部署方仍需按[构建与部署](docs/deployment.md)
 
 - 工具执行统一经过权限检查、Hook 与结果回报；默认策略为 `CONFIRM`，Shell 命令白名单默认为空。
 - `READONLY` 策略为只读白名单制（fail-closed）：白名单之外的工具（MCP 工具、自定义注册工具、`run_subtask`）一律拒绝，工具目录同步隐藏；显式 `allow` 权限规则可豁免单个工具（跨 SDK 提案 H1，决策 D1-A/D3-A）。`CONFIRM` 与 ask/plan 请求模式过滤维持写操作黑名单语义。
-- `AUTO` 高危守卫覆盖间接执行载荷：`find -exec/-execdir/-ok/-okdir` 与 `find -delete` 一律拒绝（保守粒度，谓词作用域无法静态核实）；`git -c`/`--config-env` 注入可执行配置键（`alias.*`、`core.pager/editor/sshCommand/fsmonitor`、`diff.external`、`filter.*.clean/smudge/process`、`credential.helper`）拒绝，`!` 前缀 alias 定义体另按现有守卫递归复查（跨 SDK 提案 M2，决策 D2-A）。
+- `AUTO` 高危守卫覆盖间接执行载荷：`find -exec/-execdir/-ok/-okdir` 与 `find -delete` 一律拒绝（保守粒度，谓词作用域无法静态核实）；`git -c`/`--config-env` 注入可执行配置键按三层矩阵拒绝（跨 SDK 提案 M2，决策 D2-A；矩阵对齐 Electron `ff1c50e2` / Java `a80fcd2`）：17 个固定键精确匹配（`core.editor/pager/sshCommand/fsmonitor/askpass/gitProxy/hooksPath/alternateRefsCommand`、`diff.external`、`sequence.editor`、`interactive.diffFilter`、`gpg.program`、`gpg.ssh.program`、`sendemail.sendmailcmd`、`uploadpack.packObjectsHook`、`instaweb.httpd`、`man.cmd`）、整段前缀 `alias.`/`credential.`/`pager.`、8 个子键族（`filter.*.clean/smudge/process`、`diff.*.textconv/command`、`difftool.*.cmd`、`mergetool.*.cmd/path`、`browser.*.cmd/path`、`man.*.cmd/path`、`merge.*.driver`、`tar.*.command`），大小写不敏感。`--config-env` 命中注入键直接拒绝（值为环境变量名，载荷 argv 不可见）；`-c` 的 `!` 前缀 alias 定义体另按现有守卫递归复查。
 - File、Search 工具把路径限制在 workspace 内，并拒绝指向 workspace 外的符号链接；`list_files` 使用 `lstat`，符号链接只报自身名字，不跟随目标元数据。
 - 项目指令目录（`CLAUDE.md`/`AGENTS.md` 等）在读取前解析符号链接并复查目录包含关系，指向目录外的链接被跳过。
 - stdio MCP 不经过 shell，命令与显式环境变量默认全部拒绝。
