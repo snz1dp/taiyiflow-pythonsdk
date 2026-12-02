@@ -1,7 +1,7 @@
 """Static command security analysis and fine-grained permission gating."""
 
 from .command_guard import MAX_DYNAMIC_NESTING, guard
-from .gate import PermissionGate, extract_command
+from .gate import PermissionGate, analyze_command_arguments, extract_command
 from .permission import (
     BrowserPermissionMode,
     PermissionRule,
@@ -37,6 +37,7 @@ __all__ = [
     "WriteConfirmation",
     "analyze",
     "executable_base",
+    "analyze_command_arguments",
     "extract_command",
     "guard",
     "matches_command_prefix",

@@ -71,7 +71,9 @@ class SkillDefinition:
 
     def __post_init__(self) -> None:
         if not self.slug:
-            object.__setattr__(self, "slug", self.name)
+            # Local filesystem skills are identified by their directory name;
+            # the frontmatter name may be a friendly display name (Phase 18.3).
+            object.__setattr__(self, "slug", self.relative_dir or self.name)
         if not self.summary:
             object.__setattr__(self, "summary", summarize_skill(self.body))
         object.__setattr__(self, "metadata", deepcopy(self.metadata))

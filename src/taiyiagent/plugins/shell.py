@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shlex
 from pathlib import Path
@@ -17,6 +18,14 @@ from .processes import (
     _read_stream,
     _terminate,
 )
+from .runtime import (
+    InteractionQuestion,
+    UserInteractionHandler,
+    UserInteractionRequest,
+)
+
+_MAX_TIMEOUT_SECONDS = 6000.0
+_MAX_STDIN_CHARS = 1_000_000
 
 
 class ShellPlugin:
@@ -28,6 +37,7 @@ class ShellPlugin:
         timeout: float = 30.0,
         max_output_chars: int = 1_000_000,
         process_registry: BackgroundProcessRegistry | None = None,
+        user_interaction_handler: UserInteractionHandler | None = None,
     ) -> None:
         if timeout <= 0 or max_output_chars <= 0:
             raise ValueError("Shell timeout and output limit must be positive")
@@ -36,6 +46,7 @@ class ShellPlugin:
         self.timeout = timeout
         self.max_output_chars = max_output_chars
         self.processes = process_registry or BackgroundProcessRegistry()
+        self.user_interaction_handler = user_interaction_handler
 
     async def execute(self, context: ToolExecutionContext, call: ToolCall) -> ToolResult:
         process: asyncio.subprocess.Process | None = None
@@ -43,14 +54,33 @@ class ShellPlugin:
         try:
             args = call.arguments_dict
             command = args.get("command")
-            if not isinstance(command, str):
+            if not isinstance(command, str) or not command.strip():
                 return ToolResult.fail(call.id, "Missing 'command' argument")
-            arguments = shlex.split(command)
+            arguments = _resolve_argv(command, args.get("args"))
             if not arguments or arguments[0] not in self.allowed_commands:
                 return ToolResult.fail(call.id, f"Command not in whitelist: {command}")
-            cwd = self._resolve_cwd(args.get("cwd"), context.workspace)
-            if args.get("background") is True:
-                process = await self._start(arguments, cwd, background=True)
+            raw_cwd = args.get("workingDirectory")
+            if raw_cwd is None:
+                raw_cwd = args.get("working_directory")
+            if raw_cwd is None:
+                raw_cwd = args.get("cwd")
+            cwd = self._resolve_cwd(raw_cwd, context.workspace)
+            timeout = _call_timeout(args.get("timeout"), self.timeout)
+            environment = _merge_env(args.get("env"))
+            stdin_text = await self._resolve_stdin(context, call)
+            if isinstance(stdin_text, ToolResult):
+                return stdin_text
+            background = args.get("background") is True
+            process = await self._start(
+                arguments,
+                cwd,
+                background=background,
+                env=environment,
+                with_stdin=stdin_text is not None,
+            )
+            if background:
+                if stdin_text is not None:
+                    await self._feed_stdin(process, stdin_text)
                 entry = self.processes.add(
                     process,
                     session_id=context.session_id,
@@ -61,14 +91,18 @@ class ShellPlugin:
                 )
                 background_result = entry.describe()
                 background_result["started"] = True
+                task_name = args.get("taskName")
+                if isinstance(task_name, str) and task_name.strip():
+                    background_result["task_name"] = task_name.strip()
                 return ToolResult.ok(call.id, background_result)
 
-            process = await self._start(arguments, cwd, background=False)
             output = OutputBuffer(self.max_output_chars, drop_oldest=False)
             reader = asyncio.create_task(_read_stream(process.stdout, output))
+            if stdin_text is not None:
+                await self._feed_stdin(process, stdin_text)
             timed_out = False
             try:
-                await asyncio.wait_for(process.wait(), self.timeout)
+                await asyncio.wait_for(process.wait(), timeout)
             except TimeoutError:
                 timed_out = True
                 _terminate(process)
@@ -79,9 +113,11 @@ class ShellPlugin:
                 "outputTruncated": output.truncated,
                 "exitCode": process.returncode,
             }
+            if args.get("expectJson") is True:
+                result["json"] = _try_parse_json(output.data)
             if timed_out:
                 result["timedOut"] = True
-                failure = ToolResult.fail(call.id, f"Command timed out after {self.timeout:g}s")
+                failure = ToolResult.fail(call.id, f"Command timed out after {timeout:g}s")
                 failure.result = result
                 return failure
             return ToolResult.ok(call.id, result)
@@ -95,6 +131,57 @@ class ShellPlugin:
             if process is not None:
                 _terminate(process)
             return ToolResult.fail(call.id, redact(exc))
+
+    async def _resolve_stdin(
+        self, context: ToolExecutionContext, call: ToolCall
+    ) -> str | None | ToolResult:
+        args = call.arguments_dict
+        stdin_value = args.get("stdin")
+        prompt = args.get("stdinPrompt")
+        if stdin_value is not None and prompt is not None:
+            return ToolResult.fail(call.id, "Provide either 'stdin' or 'stdinPrompt', not both")
+        if stdin_value is not None:
+            if not isinstance(stdin_value, str) or len(stdin_value) > _MAX_STDIN_CHARS:
+                return ToolResult.fail(call.id, "Invalid 'stdin' argument")
+            return stdin_value
+        if prompt is None:
+            return None
+        if not isinstance(prompt, str) or not prompt.strip():
+            return ToolResult.fail(call.id, "Invalid 'stdinPrompt' argument")
+        if self.user_interaction_handler is None:
+            return ToolResult.fail(
+                call.id, "stdinPrompt requires a configured user interaction handler"
+            )
+        request = UserInteractionRequest(
+            flow_id=context.flow_id,
+            session_id=context.session_id,
+            run_id=context.run_id,
+            task_id=context.task_id,
+            questions=(InteractionQuestion("stdin", prompt.strip()),),
+            images=(),
+            timeout_seconds=300,
+        )
+        cancelled = context.cancellation_requested or (lambda: False)
+        response = await self.user_interaction_handler.ask(request, cancelled)
+        if response.cancelled:
+            return ToolResult.fail(call.id, "stdin collection cancelled")
+        values = response.answers.get("stdin", ())
+        answer = values[0] if values else ""
+        if len(answer) > _MAX_STDIN_CHARS:
+            return ToolResult.fail(call.id, "Collected stdin exceeds the size limit")
+        return answer
+
+    @staticmethod
+    async def _feed_stdin(process: asyncio.subprocess.Process, text: str) -> None:
+        if process.stdin is None:
+            return
+        try:
+            process.stdin.write(text.encode("utf-8"))
+            await process.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            process.stdin.close()
 
     async def process_list(self, context: ToolExecutionContext, call: ToolCall) -> ToolResult:
         return ToolResult.ok(
@@ -143,6 +230,16 @@ class ShellPlugin:
             },
         )
 
+    async def task_delete(self, context: ToolExecutionContext, call: ToolCall) -> ToolResult:
+        """Delete one finished background task handle (Q19=A: distinct from batch cleanup).
+
+        A handle is required; running processes are rejected instead of being swept.
+        """
+        handle = _handle(call.arguments_dict)
+        if handle is None:
+            return ToolResult.fail(call.id, "task_delete requires 'process_handle' (or 'handle')")
+        return await self.process_cleanup(context, call)
+
     async def aclose(self) -> None:
         await self.processes.aclose()
 
@@ -164,13 +261,22 @@ class ShellPlugin:
         return None, failure
 
     async def _start(
-        self, arguments: list[str], cwd: Path, *, background: bool
+        self,
+        arguments: list[str],
+        cwd: Path,
+        *,
+        background: bool,
+        env: dict[str, str] | None = None,
+        with_stdin: bool = False,
     ) -> asyncio.subprocess.Process:
         options: dict[str, Any] = {
             "cwd": str(cwd),
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.PIPE if background else asyncio.subprocess.STDOUT,
+            "stdin": asyncio.subprocess.PIPE if with_stdin else asyncio.subprocess.DEVNULL,
         }
+        if env is not None:
+            options["env"] = env
         if os.name == "posix":
             options["start_new_session"] = True
         return await asyncio.create_subprocess_exec(*arguments, **options)
@@ -191,12 +297,27 @@ class ShellPlugin:
         allowed_commands: list[str] | tuple[str, ...],
         *,
         timeout: float = 30.0,
+        user_interaction_handler: UserInteractionHandler | None = None,
     ) -> ShellPlugin:
-        plugin = ShellPlugin(working_directory, allowed_commands, timeout=timeout)
+        plugin = ShellPlugin(
+            working_directory,
+            allowed_commands,
+            timeout=timeout,
+            user_interaction_handler=user_interaction_handler,
+        )
         command_schema = {
             "command": {"type": "string"},
+            "args": {"type": "array", "items": {"type": "string"}},
             "cwd": {"type": "string"},
+            "workingDirectory": {"type": "string"},
+            "working_directory": {"type": "string"},
             "background": {"type": "boolean"},
+            "env": {"type": "object", "additionalProperties": {"type": "string"}},
+            "stdin": {"type": "string"},
+            "stdinPrompt": {"type": "string"},
+            "timeout": {"type": "number", "exclusiveMinimum": 0},
+            "taskName": {"type": "string"},
+            "expectJson": {"type": "boolean"},
         }
         output_schema = {
             "process_handle": {"type": "string"},
@@ -239,9 +360,15 @@ class ShellPlugin:
                 handle_schema,
             ),
             (
-                ("process_cleanup", "task_delete", "task_cleanup"),
+                ("process_cleanup", "task_cleanup"),
                 plugin.process_cleanup,
-                "Clean up local background process handles",
+                "Clean up finished local background process handles (batch when no handle)",
+                handle_schema,
+            ),
+            (
+                ("task_delete",),
+                plugin.task_delete,
+                "Delete one finished local background task handle; running tasks are rejected",
                 handle_schema,
             ),
         )
@@ -263,3 +390,46 @@ def _handle(args: dict[str, Any]) -> str | None:
 
 def _offset(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def _resolve_argv(command: str, raw_args: Any) -> list[str]:
+    """Structured ``command + args`` wins over shell-style tokenization (Phase 18.2).
+
+    With ``args`` present the command string is used verbatim as argv[0] and each
+    argument is a literal — never re-parsed by shlex, so metacharacters stay inert.
+    """
+    if raw_args is None:
+        return shlex.split(command)
+    if not isinstance(raw_args, list) or any(not isinstance(item, str) for item in raw_args):
+        raise ValueError("'args' must be an array of strings")
+    return [command, *raw_args]
+
+
+def _call_timeout(value: Any, default: float) -> float:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError("'timeout' must be a positive number of seconds")
+    timeout = float(value)
+    if timeout <= 0 or timeout > _MAX_TIMEOUT_SECONDS:
+        raise ValueError(f"'timeout' must be within (0, {_MAX_TIMEOUT_SECONDS:g}] seconds")
+    return timeout
+
+
+def _merge_env(raw_env: Any) -> dict[str, str] | None:
+    if raw_env is None:
+        return None
+    if not isinstance(raw_env, dict) or any(
+        not isinstance(key, str) or not isinstance(value, str) for key, value in raw_env.items()
+    ):
+        raise ValueError("'env' must be an object of string values")
+    if any("\0" in key or "\0" in value or not key or "=" in key for key, value in raw_env.items()):
+        raise ValueError("'env' contains an invalid variable name or value")
+    return {**os.environ, **raw_env}
+
+
+def _try_parse_json(output: str) -> Any:
+    try:
+        return json.loads(output)
+    except (ValueError, TypeError):
+        return None

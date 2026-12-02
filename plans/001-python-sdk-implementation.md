@@ -1,7 +1,7 @@
 # TaiyiFlow Python SDK 实施计划
 
 > 状态：待联调（Phase 0–12 离线实现与验证完成：Phase 11 全部批次 11.1–11.5 与 Phase 12 license 适配已于 2026-11-22 完成离线实施；真实环境验收继续待使用方执行。工程化缺口修复 Phase 13（13.1–13.5）与 Phase 14（14.1–14.4）已于 2026-11-24 完成离线实施与本地验证；真实环境验收继续待使用方执行。Phase 15（15.1 测试基础设施、15.2 文档补齐、15.3 可观测性、15.4 性能基准、15.5 长期运行测试）已于 2026-11-29 全部完成离线实施与本地验证；Phase 16（16.1–16.6）已于 2026-11-29 全部完成离线实施与本地验证：16.1 Windows 文档标注随 15.2 交付，16.2 Notebook 示例、16.3 同步用法、16.4 协议版本说明、16.5 版本策略为文档与示例交付，16.6 OpenTelemetry 含代码与测试；Phase 17（工具挂起 SUSPEND 与检查点终态对齐，17.1–17.5）已于 2026-11-29 登记并确认范围（Q14=A 全量 / Q15=A 并入 fc769db 同源修复 / Q16=B 外部入口仅文档），2026-11-30 全部完成离线实施与本地验证（931 passed，Ruff/Mypy 全绿；真实平台挂起-回填-恢复闭环待使用方按 7.2 #15 联调））  
-> 制定日期：2026-11-13（2026-11-21 新增 Phase 11–12 规划；2026-11-24 并入工程化缺口修复 Phase 13–16；同日完成 Phase 13–14 离线实施）  
+> 制定日期：2026-11-13（2026-11-21 新增 Phase 11–12 规划；2026-11-24 并入工程化缺口修复 Phase 13–16；同日完成 Phase 13–14 离线实施；2026-12-02 登记 Phase 18 Electron 工具契约差距补齐，待决策 Q17–Q21）  
 > 参考实现：`../taiyiflow-javasdk`，Phase 11 对齐目标 `9f2ebf35a6c1ac822d06975ffe917701ae1eb71b`（AH–AL）；Phase 10 基线 `1a3fcfa5423649fe22e1f1210ddd321a5f3914ba`；此前基线 `cb9b303a6fadaa4d8869d773931b5242831c37f8`  
 > 协议权威：`../taiyiflow-dev` 后端实现；Java SDK 用于功能与行为对照；Electron 用于语义仲裁  
 > 本文档是 Python SDK 当前唯一权威实施计划，范围或进度变化应同步更新本文档。
@@ -633,7 +633,7 @@ class WorkerHook:
   - 核对对象修正：Electron 守卫实现位于 `src-electron/agent-runtime/security.js`（命令分析在同目录 `shell-command-analysis.js`），此前记录中的 `utils/security.js` 路径不准确，以本条为准。
   - M2 三项逐项一致：① find `-exec/-execdir/-ok/-okdir/-delete` DENY 矩阵——Electron `indirectExecutionMessage` 与 Python `command_guard._indirect_execution_message`（L582 注入键清单、L627–631 `-c`/`--config-env=` 解析）语义等价；② git `-c`/`--config-env` 可执行键注入——Electron `gitConfigInjectionMessage`（security.js L932）键集合与 Python 完全一致，`!` alias 体双侧均递归复查；③ eval/env -S 嵌套递归——Electron L1028 递归接线修复 vs Python `MAX_DYNAMIC_NESTING=4` 有界递归 + `shell_analysis._unwrap_env` 对 `-S` 标记 dynamic-env opaque（AUTO 档 opaque 仍过守卫），实现路径不同、拒绝语义等价。
   - H1/D1-A/D3-A 复核一致：`hooks.py` READONLY_TOOLS 19 项 fail-closed 白名单、`is_mutating` 黑名单保留给 CONFIRM 与 ask/plan 过滤（含 run_subtask）、`gate.py` 白名单 DENY 位于显式 allow 规则之后（豁免通道）、`docs/hooks.md` 迁移指引与决策顺序描述与实现一致。
-  - 两处表面差异核实为合理偏差（非缺口，登记备查）：① Electron `analyzeShellCommand` 接受结构化 `{command, args}` 而 Python gate 只分析 `extract_command` 文本——Python `ShellPlugin.execute` 只消费字符串 `command`（非字符串直接报错，不消费 args 数组），守卫分析的正是真实执行内容，无绕过面；`shell_analysis.analyze()` 已预留 `structured_command/structured_args` 入参，18.2 扩展执行面时须同步接线 gate 分析。② Electron `guardLoaderEnv`（LD_PRELOAD/NODE_OPTIONS 类加载器 env 守卫）不移植——Python Shell 子进程 options 仅 cwd/stdout/stderr/start_new_session，无 env 参数通道、无注入面；18.2 引入显式 env 后须重新评估该守卫的适用性。另 `extract_command` 不识别 camelCase `rawCommand`，但执行面同样不接受该拼写（安全失败而非绕过），与 Q18=B 不引入 rawCommand 的定案一致。
+  - 两处表面差异核实为合理偏差（非缺口，登记备查）：① Electron `analyzeShellCommand` 接受结构化 `{command, args}` 而 Python gate 只分析 `extract_command` 文本——Python `ShellPlugin.execute` 只消费字符串 `command`（非字符串直接报错，不消费 args 数组），守卫分析的正是真实执行内容，无绕过面；`shell_analysis.analyze()` 已预留 `structured_command/structured_args` 入参，18.2 扩展执行面时须同步接线 gate 分析。② Electron `guardLoaderEnv`（LD_PRELOAD/NODE_OPTIONS 类加载器 env 守卫）不移植——Python Shell 子进程 options 仅 cwd/stdout/stderr/start_new_session，无 env 参数通道、无注入面；18.2 引入显式 env 后须重新评估该守卫的适用性。另 `extract_command` 不识别 camelCase `rawCommand`，但执行面同样不接受该拼写（安全失败而非绕过），与 Q18=B 不引入 rawCommand 的定案一致。**两项接线提醒均已于 2026-12-02 随 18.2 闭环**：① gate 新增 `analyze_command_arguments` 结构化优先分析；② 显式 env 引入后注入面成立，`guard_loader_env` 已按 Electron 键清单移植并接入 AUTO 档（见 18.2）。
   - 测试证据：`tests/unit/test_command_guard.py`（逐项对照 Java Deny 矩阵 + M2 22 用例）、`test_permission_gate.py::test_auto_guard_denies_indirect_execution_end_to_end`（`find -exec rm -rf /`、`find / -delete`、`git -c alias.x='!rm -rf /'` 拒绝，`find . -name '*.py'`、`git -c color.ui=always status` 放行）、`test_readonly_allow_rule_exempts_unclassified_tool`（D3-A 豁免）、`test_extract_command_semantics`（数组 command JSON 拼接语义锁定）。相邻面顺带核对正常：watchdog `derive_tool_timeout`（媒体 1740/3540s、子任务 3600s，`test_watchdog.py` 覆盖）、技能安全链（slug/frontmatter/归档穿越/符号链接/压缩比）。
   - 结论：三端 H1/M2 对齐闭环维持（Java `ee3571a` 已核对、Electron 补盲 281 守卫用例 + 1735 回归 passed 未提交、Python 既有实现无需改动）；本条为纯核对记录，无代码与测试变更。
 - 退出条件：上述文件与 CI 步骤就位，审计结论记入本文档；Q13 范围内四项加固完成离线实施与验证。预估 1–2 天（审计）+ 2–3 天（Q13 加固）。
@@ -824,6 +824,57 @@ class WorkerHook:
 - 文档：docs/protocol.md 挂起协议节（含外部回填协议说明）、docs/tools.md 挂起工具用法、示例（环境变量配置、不打印 result_token）；CHANGELOG 登记；联调脚本与记录表增挂起场景（标记待联调）。
 - 验证：受影响测试 + 全量门禁（pytest / ruff / mypy）；真实平台挂起-回填-恢复闭环属使用方联调范围。
 
+### Phase 18 — Electron 工具契约差距补齐（2026-12-02 定案实施）
+
+- 状态：**18.1–18.4 已于 2026-12-02 完成离线实施与本地验证**（全量 `pytest -m 'not integration and not slow'` 1037 passed、Ruff check+format 全绿、Mypy strict 77 文件无问题）。Q17–Q21 已于 2026-12-02 按推荐定案（A/B/A/B/B，见第 13 节）：纳入 18.1–18.4，18.5/18.6 不纳入（口径已登记 docs/mcp.md「与桌面端的范围边界」节）。依据：2026-12-02 对 Electron `src-electron/agent-runtime` 全部工具注册面（`register-all.js` + `src/utils/mcp-builtin-tools.js`）与 Python 插件/工具实现的离线读码核对。
+- 核对总结论：工具注册面主干已对齐——File/Search、媒体理解 4 件套、SKILL 5 件套、浏览器 18 个工具名、schedule 6 件套、session_context、todo_write、ask_user（含 images/qrcode）、run_subtask、H1/M2 安全守卫（三端闭环）均有对应实现。差距集中在**工具参数契约深度**，而非功能面缺失。
+- 明确排除（不构成缺口，不纳入本阶段）：
+  - 桌面定位性排除：`taiyiflow-computer__*` 桌面控制 11 工具、terminal_capture/terminal_read、get_sso_token（Python 有 worker/auth.py 自有凭证链）、白板工具、内置浏览器 UI/录制器、element-ref 用户选区桥、notebook-runner（16.2 只交付示例）、tunnel 隧道、cli-tools 内置运行时解析、release.push（收而不报已文档化）。
+  - 已定案刻意偏差：11.3/11.4/11.5 各偏差记录与 SECURITY.md 边界声明（H3 六类绕过加固、CONFIRM 无 confirm 桶、search_files 不解析 .gitignore 与 glob 转义、set_browser_type Chromium-only、浏览器 path 拒绝与别名映射、租约冲突退避、扫描补报链路不适用等），维持不变。
+
+#### 18.1 read_file 读取能力（P1，✅ 2026-12-02 完成）
+
+- 原状：整文件 UTF-8 读取（1MB 上限），非 UTF-8 直接解码失败，无按行读取、无编码探测、无二进制友好返回。中文环境 GBK 文件实际不可读，影响最大。
+- 已实施（对齐 Electron file-tools 契约）：`start_line`/`end_line` 按行读取、`max_bytes` 上限（与构造层取小）、GBK/Big5/UTF-16/32（含 BOM）自动编码转换（`encoding` 标记）、二进制识别（首 512 字节 NUL 且无文本 BOM → `binary: true` 空 content 不报错）、`total_lines`/`total_bytes` 元数据、UTF-8 字符边界安全截断（`truncated: true`）。workspace 限制与符号链接守卫不变。实现：`plugins/files.py`（`_decode_text`/`_looks_binary`/`_safe_truncate`）。
+- 验证：`tests/unit/test_file_read_contract.py` 22 passed——编码矩阵（UTF-8/GBK/Big5/UTF-16 含 BOM）、二进制文件、行窗口边界与越界、UTF-8 安全截断（不切半个多字节字符）、路径穿越与符号链接回归。
+
+#### 18.2 shell_exec 参数面（P1，✅ 2026-12-02 完成；Q18=B 不引入 rawCommand）
+
+- 原状：仅 `command` 字符串经 `shlex.split`，无结构化 args、无显式 env、无 stdin、无按调用 timeout；`workingDirectory` 参数名为 `cwd` 无别名。
+- 已实施：`command + args` 结构化数组（args 提供时 command 须为单个可执行名，argv 字面量不经 shell 再解析）；显式 `env`（与进程环境合并，敏感 env 脱敏链不变）；`stdin`/`stdinPrompt`（互斥；stdinPrompt 经既有 `UserInteractionHandler` SPI 收集，未配置时安全失败，不新建交互通道）；按调用 `timeout`（正数上限 6000s）/`taskName`/`expectJson`；`workingDirectory`/`working_directory`/`cwd` 三拼写等价（前者优先）。实现：`plugins/shell.py`（`_resolve_argv`/`_merge_env`/`_resolve_stdin`/`_call_timeout`）。
+- **gate 接线（14.3 提醒项闭环）**：`security/gate.py` 新增 `analyze_command_arguments`，结构化 `command+args` 优先走 `analyze(structured_command=..., structured_args=...)`，argv 字面量不再被当 shell 文本重新分词；字符串形式回退既有 `extract_command` 文本分析。
+- **guardLoaderEnv 重新评估结论（14.3 提醒项闭环）**：18.2 引入显式 env 后重新评估——`_merge_env` 仅做类型/NUL/`=` 校验，LD_PRELOAD/NODE_OPTIONS/PYTHONPATH 类加载器变量可绕过命令文本分析在白名单命令之外加载任意代码，注入面成立，**已移植** Electron `guardLoaderEnv`：`security/command_guard.py` 新增 `guard_loader_env`（键清单与 Electron 一致：bash_env/env/node_options/node_path/perl5opt/rubyopt/git_config_parameters + git_config_/git_ssh/ld_/dyld_/python/perl5 前缀，大小写不敏感），`gate.py` AUTO 档在命令守卫之后对显式 `env` 追加该检查（含 opaque 分支），DENY 提示切换确认模式；CONFIRM 档保持 ASK 不受影响。验证：`tests/unit/test_loader_env_guard.py` 6 passed（键矩阵、AUTO DENY、良性 env 放行、CONFIRM ASK、opaque 命令叠加）。
+- rawCommand：按 Q18=B 不引入（「不使用 shell=True」安全底线），docs/plugins.md 已标注与 Electron 的刻意差异。
+- task_delete/task_cleanup 语义分离（Q19=A）已实施：`task_delete` 必须携带 `process_handle`/`handle`，仅删单个已结束任务，运行中拒绝；`task_cleanup`（别名 `process_cleanup`）批量清理语义不变。
+- 验证：`tests/unit/test_shell_contract.py` 等 shell/进程相关 200 passed——args 元字符字面量不经 shell、env 注入与脱敏、stdin 送达、按调用 timeout 取消链、后台句柄语义与既有进程管理回归。
+
+#### 18.3 SKILL 工具标识面（P1，✅ 2026-12-02 完成）
+
+- 原状：`skill_fetch` 仅 `name`（+`file`），`skill_create` 仅 `slug/content/scope`，`upload/delete` 仅 `name`；模型按 Electron 习惯传 `slug`/`skill_dir` 会失败。
+- 已实施：`skill_fetch/upload/delete` 支持 `skill_dir > slug > name` 三级优先级（`_identifier`，均大小写不敏感，经既有 `SkillDefinition.matches`）；`skill_create` 增 `overwrite`（默认 false 报错，true 原子替换）与友好名称自动 slug 推导（`_create_slug`/`_slugify`：显式 skill_dir/slug 严格校验，友好名 NFKC 归一化推导，纯中文名回退稳定 `skill-<sha256 前 12 位>` 目录）；frontmatter `name` 不再要求等于目录名——`SkillDefinition.slug` 缺省改为 `relative_dir or name`（本地技能以目录名为标识），`manager.create` 移除 name==slug 校验。`skill_upload` 增 `display_name`/`summary`/`version` 可选透传（后端 `agent_skill.py` multipart 契约原生支持，`SkillClient.upload_archive` 同步扩展）。`display_name` 作为 create 参数不单独接受（frontmatter name 即展示名，创建结果返回 `display_name`），与 Electron 语义等效。
+- 验证：`tests/unit/test_skill_identifier_contract.py` 8 passed + 既有 skills/lifecycle 67 passed + skill/worker/subtask/hooks/permission 相关回归 367 passed——三级优先级矩阵、覆盖控制、中文名目录推导、legacy slug/name 用法回归、upload 元数据透传与只读来源拒绝。
+
+#### 18.4 write_file mode 与 file_edit 冲突诊断（P2，✅ 2026-12-02 完成）
+
+- write_file 已实施：`mode: create/overwrite/append`（create 已存在报错、append 追加且总大小仍受限、默认 overwrite 兼容不变；原子写与 workspace 守卫语义保持）。
+- file_edit 已实施：三类冲突（STALE_CONTENT/MATCH_NOT_FOUND/AMBIGUOUS_MATCH）结果携带 `prefetched_read`（当前全文 + encoding/total_lines/total_bytes/sha256）、`nearest_excerpt`（old_string 首行最近命中 ±2 行带行号摘录，无命中回退首个非空行锚点）、`retry_hint.recommended_args`（path/old_string/new_string/最新 expected_sha256_before；AMBIGUOUS_MATCH 附 replace_all=true）。二进制文件不附 prefetch（保守回退既有冲突结构）。
+- 验证：`tests/unit/test_file_write_edit_contract.py` 7 passed——三 mode 行为、append 尺寸限制、STALE_CONTENT 推荐参数直接重试成功、MATCH_NOT_FOUND 摘录行号、AMBIGUOUS_MATCH replace_all 重试、CRLF 自适应与 prefetch 原文保真回归。
+
+#### 18.5 MCP 传输与管理面（Q20=B 定案不纳入，✅ 口径已登记 docs/mcp.md）
+
+- legacy SSE 型 MCP：Electron `server_type` 支持 streamable_http/sse/stdio 三种；Python 仅 Streamable HTTP + stdio（计划范围即两类）。推荐 B 不补（生态已迁 Streamable HTTP），docs/mcp.md 登记边界；使用方有存量 SSE 服务时再立项。
+- MCP 管理工具 7 件套（mcp_list_servers/list_tools/toggle_server/toggle_tool/add/edit/delete）：Electron 为模型可操作 CRUD 面；Python 为编程式配置（构造参数/Worker YAML）。推荐 B 不纳入（SDK 配置权在部署者，运行时动态增删涉及持久化与多实例一致性），docs/mcp.md 登记口径。
+
+#### 18.6 负载感知节流（Q21=B 定案暂缓，✅ 口径已登记 docs/mcp.md）
+
+- Electron tool-throttle + system-load-monitor 按系统负载分级延迟工具调度（如 0.85→300ms）；Python 无负载感知节流，仅有并发上限。推荐 B 暂缓，登记后续项；Worker 长驻场景出现实际资源争抢时再评估。
+
+#### 实施与验收口径
+
+- 每批独立验收：受影响测试 + 全量 `pytest -m 'not integration and not slow'` / Ruff check+format / Mypy strict 门禁；契约变更同步 docs/tools.md、docs/plugins.md、docs/skills.md 与 CHANGELOG。
+- 全部新增参数可选、既有调用行为不变（向后兼容）；不引入新外部依赖；不改变权限/Hook/并发/取消/回报链顺序。
+- 真实平台联调沿用第 7.2 节既有条目，不新增外部系统依赖；离线完成前不宣称验收。
+
 ## 6. 里程碑与优先级
 
 | 里程碑 | 包含阶段 | 可交付能力 |
@@ -838,6 +889,7 @@ class WorkerHook:
 | M8 可维护 | 15 | fixtures 与鲁棒性测试、覆盖率 85% 以上、文档四件、日志与事件回调、基准与长期运行 |
 | M9 可扩展 | 16 | Windows 实验性标注、Notebook、同步用法说明、版本策略、OTel |
 | M10 挂起对齐 | 17 | SUSPEND 生产者、检查点终态三态、回填/查询/投票客户端、waiting 对账、Worker/文档收尾 |
+| M11 工具契约补齐 | 18 | read_file 编码/按行读取、shell_exec 结构化参数（含 guardLoaderEnv 移植）、SKILL 标识面、write_file mode 与 file_edit 重试提示（✅ 2026-12-02 离线完成，Q17–Q21 已定案 A/B/A/B/B） |
 
 实施顺序默认 M1 → M2 → M3 → M4；M5 在既有离线实现之上按 11.1→11.5→12 增量推进，每批独立验收。M6–M9 对应工程化缺口修复：13.1–13.3 先行，14 可与 13.4/13.5 并行，15、16 依次推进。每个里程碑先交付可验证闭环，再扩展下一层；不在核心会话尚未稳定时并行堆叠 Worker 功能。
 
@@ -928,6 +980,7 @@ class WorkerHook:
 - **真实联调与验收**：由使用方按第 7.2 节执行真实环境联调并回填记录表——#1–#14 待执行；#15 部分通过，剩余 17.7 Worker 冻结/收养/detach 路径、17.8 attach→resume 冻结快照闭环、17.9 取消契约闭环与 17.10 detached 对账（归 #9）；另含 Worker 容器接入真实平台后的 drain 与恢复、systemd 实机与 compose 实际启动。
 - **跨 SDK 对齐收尾**：H1/M2 Java 侧已落地（`ee3571a`）并于 2026-12-02 核对语义一致（见 14.3）；D-AI2-CONSUMED 双侧实施完成（Java `1db654b`，见 17.8 补丁记录）；Electron `security.js` 的 M2 守卫补盲已于 2026-12-02 在 Electron 仓完成离线实施与验证（`indirectExecutionMessage` 新增 find `-exec/-execdir/-ok/-okdir/-delete` DENY 矩阵与 git `-c/--config-env` 可执行键注入拦截，并修复既有 eval/env -S 嵌套递归未接线与 `guardDangerousCommand` 误传 preview 为 depth 的缺陷；security-approval 281 用例、agent-runtime+electron 回归 1735 passed、ESLint 全绿，未提交），三端 H1/M2 语义对齐闭环。同日完成 Electron 补盲后的 Python↔Electron 逐项读码复核（守卫实现实际位于 `src-electron/agent-runtime/security.js`），确认 Python 无需改动，两处表面差异（结构化 args 分析、guardLoaderEnv）核实为合理偏差并登记 18.2 接线提醒，核对日期与证据见 14.3「H1/M2 三端核对复核（2026-12-02）」。
 - **待决策/后续项**：14.1 的暂停状态覆盖问题（`_connection_ready→online()` 覆盖 PAUSED）仍待决策；L1 凭证密文 AAD 绑定（涉及格式迁移）登记为后续项。
+- **Electron 工具契约差距（Phase 18，✅ 2026-12-02 离线完成）**：Q17–Q21 已按推荐定案（A/B/A/B/B）——18.1 read_file 编码/按行/二进制识别、18.2 shell_exec 结构化 args/env/stdin/按调用 timeout（含 Q19=A task_delete/task_cleanup 语义分离、gate 结构化分析接线与 guardLoaderEnv 移植）、18.3 SKILL skill_dir>slug>name 三级标识 + overwrite + 友好名 slug 推导 + upload 元数据、18.4 write_file mode 与 file_edit prefetched_read/retry_hint 均完成离线实施与本地验证（全量 1037+6 passed、Ruff/Mypy 全绿）；18.5 MCP SSE 型与管理面不纳入（Q20=B）、18.6 负载节流暂缓（Q21=B），口径已登记 docs/mcp.md。rawCommand 不引入（Q18=B，shell=True 安全底线）。文档同步 docs/plugins.md、docs/skills.md、CHANGELOG。
 - **发布**：0.1.0 发布待用户指令（`scripts/release.sh --upload` 未执行；PyPI 发布需仓库变量 `PUBLISH_TO_PYPI`、`PYPI_API_TOKEN` secret 与 `pypi` environment）；`build.yml` 尚无 tag 触发运行。
 - **CI 状态**：已完成实际运行核对（见 14.2 验证记录）——最新提交 `6929c97` 的 CI 与 docs 工作流均 success；`7e3283c` 一次 CI failure 系 macOS 3.13 单作业 cancelled，非代码缺陷。
 
@@ -970,3 +1023,13 @@ Phase 13–16 与 Phase 17（17.1–17.10）离线实施均已完成并提交；
 | Q14 | Phase 17 实施范围 | A：全量对齐 17.1–17.5（生产者 + 状态机 + 回填/查询/投票客户端 + waiting 对账 + Worker/文档收尾） |
 | Q15 | Java `fc769db` 用户暂停检查点识别的 Python 同源缺口 | A：并入 17.2 一起修（close 三态区分的前置条件） |
 | Q16 | 外部系统回填入口（`/external/agent-loop/tool-results`，x-app-id / X-Taiyi-Result-Token） | ~~B：不封装 SDK 客户端方法，仅在 docs/protocol.md 给出协议说明~~ → **A（2026-12-01 用户确认改案）**：封装 `ExternalToolResultClient` + `external_credential` 专用凭证供应器（对齐 Java `externalToolResults()` / `Builder.externalCredential`，见 17.6） |
+
+## 13. Phase 18 范围决策点（2026-12-02 登记，同日按推荐定案）
+
+| 编号 | 决策点 | 定案（2026-12-02 用户确认按推荐） | 说明 |
+|------|--------|------|------|
+| Q17 | Phase 18 实施范围 | **A：纳入 18.1–18.4**（read_file / shell_exec / SKILL 标识面 / write_file+file_edit），按 18.1→18.2→18.3→18.4 顺序分批实施 | 均为纯 Python 侧参数契约补齐，向后兼容，不改协议与工具链语义 |
+| Q18 | shell_exec 是否引入 rawCommand（shell 模式） | **B：不引入** | 「不使用 shell=True」是核心安全约束（AGENTS.md/SECURITY.md）；管道/重定向需求由宿主自行组合或走 MCP；文档标注边界 |
+| Q19 | task_delete 与 task_cleanup 语义分离 | **A：分离** | task_delete 仅删单个已结束任务（运行中拒绝），task_cleanup 批量清理；对齐 Electron 契约，消除模型跨端歧义 |
+| Q20 | MCP legacy SSE 型与运行时管理工具 7 件套 | **B：均不纳入** | SSE 型生态已迁 Streamable HTTP；管理面属部署者配置权（构造参数/YAML），运行时 CRUD 涉及持久化与多实例一致性；docs/mcp.md 登记口径，存量需求出现时再立项 |
+| Q21 | 负载感知节流（tool-throttle 等价） | **B：暂缓** | 登记后续项；Worker 长驻场景出现实际资源争抢时再评估，避免预设性扩展 |

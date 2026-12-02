@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import hashlib
 import os
 import stat
@@ -48,16 +49,55 @@ class FilePlugin:
             target = self._resolve_existing(path, root)
             if not target.is_file():
                 raise ValueError(f"Not a file: {path}")
-            content = self._read_bytes(target)
-            return ToolResult.ok(
-                call.id,
-                {
-                    "path": str(target),
-                    "content": content.decode("utf-8"),
-                    "size": len(content),
-                    "sha256": _sha256(content),
-                },
-            )
+            start_line = _positive_int(args.get("start_line"), "start_line")
+            end_line = _positive_int(args.get("end_line"), "end_line")
+            if start_line is not None and end_line is not None and end_line < start_line:
+                raise ValueError("end_line must not be smaller than start_line")
+            max_bytes = _positive_int(args.get("max_bytes"), "max_bytes")
+            limit = min(max_bytes, self.max_file_bytes) if max_bytes else self.max_file_bytes
+            total_bytes = target.stat().st_size
+            if total_bytes > self.max_file_bytes:
+                raise ValueError("File exceeds the configured size limit")
+            raw = target.read_bytes()
+            if _looks_binary(raw):
+                return ToolResult.ok(
+                    call.id,
+                    {
+                        "path": str(target),
+                        "binary": True,
+                        "content": "",
+                        "size": len(raw),
+                        "total_bytes": total_bytes,
+                        "sha256": _sha256(raw),
+                    },
+                )
+            text, encoding = _decode_text(raw)
+            lines = text.splitlines()
+            total_lines = len(lines)
+            begin = start_line if start_line is not None else 1
+            finish = end_line if end_line is not None else total_lines
+            window = lines[begin - 1 : finish] if begin <= total_lines else []
+            content = "\n".join(window)
+            truncated = False
+            if len(content.encode("utf-8")) > limit:
+                content = _safe_truncate(content, limit)
+                truncated = True
+            result: dict[str, Any] = {
+                "path": str(target),
+                "content": content,
+                "size": len(raw),
+                "sha256": _sha256(raw),
+                "encoding": encoding,
+                "total_lines": total_lines,
+                "total_bytes": total_bytes,
+                "binary": False,
+            }
+            if start_line is not None or end_line is not None:
+                result["start_line"] = begin
+                result["end_line"] = min(finish, total_lines)
+            if truncated:
+                result["truncated"] = True
+            return ToolResult.ok(call.id, result)
         except Exception as exc:
             return ToolResult.fail(call.id, f"Read failed: {redact(exc)}")
 
@@ -66,16 +106,24 @@ class FilePlugin:
         try:
             args = call.arguments_dict
             path = self._required_string(args, "path")
+            mode = args.get("mode", "overwrite")
+            if mode not in {"create", "overwrite", "append"}:
+                raise ValueError("mode must be create, overwrite or append")
             content = self._required_string(args, "content", allow_empty=True).encode("utf-8")
+            target = self._resolve_writable(path, root)
+            if mode == "create" and target.exists():
+                raise ValueError("File already exists; use mode=overwrite or mode=append")
+            if mode == "append" and target.exists():
+                content = target.read_bytes() + content
             if len(content) > self.max_file_bytes:
                 raise ValueError("File exceeds the configured size limit")
-            target = self._resolve_writable(path, root)
             temporary = self._atomic_write(target, content)
             return ToolResult.ok(
                 call.id,
                 {
                     "path": str(target),
                     "written": True,
+                    "mode": mode,
                     "size": len(content),
                     "sha256_after": _sha256(content),
                 },
@@ -106,6 +154,9 @@ class FilePlugin:
                     "STALE_CONTENT",
                     before_hash,
                     "Expected content SHA-256 does not match current content",
+                    before_bytes=before_bytes,
+                    old_string=old_string,
+                    new_string=new_string,
                 )
             before = before_bytes.decode("utf-8")
             matched_old, matched_new, normalized = _adapt_line_endings(
@@ -116,7 +167,14 @@ class FilePlugin:
             dry_run = args.get("dry_run") is True
             if occurrences == 0:
                 return _edit_conflict(
-                    call, target, "MATCH_NOT_FOUND", before_hash, "old_string was not found"
+                    call,
+                    target,
+                    "MATCH_NOT_FOUND",
+                    before_hash,
+                    "old_string was not found",
+                    before_bytes=before_bytes,
+                    old_string=old_string,
+                    new_string=new_string,
                 )
             if occurrences > 1 and not replace_all:
                 return _edit_conflict(
@@ -125,6 +183,9 @@ class FilePlugin:
                     "AMBIGUOUS_MATCH",
                     before_hash,
                     "old_string is ambiguous; add context or set replace_all=true",
+                    before_bytes=before_bytes,
+                    old_string=old_string,
+                    new_string=new_string,
                 )
             after = before.replace(matched_old, matched_new, -1 if replace_all else 1)
             after_bytes = after.encode("utf-8")
@@ -253,15 +314,26 @@ class FilePlugin:
         entries = (
             (
                 "read_file",
-                "Read a UTF-8 file inside the workspace",
-                path_schema,
+                "Read a text file inside the workspace with optional line window, "
+                "byte limit and automatic encoding detection",
+                {
+                    "path": {"type": "string"},
+                    "start_line": {"type": "integer", "minimum": 1},
+                    "end_line": {"type": "integer", "minimum": 1},
+                    "max_bytes": {"type": "integer", "minimum": 1},
+                },
                 ("path",),
                 lambda context, call: plugin.read_file(call, root=context.workspace),
             ),
             (
                 "write_file",
-                "Write a UTF-8 file inside the workspace",
-                {"path": {"type": "string"}, "content": {"type": "string"}},
+                "Write a UTF-8 file inside the workspace; mode=create fails when the "
+                "file exists, mode=append appends, default overwrite replaces",
+                {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                    "mode": {"type": "string", "enum": ["create", "overwrite", "append"]},
+                },
                 ("path", "content"),
                 lambda context, call: plugin.write_file(call, root=context.workspace),
             ),
@@ -300,17 +372,134 @@ def _sha256(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
+def _positive_int(value: Any, name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _looks_binary(raw: bytes) -> bool:
+    # BOM-prefixed UTF-16/32 files legitimately contain NUL bytes; detect them first.
+    if raw.startswith(
+        (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE, codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)
+    ):
+        return False
+    return b"\x00" in raw[:512]
+
+
+def _decode_text(raw: bytes) -> tuple[str, str]:
+    for bom, encoding in (
+        (codecs.BOM_UTF8, "utf-8-sig"),
+        (codecs.BOM_UTF32_LE, "utf-32"),
+        (codecs.BOM_UTF32_BE, "utf-32"),
+        (codecs.BOM_UTF16_LE, "utf-16"),
+        (codecs.BOM_UTF16_BE, "utf-16"),
+    ):
+        if raw.startswith(bom):
+            return raw.decode(encoding), encoding
+    try:
+        return raw.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        pass
+    # gb18030 accepts nearly any byte sequence, so try the stricter Big5 first;
+    # simplified-Chinese text fails Big5 and falls through to gb18030.
+    for encoding in ("big5", "gb18030"):
+        try:
+            return raw.decode(encoding), encoding
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace"), "utf-8 (lossy)"
+
+
+def _safe_truncate(content: str, limit: int) -> str:
+    encoded = content.encode("utf-8")[:limit]
+    return encoded.decode("utf-8", errors="ignore")
+
+
 def _edit_conflict(
-    call: ToolCall, path: Path, reason: str, current_hash: str, message: str
+    call: ToolCall,
+    path: Path,
+    reason: str,
+    current_hash: str,
+    message: str,
+    *,
+    before_bytes: bytes | None = None,
+    old_string: str | None = None,
+    new_string: str | None = None,
 ) -> ToolResult:
+    """Conflict result with prefetch + retry hint (Phase 18.4).
+
+    ``prefetched_read`` carries the current file content so the model can compose
+    the next edit without another read_file round trip; ``retry_hint`` recommends
+    the exact arguments for that retry.
+    """
     result = ToolResult.fail(call.id, message)
-    result.result = {
+    payload: dict[str, Any] = {
         "status": "conflict",
         "reason": reason,
         "path": str(path),
         "sha256_before": current_hash,
     }
+    if before_bytes is not None and b"\x00" not in before_bytes[:512]:
+        text, encoding = _decode_text(before_bytes)
+        lines = text.splitlines()
+        payload["prefetched_read"] = {
+            "content": text,
+            "encoding": encoding,
+            "total_lines": len(lines),
+            "total_bytes": len(before_bytes),
+            "sha256": current_hash,
+        }
+        excerpt = _nearest_excerpt(lines, old_string or "")
+        if excerpt:
+            payload["nearest_excerpt"] = excerpt
+        recommended: dict[str, Any] = {
+            "path": str(path),
+            "expected_sha256_before": current_hash,
+        }
+        if old_string is not None:
+            recommended["old_string"] = old_string
+        if new_string is not None:
+            recommended["new_string"] = new_string
+        hint = (
+            "Re-read prefetched_read.content, adjust old_string to the current text, "
+            "then retry file_edit with recommended_args (update expected_sha256_before)."
+        )
+        if reason == "AMBIGUOUS_MATCH":
+            recommended["replace_all"] = True
+            hint = (
+                "old_string matches multiple locations; add surrounding context to "
+                "old_string, or retry with replace_all=true as in recommended_args."
+            )
+        payload["retry_hint"] = {"message": hint, "recommended_args": recommended}
+    result.result = payload
     return result
+
+
+def _nearest_excerpt(lines: list[str], old_string: str) -> dict[str, Any] | None:
+    """Locate the line closest to old_string's first line for a numbered excerpt."""
+    needle = old_string.splitlines()[0].strip() if old_string.strip() else ""
+    if not needle:
+        return None
+    best_index: int | None = None
+    for index, line in enumerate(lines):
+        if needle in line:
+            best_index = index
+            break
+    if best_index is None:
+        # Fall back to the first non-empty line so the model still gets an anchor.
+        best_index = next((i for i, line in enumerate(lines) if line.strip()), None)
+    if best_index is None:
+        return None
+    start = max(0, best_index - 2)
+    end = min(len(lines), best_index + 3)
+    return {
+        "start_line": start + 1,
+        "end_line": end,
+        "lines": [{"line": offset + 1, "content": lines[offset]} for offset in range(start, end)],
+    }
 
 
 def _adapt_line_endings(content: str, old: str, new: str) -> tuple[str, str, bool]:

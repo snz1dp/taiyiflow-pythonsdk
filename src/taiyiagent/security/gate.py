@@ -19,7 +19,7 @@ from typing import Any
 
 from ..hooks import PermissionDecision, PermissionHook, PermissionPolicy, PermissionResult
 from ..models import ToolCall
-from .command_guard import guard
+from .command_guard import guard, guard_loader_env
 from .permission import (
     BrowserPermissionMode,
     PermissionRule,
@@ -53,7 +53,7 @@ class PermissionGate(PermissionHook):
         lower_name = name.lower()
         mutating = PermissionPolicy.is_mutating(name)
         command = extract_command(tool_call.arguments)
-        analysis = analyze(command) if command.strip() else None
+        analysis = analyze_command_arguments(tool_call.arguments)
         matched = self._match_rules(lower_name, analysis)
 
         if name.startswith(_BROWSER_PREFIX) or name.startswith(_COMPUTER_PREFIX):
@@ -82,7 +82,9 @@ class PermissionGate(PermissionHook):
 
         if analysis is not None and analysis.opaque:
             if effective is PermissionPolicy.AUTO:
-                message = guard(command, analysis)
+                message = guard(command, analysis) or guard_loader_env(
+                    _explicit_env(tool_call.arguments)
+                )
                 return (
                     PermissionResult(PermissionDecision.DENY, message)
                     if message is not None
@@ -105,10 +107,11 @@ class PermissionGate(PermissionHook):
             )
 
         if effective is PermissionPolicy.AUTO:
-            if analysis is not None:
-                message = guard(command, analysis)
-                if message is not None:
-                    return PermissionResult(PermissionDecision.DENY, message)
+            message = guard(command, analysis) if analysis is not None else None
+            if message is None:
+                message = guard_loader_env(_explicit_env(tool_call.arguments))
+            if message is not None:
+                return PermissionResult(PermissionDecision.DENY, message)
             return PermissionResult(PermissionDecision.ALLOW)
         if not mutating:
             return PermissionResult(PermissionDecision.ALLOW)
@@ -200,6 +203,32 @@ def extract_command(arguments: Any) -> str:
     if isinstance(command, list | tuple):
         return " ".join(_as_text(item) for item in command)
     return ""
+
+
+def analyze_command_arguments(arguments: Any) -> AnalysisResult | None:
+    """Analyze shell tool arguments, preferring the structured ``command + args``
+    form (Phase 18.2) so argv literals are never re-tokenized as shell text.
+    Falls back to raw command text analysis for the string form."""
+    if isinstance(arguments, dict):
+        command = arguments.get("command")
+        raw_args = arguments.get("args")
+        if (
+            isinstance(command, str)
+            and command.strip()
+            and isinstance(raw_args, list)
+            and raw_args
+            and all(isinstance(item, str) for item in raw_args)
+        ):
+            return analyze(structured_command=command, structured_args=raw_args)
+    command = extract_command(arguments)
+    return analyze(command) if command.strip() else None
+
+
+def _explicit_env(arguments: Any) -> Any:
+    """The caller-supplied env mapping of shell-style tools (Phase 18.2)."""
+    if isinstance(arguments, dict):
+        return arguments.get("env")
+    return None
 
 
 def _as_text(value: Any) -> str:

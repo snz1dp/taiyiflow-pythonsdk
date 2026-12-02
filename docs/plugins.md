@@ -42,6 +42,32 @@ agent = TaiyiAgent(
 - 工具输出与搜索结果有规模限制，不能作为无界文件传输通道。
 - workspace 是应用层路径约束，不是操作系统级安全沙盒。
 
+### read_file 读取契约
+
+`read_file` 支持可选参数 `start_line`/`end_line`（1 起始的行窗口，越界返回空窗口）、`max_bytes`（输出上限，与构造层 `max_file_bytes` 取小）。编码自动探测：UTF-8（含 BOM）、UTF-16/32（含 BOM）、GBK、Big5 等，返回 `encoding` 标记；无法解码时安全失败。二进制文件（首 512 字节含 NUL 且无文本 BOM）返回 `binary: true` 与空 `content`，不报错。结果携带 `total_lines`/`total_bytes`/`sha256` 元数据；输出超限按 UTF-8 字符边界安全截断并标记 `truncated: true`，不会切断多字节字符。
+
+### write_file 写入模式
+
+`write_file` 支持可选 `mode`：
+
+| mode | 行为 |
+|------|------|
+| `overwrite`（默认） | 原子替换目标文件，与既有行为一致 |
+| `create` | 目标已存在时报错，不覆盖 |
+| `append` | 追加到既有内容之后；目标不存在时创建 |
+
+追加后的总大小仍受 `max_file_bytes` 限制；原子写与 workspace/符号链接守卫语义不变。
+
+### file_edit 冲突诊断
+
+`file_edit` 冲突（`STALE_CONTENT`/`MATCH_NOT_FOUND`/`AMBIGUOUS_MATCH`）的失败结果除 `status: "conflict"`、`reason`、`sha256_before` 外，还携带：
+
+- `prefetched_read`：当前文件全文与 `encoding`/`total_lines`/`total_bytes`/`sha256`，模型无需再发一次 `read_file`。
+- `nearest_excerpt`：与 `old_string` 首行最接近的带行号摘录（前后各 2 行）。
+- `retry_hint.recommended_args`：可直接用于下一次 `file_edit` 的参数（含最新 `expected_sha256_before`；`AMBIGUOUS_MATCH` 时附 `replace_all: true` 建议）。
+
+CRLF/LF 自适应与 `expected_sha256_before` 乐观并发校验语义保持不变。
+
 ## search_files 平台契约
 
 `search_files` 按平台工具契约实现，参数使用线上 camelCase 拼写：
@@ -74,9 +100,29 @@ Shell 不使用系统 shell 字符串解析，白名单按可执行命令收敛�
 
 `AUTO` 档高危守卫对间接执行载荷一律拦截（跨 SDK 提案 M2）：`find -exec/-execdir/-ok/-okdir`、`find -delete`，以及 `git -c`/`--config-env` 注入可执行配置键（`alias.*`、`core.pager` 等，完整清单见[权限策略](hooks.md)）。即使 `find`/`git` 在白名单内，这些形式也会被拒绝；良性用法（`find . -name '*.py'`、`git log`）不受影响。
 
+`AUTO` 档同时拦截显式 `env` 中的加载器类变量（`LD_*`/`DYLD_*`/`NODE_OPTIONS`/`PYTHON*`/`PERL5*`/`BASH_ENV`/`GIT_CONFIG_*`/`GIT_SSH*` 等）：这类变量可在被分析命令之外加载任意代码，命中即拒绝并提示切换确认模式；`CONFIRM` 档仍走 ASK 由用户裁决。
+
 前台命令超时默认 30 秒，超时返回 `Command timed out after Ns`。构造层 `shell_command_timeout` 与 Worker YAML `tools.shell.command-timeout` 是同一能力的两层入口，必须为正。
 
+### shell_exec 参数契约
+
+| 参数 | 说明 |
+|------|------|
+| `command` | 必填。字符串形式经 `shlex.split` 解析；也可与 `args` 组合为结构化形式 |
+| `args` | 可选字符串数组。提供时 `command` 必须是单个可执行名，argv 逐项字面量传递，不经 shell 再解析；AUTO 守卫按结构化 argv 分析 |
+| `env` | 可选显式环境变量映射，与进程环境合并；敏感值走统一脱敏链，不落日志 |
+| `stdin` | 可选文本，直接送入子进程标准输入（与 `stdinPrompt` 互斥） |
+| `stdinPrompt` | 可选输入提示，经配置的 `UserInteractionHandler` SPI 收集一行输入；未配置处理器时安全失败 |
+| `timeout` | 可选按调用超时秒数（正数，上限 6000），覆盖构造层默认值 |
+| `workingDirectory` / `working_directory` / `cwd` | 工作目录，三种拼写等价（前者优先），仍限制在 workspace 内 |
+| `background` / `taskName` | 转后台任务并返回私有句柄；`taskName` 仅作展示标记 |
+| `expectJson` | 前台输出尝试 JSON 解析，结果附 `json` 字段（解析失败不报错） |
+
+不提供 `rawCommand`（管道/重定向 shell 模式）：「不使用 `shell=True`」是本 SDK 的安全底线（决策 Q18=B），与 Electron 的刻意差异，需要管道时请在业务代码中自行组合命令或使用结构化参数。
+
 后台进程句柄是 SDK 私有句柄，不是平台 taskId，也不应被当作可长期信任的 PID。停止和清理只针对当前注册表内匹配的进程树；会话取消与 Agent/Worker 关闭会清理所属资源。
+
+`task_delete` 与 `task_cleanup` 语义分离（决策 Q19=A）：`task_delete` 必须携带 `process_handle`（或 `handle`），只删除单个已结束任务，运行中进程拒绝删除；`task_cleanup`（别名 `process_cleanup`）批量清理当前会话已结束任务。
 
 生产部署建议：
 

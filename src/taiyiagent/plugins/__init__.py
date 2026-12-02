@@ -33,7 +33,11 @@ def register_builtin_plugins(
     shell_command_timeout: float = 30.0,
 ) -> None:
     ShellPlugin.register(
-        manager, sandbox_root, allowed_shell_commands, timeout=shell_command_timeout
+        manager,
+        sandbox_root,
+        allowed_shell_commands,
+        timeout=shell_command_timeout,
+        user_interaction_handler=user_interaction_handler,
     )
     FilePlugin.register(manager, sandbox_root)
     SearchPlugin.register(manager, sandbox_root)

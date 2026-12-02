@@ -65,6 +65,32 @@ agent = TaiyiAgent(
 
 同时提供 `skill_supplier` 与 `skill_manager` 时，可注册查询、读取、安装、更新、删除和显式同步工具。管理工具仍经过统一权限和 Hook 链，写操作需要审批。
 
+### 技能标识：skill_dir > slug > name
+
+`skill_fetch`、`skill_upload`、`skill_delete` 接受三种标识参数，优先级 `skill_dir` > `slug` > `name`，均大小写不敏感（对齐 Electron 契约）：
+
+- `skill_dir`：本地技能目录名（如 `ai-deploy-helper`）；
+- `slug`：目录短名，与 `skill_dir` 同义但语义上指代 slug；
+- `name`：SKILL.md frontmatter 的人类友好名称（如 `AI Deploy Helper`），兼容既有用法。
+
+三者至少提供一个，否则安全失败。
+
+### skill_create 参数
+
+| 参数 | 说明 |
+|------|------|
+| `content` | 必填，完整 SKILL.md（frontmatter `name` 为展示名，不再要求等于目录名） |
+| `name` | 人类友好名称；未提供 `skill_dir`/`slug` 时自动推导目录短名（如 `AI Deploy Helper` → `ai-deploy-helper`） |
+| `slug` / `skill_dir` | 显式目录短名（`skill_dir` 优先），仅允许小写字母、数字、连字符 |
+| `scope` | `workspace`（默认）或 `user` |
+| `overwrite` | 默认 `false`：同名目录已存在时报错；`true` 时原子替换 |
+
+纯中文等非 ASCII 名称无法推导 ASCII slug 时，使用稳定的 `skill-<sha256 前 12 位>` 目录名兜底（同名恒定同目录）。
+
+### skill_upload 展示元数据
+
+`skill_upload` 支持可选 `display_name`（服务端展示名，默认技能原名称）、`summary`（摘要，默认技能 summary）、`version`（版本，默认技能 version），随 multipart 字段透传后端；仅可变本地技能（workspace/user）可上传。
+
 技能可见性不等于工具授权：Flow Metadata、request mode、allowed tools 和权限策略仍共同过滤工具目录。
 
 技能类别取自 frontmatter `metadata.tool_category`，缺席时回退 `category`，比较忽略大小写。当请求快照携带可用工具清单时：

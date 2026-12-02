@@ -30,23 +30,28 @@ class SkillManager:
         self.client = client
         self._parser = SkillDocumentParser()
 
-    async def create(self, scope: SkillSource, slug: str, markdown: str) -> SkillDefinition:
+    async def create(
+        self, scope: SkillSource, slug: str, markdown: str, *, overwrite: bool = False
+    ) -> SkillDefinition:
         if scope not in {SkillSource.WORKSPACE, SkillSource.USER}:
             raise ValueError("Skills can only be created in workspace or user scope")
         validate_skill_slug(slug)
         root = self.workspace_skills if scope == SkillSource.WORKSPACE else self.user_skills
         if root is None:
             raise ValueError("Requested skill scope is not configured")
-        parsed = self._parser.parse(markdown, source=scope, relative_dir=slug)
-        if parsed.name != slug:
-            raise ValueError("Frontmatter name must match skill slug")
-        return await asyncio.to_thread(self._create_sync, root, scope, slug, markdown)
+        # The frontmatter name is the human-friendly display name; the directory
+        # slug is derived by the caller (Phase 18.3). Only the parsed document
+        # validity is enforced here, not name == slug.
+        self._parser.parse(markdown, source=scope, relative_dir=slug)
+        return await asyncio.to_thread(self._create_sync, root, scope, slug, markdown, overwrite)
 
     def _create_sync(
-        self, root: Path, scope: SkillSource, slug: str, markdown: str
+        self, root: Path, scope: SkillSource, slug: str, markdown: str, overwrite: bool = False
     ) -> SkillDefinition:
         skill_dir = root / slug
-        if skill_dir.exists() or skill_dir.is_symlink():
+        if skill_dir.is_symlink() or (skill_dir.exists() and not overwrite):
+            raise ValueError("Skill directory already exists or is invalid")
+        if skill_dir.exists() and not skill_dir.is_dir():
             raise ValueError("Skill directory already exists or is invalid")
         root.mkdir(parents=True, exist_ok=True)
         temporary = root / f".install-{uuid.uuid4().hex}"
@@ -54,9 +59,23 @@ class SkillManager:
         staging.mkdir(parents=True)
         try:
             (staging / "SKILL.md").write_text(markdown, encoding="utf-8")
-            if skill_dir.exists() or skill_dir.is_symlink():
+            if skill_dir.is_symlink():
                 raise ValueError("Skill directory already exists or is invalid")
-            staging.rename(skill_dir)
+            if skill_dir.exists():
+                if not overwrite:
+                    raise ValueError("Skill directory already exists or is invalid")
+                # Overwrite: keep declared attachment files, replace SKILL.md and
+                # remove stale files by swapping in the staged directory contents.
+                previous = root / f".previous-{uuid.uuid4().hex}"
+                skill_dir.rename(previous)
+                try:
+                    staging.rename(skill_dir)
+                except Exception:
+                    previous.rename(skill_dir)
+                    raise
+                shutil.rmtree(previous)
+            else:
+                staging.rename(skill_dir)
             return self._parser.parse(
                 markdown,
                 skill_file=skill_dir / "SKILL.md",
@@ -69,15 +88,24 @@ class SkillManager:
             if temporary.exists():
                 shutil.rmtree(temporary)
 
-    async def upload(self, skill: SkillDefinition) -> JsonValue:
+    async def upload(
+        self,
+        skill: SkillDefinition,
+        *,
+        display_name: str | None = None,
+        summary: str | None = None,
+        version: str | None = None,
+    ) -> JsonValue:
         if self.client is None:
             raise ValueError("Platform skill client is not configured")
         archive = await asyncio.to_thread(create_skill_archive, skill)
         return await self.client.upload_archive(
             name=skill.slug or skill.name,
-            display_name=skill.name,
+            display_name=display_name or skill.name,
             filename=f"{skill.slug}.zip",
             zip_content=archive,
+            summary=summary if summary is not None else skill.summary,
+            version=version if version is not None else skill.version,
         )
 
     async def delete(self, skill: SkillDefinition) -> JsonValue | None:

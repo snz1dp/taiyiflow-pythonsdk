@@ -214,9 +214,14 @@ async def test_manager_create_validates_scope_slug_and_name(tmp_path: Path) -> N
         await manager.create(SkillSource.WORKSPACE, "Bad_Slug", markdown("Bad_Slug"))
     with pytest.raises(ValueError, match="not configured"):
         await manager.create(SkillSource.USER, "demo", markdown("demo"))
-    with pytest.raises(ValueError, match="match"):
-        await manager.create(SkillSource.WORKSPACE, "demo", markdown("other"))
-    created = await manager.create(SkillSource.WORKSPACE, "demo", markdown("demo"))
+    # Phase 18.3: the frontmatter name is a friendly display name and no longer
+    # has to equal the directory slug.
+    friendly = await manager.create(SkillSource.WORKSPACE, "demo", markdown("Other Name"))
+    assert friendly.name == "Other Name"
+    assert friendly.slug == "demo" or friendly.relative_dir == "demo"
+    with pytest.raises(ValueError, match="already exists"):
+        await manager.create(SkillSource.WORKSPACE, "demo", markdown("demo"))
+    created = await manager.create(SkillSource.WORKSPACE, "demo", markdown("demo"), overwrite=True)
     assert created.skill_dir == tmp_path / "workspace" / "demo"
     with pytest.raises(ValueError, match="already exists"):
         await manager.create(SkillSource.WORKSPACE, "demo", markdown("demo"))

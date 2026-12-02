@@ -304,6 +304,39 @@ _POWER_SHELL_HIGH_RISK = frozenset(
 )
 
 
+_LOADER_ENV_KEYS = frozenset(
+    {"bash_env", "env", "node_options", "node_path", "perl5opt", "rubyopt", "git_config_parameters"}
+)
+_LOADER_ENV_PREFIXES = ("git_config_", "git_ssh", "ld_", "dyld_", "python", "perl5")
+
+
+def guard_loader_env(env: object) -> str | None:
+    """AUTO-mode guard against loader-class env injection (Phase 18.2, Electron parity).
+
+    Keys such as LD_PRELOAD / NODE_OPTIONS / PYTHONPATH can load arbitrary code
+    outside the analyzed command line; the explicit ``env`` argument of shell_exec
+    reintroduces this injection surface, so it is denied under AUTO (switch to
+    CONFIRM to run with such variables).
+    """
+    if not isinstance(env, dict):
+        return None
+    matched = [
+        key
+        for key in env
+        if isinstance(key, str)
+        and (
+            key.lower() in _LOADER_ENV_KEYS
+            or any(key.lower().startswith(prefix) for prefix in _LOADER_ENV_PREFIXES)
+        )
+    ]
+    if not matched:
+        return None
+    return (
+        f"检测到注入加载器类环境变量（{', '.join(matched)}），"
+        "可在命令之外加载任意代码，当前为自动模式，拒绝执行。请切换到确认模式后再执行。"
+    )
+
+
 def guard(command: str | None, analysis: AnalysisResult | None = None) -> str | None:
     """Return the deny message, or None when the command passes all AUTO-mode guards."""
     if analysis is None:

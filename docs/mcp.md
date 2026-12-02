@@ -57,3 +57,12 @@ names = await manager.register_tools("local", config, agent.plugins)
 `agent.mcp_servers` 提供平台 MCP server 配置管理。平台配置只决定可用来源，不会绕过本地权限链或自动扩大请求工具集合。
 
 Worker 子任务的 MCP resolver 只能解析能力快照允许的 server 名称；敏感配置只用于本次请求，不进入能力快照。
+
+## 与桌面端的范围边界（Phase 18 定案口径）
+
+以下 Electron 能力经评估**刻意不纳入** Python SDK（2026-12-02 决策 Q20=B）：
+
+- **legacy SSE 型 MCP server**（Electron `server_type: sse`）：Python 仅支持 Streamable HTTP 与 stdio 两类。SSE 型生态已迁移 Streamable HTTP；使用方有存量 SSE 服务时再立项补齐。注意 Streamable HTTP 客户端本身支持 SSE 格式的响应帧（见上文），这与 legacy SSE 传输型是两回事。
+- **运行时 MCP 管理工具 7 件套**（`mcp_list_servers`/`mcp_list_tools`/`mcp_toggle_server`/`mcp_toggle_tool`/`mcp_add_server`/`mcp_edit_server`/`mcp_delete_server`）：Python 的 MCP 配置权在部署者（`TaiyiAgent` 构造参数 / Worker YAML / `agent.mcp_servers` 编程式管理），不提供模型可操作的运行时 CRUD 工具面——动态增删涉及配置持久化与多实例一致性，超出 SDK 边界。
+
+同理，负载感知节流（Electron tool-throttle + system-load-monitor，决策 Q21=B）暂缓：Python 仅有并发上限控制，Worker 长驻场景出现实际资源争抢时再评估。

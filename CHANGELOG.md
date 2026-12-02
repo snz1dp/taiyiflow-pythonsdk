@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+### 新增（Phase 18：Electron 工具契约差距补齐，2026-12-02）
+
+- **read_file 读取契约**（18.1）：可选 `start_line`/`end_line` 按行窗口、`max_bytes` 输出上限；GBK/Big5/UTF-16/32（含 BOM）自动编码探测转换（返回 `encoding`）；二进制文件返回 `binary: true` 而非报错；结果携带 `total_lines`/`total_bytes` 元数据；超限按 UTF-8 字符边界安全截断（`truncated: true`）。workspace 与符号链接守卫不变。
+- **shell_exec 参数面**（18.2）：`command + args` 结构化 argv（字面量传递，不经 shell 再解析；AUTO 守卫按结构化 argv 分析）、显式 `env` 合并（敏感值统一脱敏）、`stdin`/`stdinPrompt`（后者经 `UserInteractionHandler` SPI 收集）、按调用 `timeout`（上限 6000s）、`workingDirectory`/`working_directory` 别名（`cwd` 兼容保留）、`taskName`/`expectJson`。不提供 `rawCommand`（Q18=B，「不使用 shell=True」安全底线）。`task_delete` 与 `task_cleanup` 语义分离（Q19=A）：单删必须携带句柄且拒绝运行中进程，批量清理保持原语义。配套安全加固：AUTO 档新增加载器类 env 注入守卫（`guard_loader_env`，键清单与 Electron 一致——`LD_*`/`DYLD_*`/`NODE_OPTIONS`/`PYTHON*`/`BASH_ENV`/`GIT_CONFIG_*` 等命中即 DENY，CONFIRM 档保持 ASK），封堵显式 env 引入后绕过命令文本分析的任意代码加载面。
+- **SKILL 标识面**（18.3）：`skill_fetch/upload/delete` 支持 `skill_dir > slug > name` 三级标识（大小写不敏感）；`skill_create` 增 `overwrite`（默认不覆盖）与友好名称自动 slug 推导（`AI Deploy Helper` → `ai-deploy-helper`，纯中文名回退稳定 `skill-<digest>` 目录）；frontmatter `name` 不再要求等于目录名（本地技能 slug 以目录名为准）；`skill_upload` 增 `display_name`/`summary`/`version` 透传（后端 multipart 契约支持）。
+- **write_file mode 与 file_edit 冲突诊断**（18.4）：`write_file` 增 `mode: create/overwrite/append`（create 已存在报错、append 追加，默认 overwrite 兼容不变）；`file_edit` 冲突结果携带 `prefetched_read`（当前全文与元数据）、`nearest_excerpt`（带行号邻近摘录）与 `retry_hint.recommended_args`（可直接构成下一次 edit 参数，含最新 `expected_sha256_before`），省去一次 read_file 往返。
+- 范围定案：18.5 legacy SSE 型 MCP 与运行时管理工具 7 件套不纳入（Q20=B）、18.6 负载感知节流暂缓（Q21=B），口径登记 [MCP 接入](docs/mcp.md)。全部新增参数可选、既有调用行为不变；文档同步 [插件与工具](docs/plugins.md)、[技能配置与供应](docs/skills.md)。
+
 ### 变更（破坏性）
 
 - **`ToolResult.success` 类型由 `bool` 改为 `bool | None`（Phase 17.1 挂起支持）**：挂起结果（`ToolResult.suspended(...)`）不携带 `success`，由平台等待外部终态。**迁移**：对 `ToolResult.success` 做无条件布尔运算或直接断言 `is True/is False` 的调用方需先判 `result.is_suspend`（或 `success is None`）；`ToolResult.ok/fail` 行为不变。

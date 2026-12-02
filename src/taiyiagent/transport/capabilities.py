@@ -178,11 +178,18 @@ class SkillClient:
         display_name: str,
         filename: str,
         zip_content: bytes,
+        summary: str | None = None,
+        version: str | None = None,
     ) -> JsonValue:
+        fields: dict[str, str] = {"name": name, "display_name": display_name}
+        if summary:
+            fields["summary"] = summary
+        if version:
+            fields["version"] = version
         return _json(
             await self._rest.post_multipart(
                 f"{self._BASE}/upload",
-                fields={"name": name, "display_name": display_name},
+                fields=fields,
                 field_name="package_file",
                 filename=filename,
                 content=zip_content,
