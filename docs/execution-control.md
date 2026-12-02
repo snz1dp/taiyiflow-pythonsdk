@@ -16,6 +16,10 @@
 
 取消、确认暂停与 interrupt 置位本轮工具取消标记后，在途工具的迟到结果按代次 + 取消标记 + 会话状态（PAUSING/PAUSED/CANCELLED/INTERRUPTED）短路丢弃，不再 REST 回传——服务端会在取消/暂停检查点把未完成调用标记为 cancelled。取消标记在新建流时单点重置，旧轮工具上下文仍持有已取消的旧标记。
 
+### Worker 任务取消的执行方确认通道
+
+Worker 收到平台取消后以 `PlatformTaskReporter.cancelled` 向平台确认。**非 schedule 任务的确认通道为协同 WS `task.status(status=cancelled)`**（对齐 Java `0a75f3a` D-AI4-CANCEL：后端 REST PATCH 的 status 枚举不含 cancelled，PATCH 会被 422 拒绝；WS 通道由后端 `_resolve_feedback_status` 允许 cancelled 并幂等落库）。WS 未连接或发送器未接线时抛异常进入 `REPORT_UNKNOWN`，`connection.ready` 后由 `flush_unknown_reports()` 补传，不静默丢弃；平台快照已 cancelled 且 `cancel_request_id` 一致时幂等短路不重发。schedule 任务的 cancelled 仍走 Schedule REST report。详见[协同插件](collaboration.md#取消终态确认taskstatus)。
+
 ```python
 stream = await session.attach()
 stream = await session.resume()

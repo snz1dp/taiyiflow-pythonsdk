@@ -166,6 +166,7 @@ print(info.get("version"), info.get("main_version"))
 ## 已知后端差异
 
 - 技能 ZIP 上传 multipart 字段为 `package_file`。
+- 协同任务 REST PATCH（`ClientCollaborationTaskUpdate`）的 status 枚举不含 cancelled（仅 acknowledged/running/success/failed/offline，PATCH cancelled 返回 422）；取消终态确认的权威通道是协同 WS `task.status(status=cancelled)`（后端 `_resolve_feedback_status` 允许 cancelled）。`PlatformTaskReporter.cancelled` 已按此路由（对齐 Java `0a75f3a`）；`CollaborationTaskClient.cancelled()` REST 方法保留但后端会 422 拒绝，不要直接使用。
 - 后端没有 Java `ScheduleClient.getRun()` 对应路由，Python 不提供该接口。
 - persistentToken 的 `/xeai/sso` 属于外部身份服务，不在 `taiyiflow-dev` 后端仓库内。
 - `SimplifiedAPIRequest` 的长期/跨会话记忆、关联会话、AgentApp、客户端技能包/指令等字段按后端模型保留。

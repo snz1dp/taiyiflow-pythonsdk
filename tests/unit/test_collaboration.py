@@ -382,6 +382,42 @@ async def test_connection_lost_on_inbound_silence_and_observer_errors_are_swallo
     await plugin.aclose()
 
 
+@pytest.mark.asyncio
+async def test_task_status_carries_status_payload_and_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # D-AI4-CANCEL (Java 0a75f3a): cancelled confirmation rides task.status
+    # with status_payload.cancel_request_id and the snapshot expected_version.
+    websocket = FakeWebSocket()
+    plugin = await _started_plugin(monkeypatch, websocket)
+    websocket.feed("connection.ready")
+    await wait_until(lambda: plugin.is_connected)
+    assert await plugin.send_task_status(
+        "task-1", "cancelled", 9, {"cancel_request_id": "cancel-1"}
+    )
+    envelope = websocket.sent[-1]
+    assert envelope["event"] == "task.status"
+    assert envelope["payload"] == {
+        "task_id": "task-1",
+        "status": "cancelled",
+        "status_payload": {"cancel_request_id": "cancel-1"},
+        "expected_version": 9,
+    }
+    await plugin.aclose()
+
+
+@pytest.mark.asyncio
+async def test_task_status_without_socket_raises_instead_of_silent_drop() -> None:
+    # Terminal confirmations must be deliverable: no socket -> raise so the
+    # caller enters REPORT_UNKNOWN compensation (never a silent False).
+    from taiyiagent.errors import TransportError
+
+    plugin = _plugin()
+    with pytest.raises(TransportError, match="undeliverable"):
+        await plugin.send_task_status("task-1", "cancelled", None, {"cancel_request_id": "c"})
+    await plugin.aclose()
+
+
 class RecordingCollaboration:
     def __init__(self) -> None:
         self.results: list[tuple[str, Any]] = []

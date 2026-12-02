@@ -10,7 +10,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Protocol
 
 from ..collaboration import TaskCancel, TaskDispatch
-from ..errors import ConfigurationError, ReportConflictError, redact
+from ..errors import ConfigurationError, ReportConflictError, TransportError, redact
 from ..transport import CollaborationTaskClient, JsonObject, JsonValue, RestClient, ScheduleClient
 from .auth import WorkerAuth
 
@@ -61,6 +61,16 @@ class TaskControl(Protocol):
 
 
 ProgressReporter = Callable[[JsonValue], Awaitable[None]]
+
+CancelledStatusSender = Callable[[str, str, int | None], Awaitable[None]]
+"""Sends task.status(status=cancelled) over the collaboration WS (D-AI4-CANCEL).
+
+Arguments: (task_id, cancel_request_id, expected_version). Must raise when
+undeliverable: the backend REST PATCH schema rejects cancelled (422), so the
+WS channel is authoritative; a missing sender / disconnected socket must
+surface as REPORT_UNKNOWN for flush_unknown_reports() compensation, never a
+silent drop (Java 0a75f3a CancelledStatusSender parity).
+"""
 
 
 class WorkerTaskHandler(Protocol):
@@ -608,6 +618,21 @@ class PlatformTaskReporter:
         )
         self._tasks = CollaborationTaskClient(self._rest)
         self._schedules = ScheduleClient(self._rest)
+        # D-AI4-CANCEL (Java 0a75f3a): the backend REST PATCH status enum has
+        # no cancelled (ClientCollaborationTaskUpdate accepts only
+        # acknowledged/running/success/failed/offline; PATCH cancelled -> 422).
+        # The authoritative channel for cancelled confirmation is the
+        # collaboration WS task.status(status=cancelled), allowed by the
+        # backend _resolve_feedback_status. Non-schedule cancelled reports
+        # must go through this sender; a missing sender or an unavailable WS
+        # raises into REPORT_UNKNOWN so flush_unknown_reports() retries after
+        # connection.ready instead of silently dropping the confirmation.
+        self._cancelled_status_sender: CancelledStatusSender | None = None
+
+    def set_cancelled_status_sender(self, sender: CancelledStatusSender) -> PlatformTaskReporter:
+        """Wire the collaboration-WS sender for cancelled terminal confirmation."""
+        self._cancelled_status_sender = sender
+        return self
 
     async def acknowledged(self, task: TaskDispatch) -> None:
         if _is_schedule(task):
@@ -659,7 +684,33 @@ class PlatformTaskReporter:
                 },
             )
             return
-        await self._report_task(task, "cancelled", detail=cancel_request_id)
+        # D-AI4-CANCEL: REST PATCH rejects cancelled (422); the confirmation
+        # goes over the collaboration WS task.status. Read the REST snapshot
+        # first for an idempotent short-circuit (already cancelled with the
+        # same cancel_request_id); a missing sender or unavailable WS raises
+        # so TaskExecutor records REPORT_UNKNOWN and flush_unknown_reports()
+        # retries after connection.ready.
+        if not task.task_id.strip():
+            raise ConfigurationError("Platform reporting requires task_id")
+
+        async def report() -> None:
+            snapshot = _object(await self._tasks.get(task.task_id))
+            if _matches_terminal(snapshot, "cancelled", None, cancel_request_id):
+                return
+            _require_mutable(snapshot, task.task_id, "cancelled")
+            sender = self._cancelled_status_sender
+            if sender is None:
+                raise TransportError(
+                    "Cancelled confirmation requires the collaboration WS task.status "
+                    "channel; no sender wired (REST PATCH rejects status=cancelled)"
+                )
+            version = snapshot.get("version")
+            expected = (
+                version if isinstance(version, int) and not isinstance(version, bool) else None
+            )
+            await sender(task.task_id, cancel_request_id, expected)
+
+        await self._auth.execute_with_retry(report)
 
     async def _report_task(
         self,
@@ -696,10 +747,10 @@ class PlatformTaskReporter:
                         await self._tasks.success(task.task_id, result, expected_version=expected)
                     elif status == "failed":
                         await self._tasks.failure(task.task_id, detail, expected_version=expected)
-                    elif status == "cancelled":
-                        await self._tasks.cancelled(
-                            task.task_id, detail or "", expected_version=expected
-                        )
+                    else:
+                        # cancelled is routed via the collaboration WS in
+                        # cancelled() (D-AI4-CANCEL); REST PATCH would be 422.
+                        raise ConfigurationError(f"Unsupported task report status {status}")
                     return
                 except Exception as exc:
                     if getattr(exc, "status_code", None) != 409 or attempt == 1:
@@ -770,9 +821,15 @@ def _matches_terminal(
     if target == "failed":
         return snapshot.get("error_message", "") == detail
     if target == "cancelled":
-        payload = snapshot.get("status_payload")
-        nested = payload.get("cancel_request_id") if isinstance(payload, dict) else None
-        return snapshot.get("cancel_request_id", nested or "") == (detail or "")
+        # Java parity (0a75f3a matchesTerminal): top-level cancel_request_id
+        # wins; fall back to status_payload.cancel_request_id only when the
+        # top-level value is absent or empty (backend cancelled_before_dispatch
+        # snapshots carry an empty top-level field).
+        actual = snapshot.get("cancel_request_id") or ""
+        if not actual:
+            payload = snapshot.get("status_payload")
+            actual = (payload.get("cancel_request_id") or "") if isinstance(payload, dict) else ""
+        return actual == (detail or "")
     return True
 
 

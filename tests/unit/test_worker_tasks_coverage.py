@@ -11,7 +11,7 @@ import pytest
 import respx
 
 from taiyiagent.collaboration import TaskCancel, TaskDispatch
-from taiyiagent.errors import ApiError, ConfigurationError, ReportConflictError
+from taiyiagent.errors import ApiError, ConfigurationError, ReportConflictError, TransportError
 from taiyiagent.transport import JsonValue
 from taiyiagent.worker import (
     PlatformTaskReporter,
@@ -513,7 +513,7 @@ async def test_reporter_gives_up_after_second_409() -> None:
 
 
 @respx.mock
-async def test_reporter_failure_and_cancelled_payloads() -> None:
+async def test_reporter_failure_payload_redacts_secrets() -> None:
     respx.get(TASK_PATH).mock(
         return_value=httpx.Response(200, json={"status": "running", "version": 1})
     )
@@ -521,10 +521,140 @@ async def test_reporter_failure_and_cancelled_payloads() -> None:
     async with httpx.AsyncClient() as client:
         reporter = reporter_for(client)
         await reporter.failure(dispatch(), "bad __TOKEN__=leaked-secret")
-        await reporter.cancelled(dispatch(), "cancel-9")
     bodies = [json.loads(call.request.content) for call in patch.calls]
     assert "leaked-secret" not in bodies[0]["error_message"]
-    assert bodies[1]["status_payload"] == {"cancel_request_id": "cancel-9"}
+
+
+@respx.mock
+async def test_reporter_cancelled_uses_ws_channel_and_repeats_without_resending() -> None:
+    # D-AI4-CANCEL (Java 0a75f3a): REST is snapshot-read only, never PATCH
+    # (backend schema rejects cancelled with 422).
+    snapshot: dict[str, Any] = {"status": "running", "version": 9}
+    get = respx.get(TASK_PATH).mock(side_effect=lambda request: httpx.Response(200, json=snapshot))
+    patch = respx.patch(TASK_PATH).mock(return_value=httpx.Response(200, json={}))
+    sent: list[tuple[str, str, int | None]] = []
+
+    async def sender(task_id: str, request_id: str, version: int | None) -> None:
+        sent.append((task_id, request_id, version))
+        # Simulate the platform persisting cancelled after WS delivery
+        # (backend _resolve_feedback_status).
+        snapshot.update(
+            status="cancelled", version=10, status_payload={"cancel_request_id": request_id}
+        )
+
+    async with httpx.AsyncClient() as client:
+        reporter = reporter_for(client).set_cancelled_status_sender(sender)
+        await reporter.cancelled(dispatch(), "cancel-1")
+        await reporter.cancelled(dispatch(), "cancel-1")
+    assert sent == [("task-1", "cancel-1", 9)]
+    assert get.call_count == 2
+    assert patch.call_count == 0
+
+
+@respx.mock
+async def test_reporter_cancelled_without_sender_raises_for_report_unknown() -> None:
+    respx.get(TASK_PATH).mock(
+        return_value=httpx.Response(200, json={"status": "running", "version": 9})
+    )
+    patch = respx.patch(TASK_PATH).mock(return_value=httpx.Response(200, json={}))
+    async with httpx.AsyncClient() as client:
+        reporter = reporter_for(client)
+        with pytest.raises(TransportError, match="no sender wired"):
+            await reporter.cancelled(dispatch(), "cancel-1")
+    assert patch.call_count == 0
+
+
+@respx.mock
+async def test_reporter_cancelled_sender_failure_propagates_and_terminal_short_circuits() -> None:
+    snapshot: dict[str, Any] = {"status": "running", "version": 9}
+    respx.get(TASK_PATH).mock(side_effect=lambda request: httpx.Response(200, json=snapshot))
+    calls = 0
+
+    async def sender(task_id: str, request_id: str, version: int | None) -> None:
+        nonlocal calls
+        calls += 1
+        raise TransportError("Collaboration WS not connected; task.status undeliverable")
+
+    async with httpx.AsyncClient() as client:
+        reporter = reporter_for(client).set_cancelled_status_sender(sender)
+        with pytest.raises(TransportError, match="undeliverable"):
+            await reporter.cancelled(dispatch(), "cancel-1")
+        assert calls == 1
+        # Platform already cancelled with the same request id: idempotent
+        # short-circuit, the sender is never invoked again.
+        snapshot.update(
+            status="cancelled", version=10, status_payload={"cancel_request_id": "cancel-1"}
+        )
+        await reporter.cancelled(dispatch(), "cancel-1")
+        assert calls == 1
+
+
+@respx.mock
+async def test_reporter_cancelled_conflicts_with_other_terminal() -> None:
+    respx.get(TASK_PATH).mock(
+        return_value=httpx.Response(200, json={"status": "success", "version": 3})
+    )
+
+    async def sender(task_id: str, request_id: str, version: int | None) -> None:
+        raise AssertionError("sender must not run for a conflicting terminal snapshot")
+
+    async with httpx.AsyncClient() as client:
+        reporter = reporter_for(client).set_cancelled_status_sender(sender)
+        with pytest.raises(ReportConflictError):
+            await reporter.cancelled(dispatch(), "cancel-1")
+
+
+@respx.mock
+async def test_reporter_cancelled_top_level_request_id_wins_over_nested() -> None:
+    # Java 0a75f3a matchesTerminal parity: the top-level cancel_request_id is
+    # authoritative; the nested status_payload value is only a fallback when
+    # the top-level field is absent/empty. A mismatching top-level id must
+    # NOT short-circuit via the nested payload (it hits requireMutable and
+    # raises ReportConflictError for a cancelled snapshot).
+    respx.get(TASK_PATH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "status": "cancelled",
+                "version": 10,
+                "cancel_request_id": "cancel-other",
+                "status_payload": {"cancel_request_id": "cancel-1"},
+            },
+        )
+    )
+
+    async def sender(task_id: str, request_id: str, version: int | None) -> None:
+        raise AssertionError("sender must not run for a terminal snapshot")
+
+    async with httpx.AsyncClient() as client:
+        reporter = reporter_for(client).set_cancelled_status_sender(sender)
+        with pytest.raises(ReportConflictError):
+            await reporter.cancelled(dispatch(), "cancel-1")
+
+
+@respx.mock
+async def test_reporter_cancelled_empty_top_level_falls_back_to_nested() -> None:
+    # Backend cancelled_before_dispatch snapshots may carry an empty
+    # top-level cancel_request_id; the nested payload then provides the
+    # idempotent short-circuit (Java parity).
+    respx.get(TASK_PATH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "status": "cancelled",
+                "version": 2,
+                "cancel_request_id": "",
+                "status_payload": {"cancel_request_id": "cancel-1"},
+            },
+        )
+    )
+
+    async def sender(task_id: str, request_id: str, version: int | None) -> None:
+        raise AssertionError("idempotent short-circuit must skip the sender")
+
+    async with httpx.AsyncClient() as client:
+        reporter = reporter_for(client).set_cancelled_status_sender(sender)
+        await reporter.cancelled(dispatch(), "cancel-1")
 
 
 @respx.mock

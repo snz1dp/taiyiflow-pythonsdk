@@ -303,11 +303,26 @@ class CollaborationPlugin:
         )
 
     async def send_task_status(
-        self, task_id: str, status: str, expected_version: int | None = None
+        self,
+        task_id: str,
+        status: str,
+        expected_version: int | None = None,
+        status_payload: JsonObject | None = None,
     ) -> bool:
-        return await self._send_task_envelope(
-            "task.status", task_id, expected_version, status=status
-        )
+        """Send task.status over the collaboration WS.
+
+        D-AI4-CANCEL (Java 0a75f3a): terminal confirmations must be deliverable.
+        When the socket is absent this raises instead of silently returning
+        False, so callers enter the REPORT_UNKNOWN compensation path. Socket
+        presence (not the connected handshake flag) matches the actual
+        delivery precondition of _send_envelope.
+        """
+        if self._websocket is None:
+            raise TransportError("Collaboration WS not connected; task.status undeliverable")
+        values: dict[str, JsonValue] = {"status": status}
+        if status_payload is not None:
+            values["status_payload"] = status_payload
+        return await self._send_task_envelope("task.status", task_id, expected_version, **values)
 
     async def send_schedule_ack(self, schedule_id: str, run_record_id: str) -> bool:
         return await self._send_schedule_envelope("task.ack", schedule_id, run_record_id)

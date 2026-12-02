@@ -475,6 +475,13 @@ class CollaborationTaskClient:
         *,
         expected_version: int | None = None,
     ) -> JsonValue:
+        """REST PATCH status=cancelled — rejected by the backend (422).
+
+        D-AI4-CANCEL (Java 0a75f3a): ClientCollaborationTaskUpdate's status
+        enum has no cancelled; the authoritative confirmation channel is the
+        collaboration WS task.status (see PlatformTaskReporter.cancelled).
+        Kept for wire-contract parity only; do not use for confirmations.
+        """
         payload: JsonObject = {
             "status": "cancelled",
             "status_payload": {"cancel_request_id": cancel_request_id},

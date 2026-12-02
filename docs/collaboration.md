@@ -58,6 +58,20 @@ finally:
 
 大多数常驻数字员工应直接使用 [DigitalWorker](digital-worker.md)，而不是自行重组任务状态机。
 
+## 取消终态确认（task.status）
+
+非 schedule 任务的 cancelled 终态确认走协同 WS `task.status(status=cancelled)`（对齐 Java `0a75f3a` D-AI4-CANCEL）：后端 REST PATCH 的 status 枚举不含 cancelled（仅 acknowledged/running/success/failed/offline），PATCH cancelled 会被 422 拒绝；WS 通道由后端 `_resolve_feedback_status` 允许 cancelled 并幂等落库。
+
+```python
+await collaboration.send_task_status(
+    task_id, "cancelled", expected_version, {"cancel_request_id": cancel_request_id}
+)
+```
+
+- `send_task_status` 在 WS socket 缺失时抛 `TransportError`（终态确认必须可送达，不静默返回 `False`），调用方据此进入补偿路径；以 socket 存在性为准，与封套实际投递条件一致。
+- `DigitalWorker` 构造期为默认 `PlatformTaskReporter` 接线发送器（`set_cancelled_status_sender`）：先 REST 只读快照幂等短路（平台已 cancelled 且 `cancel_request_id` 一致不重发；判定以快照顶层 `cancel_request_id` 为准，顶层缺失或为空串时回退 `status_payload.cancel_request_id`），再经 WS 发送；发送器未接线或 WS 不可用时抛异常，TaskExecutor 记 `REPORT_UNKNOWN`，`connection.ready` 后由 `flush_unknown_reports()` 补传，绝不静默丢弃。
+- schedule 任务的 cancelled 仍走 Schedule REST report（后端 schedule report 接受 cancelled），语义不变。
+
 ## 通知（notification.v1）
 
 入站 `notification.deliver` 按 `delivery_id` 去重（有界 LRU 1000），分发后无条件回 `notification.ack`；`delivery_id` 缺失或空白的投递丢弃并告警。`notification.recent` 回放只对 `delivery.ack_at` 为空的条目补 ack。handler 异常不会释放去重认领，避免重复分发。

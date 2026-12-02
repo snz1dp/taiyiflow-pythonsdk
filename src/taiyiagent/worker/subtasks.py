@@ -545,7 +545,14 @@ class SubtaskOrchestrator:
 def _task_list(response: Any) -> list[JsonObject]:
     value = response
     if isinstance(value, Mapping):
-        value = value.get("items", value.get("tasks", []))
+        # D-AK3-RECONCILE (Java ee3571a): the backend ClientCollaborationTaskPage
+        # paginates under "data" (api/v1/schemas.py), not "items"; reading only
+        # items/tasks made lost-create-response reconciliation always fail on
+        # the real platform. "data" wins; items/tasks kept as legacy fallbacks.
+        if "data" in value:
+            value = value["data"]
+        else:
+            value = value.get("items", value.get("tasks", []))
     if not isinstance(value, list):
         return []
     return [dict(item) for item in value if isinstance(item, Mapping)]

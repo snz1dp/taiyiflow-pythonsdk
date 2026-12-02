@@ -485,6 +485,47 @@ async def test_platform_reporter_uses_version_and_detects_terminal_conflict() ->
 
 
 @pytest.mark.asyncio
+@respx.mock
+async def test_worker_wires_cancelled_confirmation_to_collaboration_ws(tmp_path: Path) -> None:
+    # D-AI4-CANCEL (Java 0a75f3a): the default PlatformTaskReporter is wired
+    # at construction time; cancelled confirmations ride the collaboration
+    # WS task.status, never REST PATCH (backend schema rejects cancelled).
+    sent: list[tuple[str, str, int | None, object]] = []
+
+    class StatusCollaboration(FakeCollaboration):
+        async def send_task_status(
+            self,
+            task_id: str,
+            status: str,
+            expected_version: int | None = None,
+            status_payload: object = None,
+        ) -> bool:
+            sent.append((task_id, status, expected_version, status_payload))
+            return True
+
+    respx.get("https://example.test/api/v1/agents/client/collaborations/task-1").mock(
+        return_value=httpx.Response(200, json={"status": "running", "version": 9})
+    )
+    patch = respx.patch("https://example.test/api/v1/agents/client/collaborations/task-1").mock(
+        return_value=httpx.Response(200, json={})
+    )
+    worker = DigitalWorker(
+        base_url="https://example.test",
+        auth=WorkerAuth.api_key("secret"),
+        workspace=tmp_path / "workspace",
+        identity=WorkerIdentity("worker-1", "Worker"),
+        identity_validator=IdentityValidator(),
+        collaboration=StatusCollaboration(),  # type: ignore[arg-type]
+    )
+    reporter = worker._reporter
+    assert isinstance(reporter, PlatformTaskReporter)
+    await reporter.cancelled(task(), "cancel-1")
+    assert sent == [("task-1", "cancelled", 9, {"cancel_request_id": "cancel-1"})]
+    assert patch.call_count == 0
+    await worker.aclose()
+
+
+@pytest.mark.asyncio
 async def test_worker_approval_requires_adapter_and_audits_local_decision(tmp_path: Path) -> None:
     hook = WorkerApprovalHook(PermissionPolicy.CONFIRM, ApprovalChannel.PLATFORM)
     with pytest.raises(ToolExecutionError, match="Platform approval"):

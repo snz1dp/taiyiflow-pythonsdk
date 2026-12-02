@@ -347,6 +347,14 @@ class DigitalWorker:
             auth,
             timeout=request_timeout,
         )
+        if isinstance(self._reporter, PlatformTaskReporter):
+            # D-AI4-CANCEL (Java 0a75f3a): cancelled terminal confirmation goes
+            # over the collaboration WS task.status (REST PATCH rejects
+            # cancelled). Wire at construction time; the closure reads
+            # self._collaboration lazily so a plugin created in start() is
+            # picked up, and raises before start()/after close so the report
+            # enters REPORT_UNKNOWN compensation instead of being dropped.
+            self._reporter.set_cancelled_status_sender(self._send_cancelled_status)
         self._session_handler = AgentSessionTaskHandler(
             self._new_agent,
             on_control=self._control_changed,
@@ -575,6 +583,18 @@ class DigitalWorker:
 
     async def _cancel(self, cancel: TaskCancel) -> None:
         await self._executor.cancel(cancel)
+
+    async def _send_cancelled_status(
+        self, task_id: str, cancel_request_id: str, expected_version: int | None
+    ) -> None:
+        """Default CancelledStatusSender: collaboration WS task.status(cancelled)."""
+        plugin = self._collaboration
+        if plugin is None:
+            raise TransportError("Collaboration plugin not started; cancelled confirmation pending")
+        payload: JsonObject = {}
+        if cancel_request_id:
+            payload["cancel_request_id"] = cancel_request_id
+        await plugin.send_task_status(task_id, "cancelled", expected_version, payload)
 
     async def _resume_agent_loop(self, request: ResumeRequest) -> None:
         collaboration = self._collaboration

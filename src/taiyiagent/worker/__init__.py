@@ -32,6 +32,7 @@ from .subtasks import (
     SubtaskTask,
 )
 from .tasks import (
+    CancelledStatusSender,
     PlatformTaskReporter,
     TaskCancelledError,
     TaskDetachedError,
@@ -48,6 +49,7 @@ __all__ = [
     "ApprovalAudit",
     "ApprovalChannel",
     "AuthType",
+    "CancelledStatusSender",
     "DigitalWorker",
     "EncryptedFileCredentialStore",
     "PersistentCredentials",

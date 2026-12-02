@@ -163,6 +163,54 @@ async def test_subtask_creation_failure_only_reconciles() -> None:
     assert [task.task_id for task in dispatched] == ["reconciled"]
 
 
+async def test_subtask_reconciles_lost_create_response_with_backend_data_page() -> None:
+    # D-AK3-RECONCILE (Java ee3571a): the backend ClientCollaborationTaskPage
+    # paginates under "data" (api/v1/schemas.py), not "items". Reading only
+    # items made lost-create-response reconciliation always fail on the real
+    # platform (task created but reported unknown, never adopted).
+    dispatched: list[SubtaskTask] = []
+
+    async def dispatch(task: SubtaskTask) -> dict[str, Any]:
+        dispatched.append(task)
+        return {"status": "success"}
+
+    rest = RestClient(BASE, api_key="key")
+    orchestrator = SubtaskOrchestrator(
+        rest,
+        PluginManager(),
+        dispatch,
+        local_client_id="client",
+        local_device_id="device",
+    )
+    with respx.mock(base_url=BASE) as mocked:
+
+        def create(request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content)
+            mocked.get("/api/v1/agents/client/collaborations").respond(
+                json={
+                    "offset": 0,
+                    "total": 1,
+                    "data": [
+                        {
+                            "id": "reconciled-data",
+                            "version": 2,
+                            "status": "pending",
+                            "idempotency_key": payload["idempotency_key"],
+                            "child_run_id": payload["child_run_id"],
+                            "child_session_id": payload["child_session_id"],
+                        }
+                    ],
+                }
+            )
+            return httpx.Response(500, json={"detail": "connection lost"})
+
+        mocked.post("/api/v1/agents/client/collaborations").mock(side_effect=create)
+        result = await orchestrator.execute(context(), call({"prompt": "reconcile-data"}))
+    await rest.aclose()
+    assert result["results"][0]["status"] == "success"
+    assert [task.task_id for task in dispatched] == ["reconciled-data"]
+
+
 async def test_subtask_unknown_creation_is_not_executed() -> None:
     called = False
 
