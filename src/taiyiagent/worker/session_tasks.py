@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
+import re
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Literal, cast
@@ -11,12 +13,13 @@ from ..agent import TaiyiAgent
 from ..collaboration import ResumeRequest, TaskDispatch
 from ..errors import ConfigurationError, SessionConflictError, ToolExecutionError
 from ..hooks import StreamHook, maybe_await
-from ..models import ChatRequest, ResumableCheckpoint, SessionState, StreamEvent
+from ..models import ChatRequest, ResumableCheckpoint, SessionState, StreamEvent, ToolCall
+from ..plugins import ToolExecutionContext
 from ..session import EXECUTING_STATES, AgentSession, SessionStream
 from ..tools import InMemoryReportOutbox, OutboxType
 from ..transport import JsonObject, JsonValue
 from .subtasks import SubtaskCapabilitySnapshot, SubtaskMcpResolver
-from .tasks import ProgressReporter, TaskCancelledError, TaskDetachedError
+from .tasks import ProgressReporter, TaskCancelledError, TaskDetachedError, TaskTimeoutError
 
 log = logging.getLogger(__name__)
 
@@ -46,6 +49,157 @@ _ACTIVE_STATES = frozenset(
 # (Phase 17.7, Java WAITING == Python SUSPENDED): the task loop waits for an
 # external wake-up instead of reporting a terminal status.
 _FROZEN_STATES = frozenset({SessionState.PAUSED, SessionState.SUSPENDED})
+
+# Schedule run defaults (Phase 20.3/20.4, Electron schedule-run-policy.js).
+_SCHEDULE_DEFAULT_TIMEOUT_SECONDS = 300.0
+_SCHEDULE_REQUEST_MODES = frozenset({"agent", "ask", "plan", "command"})
+_THINK_BLOCK = re.compile(r"<think>[\s\S]*?</think>")
+
+# Disconnect recovery ladder (Phase 20.6 S-12, Electron
+# agent-loop-recovery-policy.js): first probe immediately, then one round per
+# delay step; the last four rounds all wait 30s. Query failures do not consume
+# a round; while the server loop is still executing, waiting extends at the
+# max delay instead of giving up.
+_SCHEDULE_RECOVERY_DELAYS: tuple[float, ...] = (1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 30.0, 30.0, 30.0)
+_SCHEDULE_RECOVERY_ROUNDS = len(_SCHEDULE_RECOVERY_DELAYS) + 1
+_SCHEDULE_RECOVERY_MAX_DELAY = _SCHEDULE_RECOVERY_DELAYS[-1]
+_SCHEDULE_FINAL_STATUSES = frozenset({"success", "failed", "timeout", "cancelled"})
+
+
+def schedule_recovery_delay_seconds(next_attempt: int) -> float:
+    """Wait before round `next_attempt` (1-based); beyond the ladder use the last step."""
+    index = min(max(next_attempt - 1, 0), len(_SCHEDULE_RECOVERY_DELAYS) - 1)
+    return _SCHEDULE_RECOVERY_DELAYS[index]
+
+
+def schedule_run_retry_delay_seconds(next_attempt: int, retry_after_seconds: float = 0.0) -> float:
+    """Ladder delay vs network_freezing retry_after: take the larger, retry_after capped."""
+    scheduled = schedule_recovery_delay_seconds(next_attempt)
+    retry_after = max(retry_after_seconds, 0.0)
+    return max(scheduled, min(retry_after, _SCHEDULE_RECOVERY_MAX_DELAY))
+
+
+def check_schedule_run_record(
+    records: list[JsonValue], run_record_id: str
+) -> Literal["final", "superseded", "active"]:
+    """Run-record state before a recovery round (Electron checkScheduleRunRecord).
+
+    Missing record: superseded when other records exist, final when the list
+    is empty. A newer triggered_at on another record supersedes this run.
+    """
+    mine: Mapping[str, JsonValue] | None = None
+    for item in records:
+        if isinstance(item, Mapping) and item.get("id") == run_record_id:
+            mine = item
+            break
+    if mine is None:
+        return "superseded" if records else "final"
+    if mine.get("status") in _SCHEDULE_FINAL_STATUSES:
+        return "final"
+    my_triggered = _parse_iso(mine.get("triggered_at"))
+    if my_triggered is not None:
+        for item in records:
+            if not isinstance(item, Mapping) or item.get("id") == run_record_id:
+                continue
+            other = _parse_iso(item.get("triggered_at"))
+            if other is not None and other > my_triggered:
+                return "superseded"
+    return "active"
+
+
+def _parse_iso(value: JsonValue) -> float | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    from datetime import datetime
+
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _schedule_records_list(response: JsonValue) -> list[JsonValue]:
+    """Runs endpoint may return a bare list or a paginated {data: [...]} body."""
+    if isinstance(response, list):
+        return response
+    if isinstance(response, Mapping):
+        data = response.get("data")
+        if isinstance(data, list):
+            return data
+    return []
+
+
+def pick_schedule_checkpoint(
+    checkpoints: list[ResumableCheckpoint], session_id: str, run_id: str
+) -> ResumableCheckpoint | None:
+    """Only network checkpoints that need no user resume are schedule-resumable
+    (Electron pickScheduleRunCheckpoint)."""
+    for checkpoint in checkpoints:
+        if (
+            checkpoint.session_id == session_id
+            and checkpoint.run_id == run_id
+            and checkpoint.pause_reason == "network"
+            and checkpoint.requires_user_resume is False
+        ):
+            return checkpoint
+    return None
+
+
+def _strip_think(text: str) -> str:
+    """Remove think blocks like Electron splitThinkingContent (S-11)."""
+    return _THINK_BLOCK.sub("", text).strip()
+
+
+def _schedule_summary(text: str) -> str:
+    """Last AI message, think-stripped, truncated to 100 chars (S-11)."""
+    raw = _strip_think(text)
+    return raw[:100] + "..." if len(raw) > 100 else raw
+
+
+def _schedule_budget_seconds(task: TaskDispatch) -> float:
+    """timeout_seconds from the dispatch payload (backend defaults to 300)."""
+    value = task.payload.get("timeout_seconds")
+    if isinstance(value, bool):
+        return _SCHEDULE_DEFAULT_TIMEOUT_SECONDS
+    if isinstance(value, int | float) and value > 0:
+        return float(value)
+    return _SCHEDULE_DEFAULT_TIMEOUT_SECONDS
+
+
+class _TextSegments:
+    """Full text plus the last AI message, split by split_assistant_message
+    (Phase 20.5, Electron subtask-stream-handler commitSegment semantics).
+
+    A segment only becomes the 'last message' when it has visible non-think
+    text; a pure-thinking tail keeps the previous visible segment.
+    """
+
+    def __init__(self) -> None:
+        self.chunks: list[str] = []
+        self._segment: list[str] = []
+        self._last_visible = ""
+
+    def add(self, chunk: str) -> None:
+        self.chunks.append(chunk)
+        self._segment.append(chunk)
+
+    def split(self) -> None:
+        self._commit()
+        self._segment = []
+
+    def _commit(self) -> None:
+        text = "".join(self._segment)
+        if _strip_think(text):
+            self._last_visible = text
+
+    @property
+    def full_text(self) -> str:
+        return "".join(self.chunks)
+
+    @property
+    def last_text(self) -> str:
+        self._commit()
+        return self._last_visible
 
 
 @dataclass
@@ -190,6 +344,8 @@ class AgentSessionTaskHandler:
     async def execute(self, task: TaskDispatch, progress: ProgressReporter) -> JsonValue:
         if not task.flow_id.strip() or not task.input_value.strip():
             raise ConfigurationError("Agent session task requires flow_id and input_value")
+        if task.task_type == "schedule":
+            return await self._run_schedule(task)
         agent = self.agent_for(task.flow_id)
         if task.session_id:
             key = f"{task.flow_id}\0{task.session_id}"
@@ -202,12 +358,336 @@ class AgentSessionTaskHandler:
         async with execution.lock:
             return await self._run(execution, task)
 
-    async def _run(self, execution: _SessionExecution, task: TaskDispatch) -> JsonValue:
+    async def _run_schedule(self, task: TaskDispatch) -> JsonValue:
+        """Schedule dispatch execution (Phase 20.3/20.4/20.5, Java S-8~S-11).
+
+        request_mode routes the run: command executes the prompt through the
+        same shell tool chain (permission -> before -> plugin -> after, user
+        decision command_mode A / Java D3); ask/plan/agent start a chat with
+        the persisted metadata.reasoning/model applied. A client-side budget
+        (timeout_seconds) interrupts local execution and reports timeout.
+        """
+        mode = task.request_mode or "agent"
+        if mode not in _SCHEDULE_REQUEST_MODES:
+            raise ConfigurationError(f"Unsupported schedule request_mode: {mode}")
+        if mode == "command":
+            return await self._run_schedule_command(task)
+        return await self._run_schedule_prompt(task, cast(Literal["ask", "plan", "agent"], mode))
+
+    async def _run_schedule_command(self, task: TaskDispatch) -> JsonValue:
+        """command mode: execute the prompt via the agent's shell tool chain.
+
+        The call goes through ToolDispatcher so permission rules, the AUTO
+        dangerous-command guard, before/takeover/after hooks and the shell
+        whitelist all apply — no separate execution channel (D3). The result
+        is returned locally; it is not REST-reported as a tool result because
+        no platform tool call exists for a schedule command.
+        """
+        agent = self.agent_for(task.flow_id)
+        command = task.input_value.strip()
+        budget = _schedule_budget_seconds(task)
+        working_directory = task.payload.get("working_directory")
+        arguments: JsonObject = {"command": command, "timeout": budget}
+        if isinstance(working_directory, str) and working_directory.strip():
+            arguments["workingDirectory"] = working_directory
+        context = ToolExecutionContext(
+            session_id=task.session_id or f"schedule:{task.run_record_id}",
+            run_id=task.run_record_id or None,
+            task_id=task.task_id or None,
+            request_mode="agent",
+            flow_id=task.flow_id,
+            workspace=agent.workspace,
+        )
+        call = ToolCall(
+            id=task.run_record_id or task.task_id,
+            name="shell_exec",
+            arguments=arguments,
+        )
+        started = time.monotonic()
+        result = await agent.tools.dispatch(
+            context,
+            call,
+            tool_hooks=list(agent._tool_hooks),
+            permission_hooks=list(agent._permission_hooks),
+        )
+        duration_ms = int((time.monotonic() - started) * 1000)
+        if not result.success:
+            if result.result is not None and isinstance(result.result, dict):
+                if result.result.get("timedOut") is True:
+                    raise TaskTimeoutError(f"任务执行超时（{int(budget)} 秒）")
+            raise ToolExecutionError(result.error or "command 执行失败")
+        payload: JsonObject = {"output": result.result, "exit_code": 0, "duration_ms": duration_ms}
+        return payload
+
+    async def _run_schedule_prompt(
+        self, task: TaskDispatch, mode: Literal["ask", "plan", "agent"]
+    ) -> JsonValue:
+        agent = self.agent_for(task.flow_id)
+        if task.session_id:
+            key = f"{task.flow_id}\0{task.session_id}"
+            execution = self._sessions.get(key)
+            if execution is None:
+                execution = _new_execution(agent, task.session_id)
+                self._sessions[key] = execution
+            new_session = False
+        else:
+            execution = _new_execution(agent)
+            new_session = True
+        budget = _schedule_budget_seconds(task)
+        started = time.monotonic()
+        async with execution.lock:
+            try:
+                async with asyncio.timeout(budget):
+                    result = await self._run(execution, task, request_type=mode)
+            except TimeoutError:
+                # S-10: interrupt local execution only; the platform task
+                # terminal status is decided by the timeout report, never by
+                # a server-side cancel of a possibly-frozen loop.
+                await execution.session.interrupt()
+                raise TaskTimeoutError(f"任务执行超时（{int(budget)} 秒）") from None
+            except ToolExecutionError:
+                # S-12: a mid-stream disconnect leaves the session
+                # DISCONNECTED with the server loop frozen; run the ladder
+                # recovery inside the remaining budget instead of failing.
+                if execution.session.state is not SessionState.DISCONNECTED:
+                    raise
+                remaining = budget - (time.monotonic() - started)
+                result = await self._recover_schedule_run(execution, task, remaining)
+        duration_ms = int((time.monotonic() - started) * 1000)
+        if isinstance(result, dict):
+            result["duration_ms"] = duration_ms
+            summary = _schedule_summary(str(result.pop("last_text", "") or result.get("text", "")))
+            result["summary"] = summary
+        if new_session:
+            await self._title_schedule_session(agent, task, execution)
+        return result
+
+    async def _recover_schedule_run(
+        self, execution: _SessionExecution, task: TaskDispatch, remaining: float
+    ) -> JsonValue:
+        """S-12 ladder recovery (Electron _recoverScheduleRun, 10 rounds).
+
+        Semantics kept from Electron:
+        - run-record pre-check once: final -> stop silently (late reports are
+          ignored by the platform); superseded / task unavailable -> report
+          cancelled; a failed pre-check does not consume a round.
+        - each round queries the session executing flag first; executing is
+          False -> give up with failed (never cancel the server loop);
+          an unavailable status consumes a round only after the ladder.
+        - checkpoint discovery failures back off on their own counter and
+          never consume recovery rounds.
+        - no checkpoint while the server loop still executes -> extend at the
+          max delay instead of giving up.
+        - give-up never issues a server-side cancel of an unknown-state loop.
+        The remaining client budget bounds every wait; exhaustion reports
+        timeout.
+        """
+        session = execution.session
+        agent = self.agent_for(task.flow_id)
+        deadline = time.monotonic() + max(remaining, 0.0)
+        attempt = 0
+        discovery_failures = 0
+        extended = False
+        checked = False
+        delay = 0.0
+        while True:
+            if delay > 0:
+                wait = min(delay, max(deadline - time.monotonic(), 0.0))
+                delay = 0.0
+                if wait > 0:
+                    await asyncio.sleep(wait)
+            if time.monotonic() >= deadline:
+                await session.interrupt()
+                raise TaskTimeoutError(f"任务执行超时（{int(_schedule_budget_seconds(task))} 秒）")
+            if not checked:
+                try:
+                    state = await self._check_schedule_recoverable(agent, task)
+                    checked = True
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.warning(
+                        "Schedule recovery pre-check failed for %s; retrying later",
+                        task.run_record_id,
+                        exc_info=True,
+                    )
+                    state = "active"
+                if state == "final":
+                    # The run already settled on the platform; a late report
+                    # would be ignored. Surface a terminal local outcome
+                    # without reporting (executor keeps SUCCESS semantics via
+                    # a detached-style unwind is not available here, so raise
+                    # TaskDetachedError to leave the platform record alone).
+                    raise TaskDetachedError
+                if state == "superseded":
+                    raise TaskCancelledError
+                if state == "unavailable":
+                    raise TaskCancelledError
+            # Each round: is the server loop still executing?
+            executing = await self._schedule_session_executing(agent, task)
+            if executing is False:
+                raise ToolExecutionError("连接中断，自动恢复未成功")
+            if executing is None:
+                if not extended and attempt + 1 < _SCHEDULE_RECOVERY_ROUNDS:
+                    attempt += 1
+                    delay = schedule_run_retry_delay_seconds(attempt)
+                    continue
+                raise ToolExecutionError("连接中断，自动恢复未成功")
+            checkpoint: ResumableCheckpoint | None = None
+            try:
+                checkpoints = await agent.execution.list_resumable(task.flow_id, session.session_id)
+                checkpoint = pick_schedule_checkpoint(
+                    checkpoints, session.session_id, task.run_record_id
+                )
+                discovery_failures = 0
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                discovery_failures += 1
+                log.warning(
+                    "Schedule checkpoint discovery failed (%d consecutive) for %s",
+                    discovery_failures,
+                    task.run_record_id,
+                    exc_info=True,
+                )
+                delay = schedule_recovery_delay_seconds(discovery_failures)
+                continue
+            if checkpoint is not None:
+                try:
+                    async with asyncio.timeout(max(deadline - time.monotonic(), 0.0)):
+                        return await self._drain_schedule_resume(execution, task, checkpoint)
+                except TimeoutError:
+                    await session.interrupt()
+                    raise TaskTimeoutError(
+                        f"任务执行超时（{int(_schedule_budget_seconds(task))} 秒）"
+                    ) from None
+                except ToolExecutionError:
+                    if session.state is not SessionState.DISCONNECTED:
+                        raise
+                    # Interrupted again mid-resume: ladder on, then extend
+                    # while the server loop keeps executing.
+                    if not extended:
+                        attempt += 1
+                        if attempt >= _SCHEDULE_RECOVERY_ROUNDS:
+                            extended = True
+                    delay = (
+                        _SCHEDULE_RECOVERY_MAX_DELAY
+                        if extended
+                        else schedule_run_retry_delay_seconds(attempt)
+                    )
+                    continue
+            if not extended and attempt + 1 < _SCHEDULE_RECOVERY_ROUNDS:
+                attempt += 1
+                delay = schedule_run_retry_delay_seconds(attempt)
+                continue
+            extended = True
+            delay = _SCHEDULE_RECOVERY_MAX_DELAY
+
+    async def _check_schedule_recoverable(
+        self, agent: TaiyiAgent, task: TaskDispatch
+    ) -> Literal["final", "superseded", "active", "unavailable"]:
+        records = _schedule_records_list(await agent.schedules.runs(task.schedule_id, limit=20))
+        state = check_schedule_run_record(records, task.run_record_id)
+        if state != "active":
+            return state
+        saved = await agent.schedules.get(task.schedule_id)
+        if isinstance(saved, Mapping):
+            if saved.get("disabled") is True:
+                return "unavailable"
+            end_at = _parse_iso(saved.get("effective_end_at"))
+            if end_at is not None and end_at <= time.time():
+                return "unavailable"
+        return "active"
+
+    async def _schedule_session_executing(
+        self, agent: TaiyiAgent, task: TaskDispatch
+    ) -> bool | None:
+        """True/False from the session snapshot; None when unavailable."""
+        if not task.flow_id.strip() or not task.session_id.strip():
+            return None
+        try:
+            snapshot = await agent.session_api.get(task.flow_id, task.session_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.warning(
+                "Schedule session status unavailable for %s", task.session_id, exc_info=True
+            )
+            return None
+        if isinstance(snapshot, Mapping):
+            executing = snapshot.get("executing")
+            if isinstance(executing, bool):
+                return executing
+        return None
+
+    async def _drain_schedule_resume(
+        self,
+        execution: _SessionExecution,
+        task: TaskDispatch,
+        checkpoint: ResumableCheckpoint,
+    ) -> JsonValue:
+        """Resume from a network checkpoint and drain to the terminal state.
+
+        Resume never re-sends the original prompt (Electron
+        buildScheduleRunStreamParams: resuming -> prompt ''). A mid-stream
+        disconnect surfaces as ToolExecutionError with the session left
+        DISCONNECTED so the ladder can retry.
+        """
+        session = execution.session
+        segments = _TextSegments()
+        stream = await session.resume(checkpoint)
+        try:
+            async for event in stream:
+                if event.is_split_assistant_message:
+                    segments.split()
+                if event.message_text is not None:
+                    segments.add(event.message_text)
+                if event.is_error:
+                    raise ToolExecutionError(
+                        f"Agent session failed: {event.error_message or 'unknown error'}"
+                    )
+            if session.state is SessionState.DISCONNECTED:
+                raise ToolExecutionError("Schedule resume stream disconnected")
+            if session.state in {SessionState.CANCELLED, SessionState.INTERRUPTED}:
+                raise TaskCancelledError
+            if session.state is not SessionState.DONE:
+                raise ToolExecutionError(f"Agent session ended in state {session.state.value}")
+            return {
+                "session_id": session.session_id,
+                "run_id": session.run_context.run_id,
+                "text": segments.full_text,
+                "last_text": segments.last_text,
+            }
+        finally:
+            await stream.aclose()
+
+    async def _title_schedule_session(
+        self, agent: TaiyiAgent, task: TaskDispatch, execution: _SessionExecution
+    ) -> None:
+        """S-13: name a freshly created session after the schedule title."""
+        name = task.payload.get("name")
+        session_id = execution.session.session_id
+        if not isinstance(name, str) or not name.strip() or not session_id:
+            return
+        try:
+            await agent.session_api.rename(task.flow_id, session_id, f"定时任务标题：{name}")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.warning("Failed to title schedule session %s", session_id, exc_info=True)
+
+    async def _run(
+        self,
+        execution: _SessionExecution,
+        task: TaskDispatch,
+        *,
+        request_type: Literal["ask", "plan", "agent"] | None = None,
+    ) -> JsonValue:
         session = execution.session
         control = _SessionControl(session)
         if self._on_control is not None:
             await maybe_await(self._on_control(task, control, True))
-        text: list[str] = []
+        segments = _TextSegments()
         stream: SessionStream | None = None
         waiting_notified = False
         try:
@@ -215,7 +695,7 @@ class AgentSessionTaskHandler:
             # so a cancel that arrived during preparation is never lost.
             if control.cancel_requested:
                 raise TaskCancelledError
-            request = await self._chat_request(task)
+            request = await self._chat_request(task, request_type=request_type)
             stream = session.chat(request)
             while True:
                 if control.cancel_requested:
@@ -228,8 +708,10 @@ class AgentSessionTaskHandler:
                     raise TaskCancelledError
                 if stream is not None:
                     async for event in stream:
+                        if event.is_split_assistant_message:
+                            segments.split()
                         if event.message_text is not None:
-                            text.append(event.message_text)
+                            segments.add(event.message_text)
                         if event.is_error:
                             raise ToolExecutionError(
                                 f"Agent session failed: {event.error_message or 'unknown error'}"
@@ -270,7 +752,8 @@ class AgentSessionTaskHandler:
                 return {
                     "session_id": session.session_id,
                     "run_id": session.run_context.run_id,
-                    "text": "".join(text),
+                    "text": segments.full_text,
+                    "last_text": segments.last_text,
                 }
         finally:
             control.invalidate()
@@ -396,7 +879,26 @@ class AgentSessionTaskHandler:
                 "Adopted-task outcome watch failed for task %s", task.task_id, exc_info=True
             )
 
-    async def _chat_request(self, task: TaskDispatch) -> ChatRequest:
+    async def _chat_request(
+        self,
+        task: TaskDispatch,
+        *,
+        request_type: Literal["ask", "plan", "agent"] | None = None,
+    ) -> ChatRequest:
+        if task.task_type == "schedule":
+            # S-8: consume the persisted run policy from the dispatch metadata;
+            # what the desktop UI selects at trigger time is irrelevant.
+            metadata = task.payload.get("metadata")
+            metadata = metadata if isinstance(metadata, Mapping) else {}
+            request = ChatRequest(input_value=task.input_value)
+            if request_type is not None:
+                request.request_type = request_type
+            if metadata.get("reasoning") is True:
+                request.reasoning_enabled = True
+            model = metadata.get("model")
+            if isinstance(model, str) and model.strip():
+                request.model_key = model
+            return request
         if task.task_kind != "dialogue_subtask":
             return ChatRequest(input_value=task.input_value)
         if not task.child_run_id or not task.child_session_id or not task.source_run_id:

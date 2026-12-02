@@ -356,7 +356,9 @@ async def test_flush_unknown_failure_branch() -> None:
         ("success", TaskExecutionState.SUCCESS),
         ("failed", TaskExecutionState.FAILED),
         ("offline", TaskExecutionState.FAILED),
-        ("timeout", TaskExecutionState.FAILED),
+        # Phase 20.4 (S-10): timeout is a distinct terminal state, no longer
+        # folded into failed.
+        ("timeout", TaskExecutionState.TIMEOUT),
         ("cancelled", TaskExecutionState.CANCELLED),
         ("running", TaskExecutionState.REPORT_UNKNOWN),
         ("pending", TaskExecutionState.REPORT_UNKNOWN),

@@ -139,6 +139,20 @@ class StreamEvent(WireModel):
         return None
 
     @property
+    def is_split_assistant_message(self) -> bool:
+        """Backend segment-split signal (Phase 20.5, Java S-11 / Electron 034d03c7).
+
+        A ``message`` event with ``data.split_assistant_message == true`` marks
+        the end of the previous AI message; subsequent chunks belong to a new
+        one. The backend never sends a text chunk on this event.
+        """
+        return (
+            self.is_message
+            and isinstance(self.data, dict)
+            and self.data.get("split_assistant_message") is True
+        )
+
+    @property
     def error_message(self) -> str | None:
         if not isinstance(self.data, dict):
             return None

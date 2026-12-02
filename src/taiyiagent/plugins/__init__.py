@@ -10,6 +10,7 @@ from .runtime import (
     AskUserPlugin,
     InteractionImage,
     InteractionQuestion,
+    ScheduleRoute,
     ScheduleTools,
     SessionContextPlugin,
     TodoPlugin,
@@ -31,6 +32,7 @@ def register_builtin_plugins(
     user_interaction_handler: UserInteractionHandler | None = None,
     enable_media: bool = True,
     shell_command_timeout: float = 30.0,
+    schedule_route: ScheduleRoute | None = None,
 ) -> None:
     ShellPlugin.register(
         manager,
@@ -44,7 +46,7 @@ def register_builtin_plugins(
     if rest is not None:
         if enable_media:
             MediaUnderstandingPlugin.register(manager, rest)
-        ScheduleTools.register(manager, rest)
+        ScheduleTools.register(manager, rest, schedule_route)
     if metadata_provider is not None:
         SessionContextPlugin.register(manager, metadata_provider)
     TodoPlugin.register(manager)
@@ -59,6 +61,7 @@ __all__ = [
     "InteractionQuestion",
     "MediaUnderstandingPlugin",
     "PluginManager",
+    "ScheduleRoute",
     "ScheduleTools",
     "SearchPlugin",
     "SessionContextPlugin",

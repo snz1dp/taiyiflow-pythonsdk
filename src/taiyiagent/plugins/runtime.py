@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
@@ -15,6 +16,9 @@ from ..transport.rest import RestClient
 from .definitions import tool_definition
 from .manager import PluginManager, ToolExecutionContext
 
+# Top-level fields accepted by backend ClientScheduleTaskCreate/Update (Phase 20.1,
+# Java a78c9c8 S-1). Extension options (session_mode/timeout_seconds/mcp_server_ids/
+# skill_names) have no backend columns and are persisted through metadata_payload only.
 _SCHEDULE_FIELDS = frozenset(
     {
         "name",
@@ -26,17 +30,16 @@ _SCHEDULE_FIELDS = frozenset(
         "prompt",
         "request_mode",
         "working_directory",
-        "session_mode",
         "session_id",
         "group_id",
         "timezone",
         "effective_start_at",
         "effective_end_at",
-        "timeout_seconds",
-        "mcp_server_ids",
-        "skill_names",
     }
 )
+# Extension option keys persisted inside metadata_payload, aligned with Electron
+# SCHEDULE_OPTION_KEYS (schedule-tool-handle.js).
+_SCHEDULE_OPTION_KEYS = ("timeout_seconds", "session_mode", "mcp_server_ids", "skill_names")
 _SCHEDULE_PROPERTIES: dict[str, Any] = {
     "name": {"type": "string"},
     "description": {"type": "string"},
@@ -56,44 +59,182 @@ _SCHEDULE_PROPERTIES: dict[str, Any] = {
     "timeout_seconds": {"type": "integer", "minimum": 1},
     "mcp_server_ids": {"type": "array", "items": {"type": "string"}},
     "skill_names": {"type": "array", "items": {"type": "string"}},
+    "reasoning": {"type": "boolean"},
+    "model": {"type": "string"},
 }
 
 
+@dataclass(frozen=True)
+class ScheduleRoute:
+    """Trusted routing identity for schedule tasks (Phase 20.1, Java ScheduleRoute S-4).
+
+    The platform routes a schedule with a missing ``client_type`` to the user's
+    desktop client by default. An SDK client must stamp its own identity onto
+    every create/update/list/toggle call, otherwise tasks are dispatched to the
+    wrong executor. Per user decision (2026-12-02, route source A) TaiyiAgent
+    reuses its own client_id/device_id/client_type as the default route; a route
+    that is missing or incomplete rejects create/update instead of silently
+    falling back to the desktop default (Java D2).
+    """
+
+    client_type: str | None = None
+    client_id: str | None = None
+    device_id: str | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("client_type", "client_id", "device_id"):
+            value = getattr(self, name)
+            normalized = value.strip() if isinstance(value, str) and value.strip() else None
+            object.__setattr__(self, name, normalized)
+
+    @classmethod
+    def worker(cls, client_id: str | None, device_id: str | None) -> ScheduleRoute:
+        """Route of a collaboration worker connection (client-type maps to cli)."""
+        return cls("cli", client_id, device_id)
+
+    @property
+    def is_complete(self) -> bool:
+        return self.client_type is not None and (
+            self.client_id is not None or self.device_id is not None
+        )
+
+    def query(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        if self.client_id is not None:
+            out["client_id"] = self.client_id
+        if self.device_id is not None:
+            out["device_id"] = self.device_id
+        return out
+
+
 class ScheduleTools:
-    def __init__(self, rest: RestClient) -> None:
+    def __init__(self, rest: RestClient, route: ScheduleRoute | None = None) -> None:
         self.schedules = ScheduleClient(rest)
+        self.route = route
 
     async def list(self, context: ToolExecutionContext, call: ToolCall) -> ToolResult:
-        return await self._run(
-            call,
-            lambda: self.schedules.list(
-                filters={
-                    "offset": 0,
-                    "limit": 100,
-                    "is_template": call.arguments_dict.get("is_template") is True,
-                    "flow_id": _flow_id(context),
-                }
-            ),
-        )
+        filters: dict[str, Any] = {
+            "offset": 0,
+            "limit": 100,
+            "is_template": call.arguments_dict.get("is_template") is True,
+            "flow_id": _flow_id(context),
+        }
+        if self.route is not None:
+            filters.update(self.route.query())
+        return await self._run(call, lambda: self.schedules.list(filters=filters))
 
     async def create(self, context: ToolExecutionContext, call: ToolCall) -> ToolResult:
         try:
-            _validate_schedule(call.arguments_dict)
-            payload = _schedule_payload(call.arguments_dict)
+            arguments = call.arguments_dict
+            _validate_schedule(arguments)
+            _validate_existing_session(arguments)
+            self._require_route()
+            payload = _schedule_payload(arguments)
+            # S-5: default the working directory to the trusted session workspace
+            # so an LLM omission never leaves the execution directory empty.
+            if not str(payload.get("working_directory") or "").strip():
+                if context.workspace is not None:
+                    payload["working_directory"] = str(context.workspace)
+            _clean_schedule_params(payload)
             payload["flow_id"] = _flow_id(context)
+            self._apply_route(payload)
+            # S-2: reasoning/model must be persisted with the task; what the UI
+            # selects at trigger time is irrelevant. Explicit tool arguments
+            # override the session capability snapshot.
+            metadata: dict[str, Any] = {}
+            capabilities = context.capabilities or {}
+            if "reasoning" in arguments:
+                if not isinstance(arguments["reasoning"], bool):
+                    raise ValueError("reasoning must be a boolean")
+                reasoning = arguments["reasoning"]
+            else:
+                reasoning = capabilities.get("reasoning") is True
+            metadata["reasoning"] = reasoning
+            if "model" in arguments:
+                if not isinstance(arguments["model"], str):
+                    raise ValueError("model must be a string")
+                model: str | None = arguments["model"]
+            else:
+                snapshot_model = capabilities.get("model")
+                model = snapshot_model if isinstance(snapshot_model, str) else None
+            if model is not None and model.strip():
+                metadata["model"] = model
+            # S-1: extension options are only persisted through metadata_payload;
+            # the backend silently drops unknown top-level fields.
+            _merge_schedule_options(metadata, arguments)
+            payload["metadata_payload"] = metadata
         except Exception as exc:
             return ToolResult.fail(call.id, redact(exc))
         return await self._run(call, lambda: self.schedules.create(payload))
 
     async def update(self, context: ToolExecutionContext, call: ToolCall) -> ToolResult:
         try:
-            schedule_id = _required(call.arguments_dict, "schedule_id")
-            payload = _schedule_payload(call.arguments_dict)
+            arguments = call.arguments_dict
+            schedule_id = _required(arguments, "schedule_id")
+            self._require_route()
+            payload = _schedule_payload(arguments)
             if "schedule_type" in payload:
                 _validate_schedule(payload)
-            if not payload:
+                _clean_schedule_params(payload)
+            has_options = any(key in arguments for key in _SCHEDULE_OPTION_KEYS) or (
+                "reasoning" in arguments or "model" in arguments
+            )
+            touches_session = "session_mode" in arguments or "session_id" in arguments
+            if not payload and not has_options and not touches_session:
                 raise ValueError("No schedule fields were supplied")
+            if has_options or touches_session:
+                # S-3: metadata_payload is replaced wholesale by the backend; read
+                # the saved task first and merge so untouched options (and
+                # reasoning/model) survive the update.
+                # Known boundary (Java review #2): GET -> merge -> PATCH has no
+                # etag/version guard, so a concurrent writer (e.g. the desktop UI)
+                # inside this window can be overwritten. Electron has the same
+                # window; a cross-SDK fix needs backend merge semantics or
+                # optimistic locking and is tracked separately.
+                existing = await self.schedules.get(schedule_id)
+                saved = existing.get("metadata_payload") if isinstance(existing, dict) else None
+                metadata = deepcopy(saved) if isinstance(saved, dict) else {}
+                if has_options:
+                    _merge_schedule_options(metadata, arguments)
+                    if "reasoning" in arguments:
+                        if not isinstance(arguments["reasoning"], bool):
+                            raise ValueError("reasoning must be a boolean")
+                        metadata["reasoning"] = arguments["reasoning"]
+                    if "model" in arguments:
+                        if not isinstance(arguments["model"], str):
+                            raise ValueError("model must be a string")
+                        if arguments["model"].strip():
+                            metadata["model"] = arguments["model"]
+                        else:
+                            metadata.pop("model", None)
+                if has_options:
+                    payload["metadata_payload"] = metadata
+                if touches_session:
+                    # Java review #1: validate the FINAL state, not just this
+                    # call's arguments. The backend allows clearing session_id
+                    # via explicit null; clearing it while the saved session_mode
+                    # stays "existing" would persist a contradictory task.
+                    final_mode = (
+                        arguments["session_mode"]
+                        if isinstance(arguments.get("session_mode"), str)
+                        else str(metadata.get("session_mode") or "")
+                    )
+                    if "session_id" in payload:
+                        final_session_id = str(payload.get("session_id") or "")
+                    elif isinstance(existing, dict):
+                        final_session_id = str(existing.get("session_id") or "")
+                    else:
+                        final_session_id = ""
+                    if final_mode == "existing" and not final_session_id.strip():
+                        raise ValueError(
+                            "session_id is required when session_mode is existing "
+                            "(the saved task uses existing mode; supply a session_id "
+                            "or change session_mode)"
+                        )
+            else:
+                _validate_existing_session(arguments)
             payload["flow_id"] = _flow_id(context)
+            self._apply_route(payload)
         except Exception as exc:
             return ToolResult.fail(call.id, redact(exc))
         return await self._run(call, lambda: self.schedules.update(schedule_id, payload))
@@ -112,8 +253,9 @@ class ScheduleTools:
             disabled = call.arguments_dict.get("disabled")
             if not isinstance(disabled, bool):
                 raise ValueError("disabled must be boolean")
+            route_query = self.route.query() if self.route is not None else {}
             operation = self.schedules.disable if disabled else self.schedules.enable
-            result = await operation(schedule_id)
+            result = await operation(schedule_id, route=route_query)
             if result is None:
                 result = {"schedule_id": schedule_id, "disabled": disabled}
             return ToolResult.ok(call.id, result)
@@ -132,6 +274,24 @@ class ScheduleTools:
             call, lambda: self.schedules.runs(schedule_id, offset=0, limit=limit)
         )
 
+    def _require_route(self) -> None:
+        if self.route is None or not self.route.is_complete:
+            raise ValueError(
+                "Schedule create/update requires a trusted route "
+                "(client_type plus client_id or device_id); without it the platform "
+                "would dispatch the task to the user's desktop client. Register "
+                "ScheduleTools with a ScheduleRoute from the client identity."
+            )
+
+    def _apply_route(self, payload: dict[str, Any]) -> None:
+        # Trusted identity always wins: LLM-supplied client_type/client_id/device_id
+        # are overwritten and can never forge the dispatch target (S-4).
+        assert self.route is not None
+        payload["client_type"] = self.route.client_type
+        payload.pop("client_id", None)
+        payload.pop("device_id", None)
+        payload.update(self.route.query())
+
     @staticmethod
     async def _run(call: ToolCall, operation: Callable[[], Awaitable[Any]]) -> ToolResult:
         try:
@@ -140,8 +300,10 @@ class ScheduleTools:
             return ToolResult.fail(call.id, redact(exc))
 
     @staticmethod
-    def register(manager: PluginManager, rest: RestClient) -> ScheduleTools:
-        plugin = ScheduleTools(rest)
+    def register(
+        manager: PluginManager, rest: RestClient, route: ScheduleRoute | None = None
+    ) -> ScheduleTools:
+        plugin = ScheduleTools(rest, route)
         entries = (
             (
                 "schedule_list",
@@ -523,6 +685,88 @@ def _validate_answers(
 
 def _schedule_payload(arguments: Mapping[str, Any]) -> dict[str, Any]:
     return {key: deepcopy(arguments[key]) for key in _SCHEDULE_FIELDS if key in arguments}
+
+
+def _merge_schedule_options(metadata: dict[str, Any], arguments: Mapping[str, Any]) -> None:
+    """Move extension options from tool arguments into metadata (Phase 20.1, S-1).
+
+    Aligned with Electron pickScheduleOptions and Java mergeOptions (a78c9c8
+    review #3/#5): timeout_seconds accepts numbers and numeric strings and rounds
+    like Electron Math.round; a present-but-wrong-typed value is a parameter error
+    instead of silently deleting the saved option; explicit null/empty clears.
+    """
+    for key in _SCHEDULE_OPTION_KEYS:
+        if key not in arguments:
+            continue
+        value = arguments[key]
+        if key == "timeout_seconds":
+            if value is None:
+                metadata.pop(key, None)
+                continue
+            seconds: float | None = None
+            if isinstance(value, bool):
+                seconds = None
+            elif isinstance(value, int | float):
+                seconds = float(value)
+            elif isinstance(value, str):
+                try:
+                    seconds = float(value.strip())
+                except ValueError:
+                    seconds = None
+            if seconds is None or not math.isfinite(seconds):
+                raise ValueError("timeout_seconds must be a number or numeric string")
+            rounded = math.floor(seconds + 0.5)
+            if rounded > 0:
+                metadata[key] = rounded
+            else:
+                metadata.pop(key, None)
+        elif key == "session_mode":
+            if value is None:
+                metadata.pop(key, None)
+                continue
+            if not isinstance(value, str):
+                raise ValueError("session_mode must be a string")
+            if value.strip():
+                metadata[key] = value
+            else:
+                metadata.pop(key, None)
+        else:
+            if value is None:
+                metadata.pop(key, None)
+                continue
+            if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+                raise ValueError(f"{key} must be an array of strings")
+            if value:
+                metadata[key] = deepcopy(value)
+            else:
+                metadata.pop(key, None)
+
+
+def _clean_schedule_params(payload: dict[str, Any]) -> None:
+    """Null out scheduling params of other types (Phase 20.2, S-6).
+
+    Backend validate_schedule_fields requires exactly one of delay_seconds/
+    run_at/interval_seconds/cron_expr; Electron cleanScheduleParams sets the
+    unrelated ones to null so an LLM over-supplying params does not 422.
+    """
+    schedule_type = payload.get("schedule_type")
+    if schedule_type == "once":
+        payload["interval_seconds"] = None
+        payload["cron_expr"] = None
+    elif schedule_type == "interval":
+        payload["run_at"] = None
+        payload["cron_expr"] = None
+    elif schedule_type == "cron":
+        payload["run_at"] = None
+        payload["interval_seconds"] = None
+
+
+def _validate_existing_session(arguments: Mapping[str, Any]) -> None:
+    if (
+        arguments.get("session_mode") == "existing"
+        and not str(arguments.get("session_id") or "").strip()
+    ):
+        raise ValueError("session_id is required when session_mode is existing")
 
 
 def _validate_schedule(arguments: Mapping[str, Any]) -> None:

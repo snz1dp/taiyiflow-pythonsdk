@@ -26,12 +26,23 @@ class TaskExecutionState(StrEnum):
     PAUSED = "paused"
     SUCCESS = "success"
     FAILED = "failed"
+    TIMEOUT = "timeout"
     CANCELLED = "cancelled"
     REPORT_UNKNOWN = "report_unknown"
 
 
 class TaskCancelledError(Exception):
     pass
+
+
+class TaskTimeoutError(Exception):
+    """Client-side schedule budget exhausted (Phase 20.4, Java S-10).
+
+    The backend asyncio.wait_for only covers server-routed schedules; WS
+    dispatched tasks rely on the client's own budget. The handler interrupts
+    local execution and raises this so TaskExecutor reports the ``timeout``
+    terminal status instead of ``failed``.
+    """
 
 
 class TaskDetachedError(Exception):
@@ -99,6 +110,12 @@ class TaskReporter(Protocol):
 
     async def failure(self, task: TaskDispatch, error: str) -> None: ...
 
+    async def timeout(self, task: TaskDispatch, error: str) -> None:
+        """Client-side budget exhaustion (Phase 20.4, S-10). Only schedule run
+        records accept the ``timeout`` terminal status; other tasks fall back
+        to failure so custom reporters keep working unchanged."""
+        await self.failure(task, error)
+
     async def cancelled(self, task: TaskDispatch, cancel_request_id: str) -> None: ...
 
 
@@ -126,6 +143,7 @@ class _Execution:
         return self.state in {
             TaskExecutionState.SUCCESS,
             TaskExecutionState.FAILED,
+            TaskExecutionState.TIMEOUT,
             TaskExecutionState.CANCELLED,
         }
 
@@ -269,6 +287,10 @@ class TaskExecutor:
             raise
         except TaskCancelledError:
             return await self._complete_cancellation(execution)
+        except TaskTimeoutError as exc:
+            if execution.cancel_requested:
+                return await self._complete_cancellation(execution)
+            return await self._complete_timeout(execution, str(exc))
         except TaskDetachedError:
             # Local shutdown detach: never report a terminal status; the
             # platform run stays RUNNING for restart re-adoption.
@@ -481,6 +503,8 @@ class TaskExecutor:
                 await self._complete_success(execution, execution.pending_result)
             elif execution.pending_status == "failed":
                 await self._complete_failure(execution, execution.pending_error or "")
+            elif execution.pending_status == "timeout":
+                await self._complete_timeout(execution, execution.pending_error or "")
             elif execution.pending_status == "cancelled":
                 await self._complete_cancellation(execution)
 
@@ -495,7 +519,7 @@ class TaskExecutor:
             "success": TaskExecutionState.SUCCESS,
             "failed": TaskExecutionState.FAILED,
             "offline": TaskExecutionState.FAILED,
-            "timeout": TaskExecutionState.FAILED,
+            "timeout": TaskExecutionState.TIMEOUT,
             "cancelled": TaskExecutionState.CANCELLED,
             "dispatched": TaskExecutionState.REPORT_UNKNOWN,
             "acknowledged": TaskExecutionState.REPORT_UNKNOWN,
@@ -569,6 +593,28 @@ class TaskExecutor:
             try:
                 await self._reporter.failure(execution.task, execution.pending_error)
                 execution.state = TaskExecutionState.FAILED
+                execution.pending_status = None
+                execution.pending_error = None
+            except Exception:
+                execution.state = TaskExecutionState.REPORT_UNKNOWN
+            execution.completed_at = time.monotonic()
+            return execution.state
+
+    async def _complete_timeout(
+        self,
+        execution: _Execution,
+        error: str,
+    ) -> TaskExecutionState:
+        async with execution.lock:
+            if execution.terminal or execution.cancel_requested:
+                return execution.state
+            execution.pending_status = "timeout"
+            execution.pending_result = None
+            execution.pending_error = redact(error) or "Task execution timed out"
+            execution.error = execution.pending_error
+            try:
+                await self._reporter.timeout(execution.task, execution.pending_error)
+                execution.state = TaskExecutionState.TIMEOUT
                 execution.pending_status = None
                 execution.pending_error = None
             except Exception:
@@ -673,6 +719,19 @@ class PlatformTaskReporter:
             )
             return
         await self._report_task(task, "failed", detail=message)
+
+    async def timeout(self, task: TaskDispatch, error: str) -> None:
+        message = redact(error) or "Task execution timed out"
+        if _is_schedule(task):
+            # Only schedule run records accept the timeout terminal status
+            # (backend report_schedule_run valid_statuses); collaboration
+            # tasks keep the failure fallback from the TaskReporter default.
+            await self._report_schedule(
+                task,
+                {"status": "timeout", "error_message": message},
+            )
+            return
+        await self.failure(task, message)
 
     async def cancelled(self, task: TaskDispatch, cancel_request_id: str) -> None:
         if _is_schedule(task):

@@ -37,6 +37,7 @@ from .models import (
 from .plugins import (
     MediaUnderstandingPlugin,
     PluginManager,
+    ScheduleRoute,
     ToolDefinition,
     ToolExecutionContext,
     ToolHandler,
@@ -300,6 +301,10 @@ class TaiyiAgent:
                 user_interaction_handler=user_interaction_handler,
                 enable_media=media_tools_enabled,
                 shell_command_timeout=shell_command_timeout,
+                # Phase 20.1 (S-4, route source A): the agent's own identity is
+                # the trusted schedule dispatch route; without it the platform
+                # would default-route created tasks to the user's desktop.
+                schedule_route=ScheduleRoute(self.client_type, self.client_id, self.device_id),
             )
         elif media_tools_enabled:
             MediaUnderstandingPlugin.register(self.plugins, self.rest)
@@ -757,6 +762,18 @@ class TaiyiAgent:
                 capabilities={
                     "requested_skill_names": list(session.run_context.requested_skill_names),
                     "skill_diagnostics": list(session.run_context.skill_diagnostics),
+                    # Phase 20.1 (S-2): schedule_create persists the effective
+                    # run policy (reasoning/model) of the current request.
+                    "reasoning": (
+                        session.run_context.last_request.reasoning_enabled
+                        if session.run_context.last_request is not None
+                        else None
+                    ),
+                    "model": (
+                        session.run_context.last_request.model_key
+                        if session.run_context.last_request is not None
+                        else None
+                    ),
                 },
             )
             result = await self.tools.dispatch(

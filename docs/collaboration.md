@@ -103,3 +103,20 @@ REST 兜底走 `agent.notifications`（`NotificationClient`）：`recent(limit)`
 ## 定时任务
 
 `SchedulePlugin` 与 `ScheduleTools` 基于协同连接和平台 Schedule API。后端没有 Java `ScheduleClient.getRun()` 对应路由，Python SDK 仅提供已有的 runs 列表与 report 路由，不增加伪能力。
+
+### 创建/更新链路（Phase 20.1/20.2）
+
+- **扩展字段收敛**：`session_mode`/`timeout_seconds`/`mcp_server_ids`/`skill_names` 写入 `metadata_payload`（后端顶层静默丢弃这些字段）；空值/null 为清除语义；`timeout_seconds` 取整并接受数字字符串，类型非法报参数错误。
+- **运行策略快照**：`reasoning`/`model` 缺省从会话 RequestDefaults 读取并写入 metadata，显式参数覆盖；执行侧按下发快照消费（见下）。
+- **update 读-合并-写**：先 GET saved 任务合并 `metadata_payload` 再 PATCH（后端 pydantic 整体替换语义）；existing 会话做终态校验。并发覆盖窗口为跨 SDK 共性风险。
+- **受信路由 `ScheduleRoute`**：`TaiyiAgent` 以自身 `client_type`/`client_id`/`device_id` 接线默认路由；create/update/list/toggle 强制覆盖模型传入的路由字段；**缺路由或路由不完整时 create/update 拒绝**——平台对缺 `client_type` 的任务默认派往用户 desktop 客户端，SDK 必须自证路由。Worker 形态可用 `ScheduleRoute.worker(client_id, device_id)`（client_type 映射 cli）。
+
+### schedule 执行侧（Phase 20.3~20.6）
+
+`AgentSessionTaskHandler` 对 `task_type=schedule` 走专用分支：
+
+- **metadata 消费**：`metadata.reasoning` 仅显式 `true` 生效；`metadata.model` 非空字符串生效。
+- **request_mode 路由**：`agent`/`ask`/`plan` 设置对应请求类型走 chat；`command` 把 prompt 作为命令经 `shell_exec` 同一权限、AUTO 守卫、before/takeover/after Hook 与白名单链执行（不另开执行通道；结果本地回报，不作为平台工具结果 REST 回报）。未知模式拒绝。
+- **timeout 预算**：按 `timeout_seconds`（缺省 300s）包裹执行；超时仅 interrupt 本地执行（不服务端 cancel 可能冻结的循环），回报 `status=timeout`（独立终态 `TaskExecutionState.TIMEOUT`）；回报失败进 REPORT_UNKNOWN 补偿重试。
+- **summary 与 duration_ms**：按 `split_assistant_message` 事件分段，取末条可见 AI 消息（剥 think、≤100 字）写 `summary`；`text` 保留全量；结果携带 `duration_ms`。新建会话执行后设标题「定时任务标题：{name}」。
+- **断连阶梯恢复**：执行中断连后按 10 轮阶梯（首查立即，1/2/5/10/20/30×4 秒）恢复——运行记录预检（final 静默停止、superseded/任务禁用或过期回报 cancelled、预检失败不计轮）；每轮查会话 `executing` 标志（已结束放弃且不下服务端取消；取不到状态消耗轮次）；检查点发现失败独立退避不计轮；仅 `pause_reason=network` 且无需用户确认的检查点续跑（不重发提示词）；服务端循环仍在执行时轮尽后延长等待（30s 档）；剩余预算耗尽回报 timeout。

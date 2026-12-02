@@ -39,6 +39,7 @@ from .tasks import (
     TaskExecutionState,
     TaskExecutor,
     TaskReporter,
+    TaskTimeoutError,
     WorkerTaskHandler,
 )
 from .worker import DigitalWorker, WorkerHook, WorkerRuntime, WorkerState
@@ -61,6 +62,7 @@ __all__ = [
     "TaskCancelledError",
     "TaskDetachedError",
     "TaskExecutionState",
+    "TaskTimeoutError",
     "TaskExecutor",
     "TaskReporter",
     "WorkerApprovalConfig",

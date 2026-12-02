@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+### 新增（Phase 20：Schedule 链路对齐 Java a78c9c8/ce58518 差距审查，2026-12-02）
+
+- **Schedule 创建/更新链路对齐 Electron**（20.1/20.2，S-1~S-6）：`schedule_create`/`schedule_update` 的 `session_mode`/`timeout_seconds`/`mcp_server_ids`/`skill_names` 收敛进 `metadata_payload`（后端顶层静默丢弃这些字段）；`reasoning`/`model` 运行策略快照持久化（缺省取会话 RequestDefaults）；update 先读 saved 合并 metadata 再 PATCH（防整体替换丢字段）；`timeout_seconds` 取整并接受数字字符串，参数类型非法报错不静默清除；existing 会话终态校验；working_directory 以 workspace 兜底；调度类型切换清理互斥参数。
+- **`ScheduleRoute` 受信路由**（S-4，包根导出）：`TaiyiAgent` 以自身 `client_type`/`client_id`/`device_id` 接线默认路由；create/update/list/toggle 强制覆盖模型传入的路由字段（不可伪造）；**缺路由或路由不完整时 create/update 直接拒绝**（避免平台缺省派往 desktop）。`ScheduleRoute.worker(client_id, device_id)` 工厂映射 cli。
+- **schedule 执行侧对齐**（20.3~20.5，S-8/S-9/S-11/S-13）：下发 payload 的 `metadata.reasoning`/`metadata.model` 生效；`request_mode` 路由——`ask`/`plan` 设置对应请求类型，`command` 把 prompt 经 **shell_exec 同一权限/AUTO 守卫/Hook/白名单链**执行（不另开执行通道）；结果增 `summary`（按 `split_assistant_message` 分段取末条可见 AI 消息、剥 think、≤100 字）与 `duration_ms`；新建会话执行后设标题「定时任务标题：{name}」。`StreamEvent` 增 `is_split_assistant_message` 访问器。
+- **timeout 客户端预算与独立终态**（20.4，S-10）：schedule 执行按 `timeout_seconds`（缺省 300s）预算包裹，超时仅 interrupt 本地执行并回报 `status=timeout`；新增 `TaskTimeoutError`、`TaskExecutionState.TIMEOUT`（不再折入 FAILED）与 `TaskReporter.timeout()` SPI（协议带默认实现回退 failure，自定义 reporter 无需改动即可工作，覆写后可回报独立 timeout 终态）；回报失败进 REPORT_UNKNOWN 补偿重试。**行为变更**：reconcile 快照 `timeout` 状态映射由 FAILED 改为独立 TIMEOUT，对其做终态断言的调用方需同步。
+- **断连 10 轮阶梯恢复**（20.6，S-12）：schedule prompt 执行中断连后按 Electron 同款阶梯（1/2/5/10/20/30×4 秒）恢复——运行记录预检（final 静默停止/superseded 与任务禁用过期回报 cancelled）、每轮查会话 executing 标志（已结束放弃且**不服务端 cancel**）、检查点发现失败独立退避不计轮、仅 network 且无需用户确认的检查点续跑（不重发提示词）、服务端仍在执行时延长等待、剩余预算耗尽回报 timeout。
+
 ### 新增（Phase 19.4：flow_adapter 请求定制钩子，2026-12-02）
 
 - **`TaiyiAgent(flow_adapter=...)` 可选同步回调**（对齐 Java `FlowAdapter.customize`）：`Callable[[ChatRequest], ChatRequest | None]`，在每次新执行请求（`chat()`/`retry()`/`repeat()`/执行丢失安全 restart）出站前调用，时序与 Java 一致——`request_defaults` 之后、客户端身份与 `execution_mode` 装配之前；`attach()`/`resume()` 恢复请求不经过定制。返回 `None` 保留就地修改，返回 `ChatRequest` 替换请求（`session_id` 重新固定为当前会话），其他返回类型抛 `ConfigurationError`；回调异常向调用方传播、请求不发出。新增可选参数，无 API 破坏。用法见[Agent 与会话](docs/agent-and-session.md#flow_adapter-请求定制)。

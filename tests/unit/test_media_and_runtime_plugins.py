@@ -14,6 +14,7 @@ from taiyiagent.plugins.manager import ToolExecutionContext
 from taiyiagent.plugins.media import MediaUnderstandingPlugin
 from taiyiagent.plugins.runtime import (
     AskUserPlugin,
+    ScheduleRoute,
     ScheduleTools,
     SessionContextPlugin,
     UserInteractionRequest,
@@ -429,7 +430,7 @@ async def test_schedule_tools_use_trusted_flow_and_validate_payload(tmp_path: Pa
         return_value=httpx.Response(200, json={"id": "schedule-1"})
     )
     rest = rest_client()
-    tools = ScheduleTools(rest)
+    tools = ScheduleTools(rest, ScheduleRoute("cli", "client-1", "device-1"))
     try:
         invalid = await tools.create(
             context(tmp_path),
