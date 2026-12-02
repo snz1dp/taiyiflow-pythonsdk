@@ -875,6 +875,50 @@ class WorkerHook:
 - 全部新增参数可选、既有调用行为不变（向后兼容）；不引入新外部依赖；不改变权限/Hook/并发/取消/回报链顺序。
 - 真实平台联调沿用第 7.2 节既有条目，不新增外部系统依赖；离线完成前不宣称验收。
 
+### Phase 19 — 三端 2026-12-02 增量对齐（2026-12-02 登记，待实施）
+
+- 状态：**待实施**。依据：2026-12-02 Phase 18 提交（`d4c1589`）后对三仓最新提交的离线读码盘点——Java `cee51a3`/`568225e`/`d83c3f8`、Electron `ff1c50e2`（2026-12-02 14:01）、后端 `f1ad807588`/`1357b4b074`/`431014d673`/`4671696f6d`/`892e4e52d9` 等。发现 4 项真实代码差距（19.1–19.4）与 2 项后端新能力决策点（Q22/Q23，第 14 节）。
+- 已核对无需改动的项（本轮盘点结论，防止重复排查）：`package_file` 上传字段名（capabilities.py + 契约测试已对齐 Java `cee51a3` D-SKILL-UPLOAD 半边）；guardLoaderEnv（18.2 已移植，含 opaque 分支接线，与 Electron `ff1c50e2` 接线语义一致）；eval/env -S 嵌套递归预算（`MAX_DYNAMIC_NESTING=4` 两侧一致）；find `-exec/-execdir/-ok/-okdir/-delete` DENY 矩阵；D-AI2-CONSUMED（Java `1db654b` 已按 Python 语义修复）；`license_terminal_limit` 停止重连（Python 有、Java 协同插件无 connection.error 处理，Python 为超集）；Worker stop() detach/收养终态回报（17.7 已复刻 Java `568225e`）；后端 memory_compression、`is_target_dispatchable` 等修复均为服务端内部语义，SDK 无涉。
+- 实施顺序：19.1 → 19.2 → 19.3 → 19.4（安全绕过面优先）；每批独立验收，口径同 Phase 18（受影响测试 + 全量门禁 + 文档/CHANGELOG 同步）。
+
+#### 19.1 M2 git 配置注入守卫矩阵扩充（P1，待实施）
+
+- 原状：Electron `ff1c50e2`（2026-12-02）将 `security.js` 的 git `-c/--config-env` 注入键矩阵大幅扩充，Python `security/command_guard.py` 停留在旧矩阵（6 固定键 + `alias.` 前缀 + `credential.helper` 单键 + `filter.*` 1 族），AUTO 档存在真实绕过面（如 `git -c core.hooksPath=...`、`git -c pager.log='sh -c ...'`、`git -c credential.<url>.helper=...` 当前放行）。Java 侧同样未跟随（其 `ee3571a` 为旧矩阵），属 H1/M2 三端闭环后的新增打破。
+- 目标（对齐 Electron `ff1c50e2` 语义）：
+  - 固定键扩至 17 个：现有 6 键之外新增 `core.askpass`、`core.gitproxy`、`core.hookspath`、`core.alternaterefscommand`、`sequence.editor`、`interactive.difffilter`、`gpg.program`、`gpg.ssh.program`、`sendemail.sendmailcmd`、`uploadpack.packobjectshook`、`instaweb.httpd`、`man.cmd`（以 Electron 实际清单为准逐项核对）。
+  - 整段前缀拦截：`alias.` / `credential.` / `pager.` 三段全拦（现仅 `alias.` 前缀 + `credential.helper` 单键）。
+  - 子键族正则扩至 8 族：`diff.*.textconv/command`、`difftool.*.cmd`、`mergetool.*.cmd/path`、`browser.*.cmd/path`、`man.*.cmd/path`、`merge.*.driver`、`tar.*.command` + 既有 `filter.*.clean/smudge/process`。
+  - `--config-env` 语义区分：值从环境变量读取、argv 不可见，`!` 前缀复查无效，命中注入键**直接拒绝**（Electron fromEnv 分支），不再与 `-c` 同路径处理。
+- 跨 SDK：涉及三端一致性，按 14.3 惯例向 Java 仓提对齐提案（或登记为既有 H1/M2 提案的增量批次），Python 按 P4 模式先行跟随实施。
+- 验收：DENY 矩阵逐键用例（含大小写、`--config-env` fromEnv、良性键放行、CONFIRM 档 ASK 不受影响）+ 既有守卫/权限回归；SECURITY.md 与 docs/plugins.md 同步矩阵口径。
+
+#### 19.2 媒体理解 validation 阶段结构化收口（P1，待实施）
+
+- 原状：Java `cee51a3`（2026-12-02）D-MEDIA-VALIDATION 将 `/config` 拉取、路径解析、扩展名检查与**上传前批量本地预检**（超限/空文件/非普通文件）全部纳入 `MediaOperationException(failed_stage="validation")`，`document()` 同步收口。Python 差距：
+  - `plugins/media.py` 中 config 拉取/路径解析/扩展名错误落入外层兜底 `ToolResult.fail(redact(exc))`，**无 `failed_stage`、无 `uploaded_files` 结构化载荷**（`_MediaOperationError` 守卫未覆盖这些前置步骤）。
+  - 尺寸/空文件校验在 `_upload` 循环内逐文件执行（`files.upload → _validate_upload`），第 2 个文件非法时第 1 个已上传；Java 先全量 `validateFiles` 预检再上传，失败时**零上传**。
+- 目标：前置步骤（config/路径/扩展名）与上传前批量预检统一纳入 `failed_stage="validation"` 结构化失败（含已上传文件回执语义与 Java 对齐）；预检提前到任何上传动作之前，任一文件非法则整批零上传；`document()` 同步收口。
+- 验收：validation 阶段用例矩阵（config 失败、坏扩展名、超限/空文件/非普通文件、多文件部分非法零上传）+ 既有媒体 understanding 阶段用例回归；docs/plugins.md 媒体失败载荷说明同步。
+
+#### 19.3 attach/resume 恢复请求回填 client_mcp_servers（P2，待实施）
+
+- 原状：Java `RunContext` 快照 `clientMcpServers` 且 `recoveryRequest()` 在 attach/resume/restart 三条路径均回填；Python `RunContext` **无该字段**，`_recovery_request` 与 `_prepare_tool_supply` 的 attach/resume 分支只回填 `available_tools`/skill 包，恢复首帧 `client_mcp_servers` 恒为空（`ChatRequest` 模型有字段但恢复路径不填）。
+- 影响待核实：后端 `resume_stream.py` 会从落库 origin_message 恢复 `client_mcp_servers`，可能掩盖此缺口；协议对齐上 Python 首帧确实少发字段。7.2 核实记录仅登记「D-TOOLS 绑定已实施」（start 路径），恢复路径未覆盖、无对照测试。
+- 目标：`RunContext` 增 `client_mcp_servers` 快照（深拷贝语义对齐 Java），`_recovery_request` 三路径回填；补恢复首帧字段对照测试；在 7.2 #4 登记 attach 路径真实行为核实项（后端掩盖范围联调确认）。
+- 验收：恢复请求 fixture 对照（attach/resume/retry/repeat 首帧含 client_mcp_servers）+ 既有恢复/Outbox 回归。
+
+#### 19.4 FlowAdapter 请求定制钩子（P2，待实施，API 决策随批确认）
+
+- 原状：Java 公共 API `flowAdapter(FlowAdapter)` 函数式接口在 chat/retry/repeat 发送前定制 `ChatRequest`（其 R4 验收用它测 message_id 透传）；Python `chat()` 可传完整 `ChatRequest`，但 retry/repeat 从快照重建请求后**无任何定制钩子**。3.2 命名映射表未列此项，属未登记的 API 面差距。
+- 目标：最小实现——`TaiyiAgent` 构造参数增可选 `flow_adapter` 回调（`Callable[[ChatRequest], ChatRequest | None]` 或等价 async 形式，签名实施时定案），在 chat/retry/repeat 出站前统一调用；3.2 映射表补登 `flowAdapter → flow_adapter`。不引入新抽象层。
+- 验收：三路径定制生效用例（含 retry/repeat 快照重建后定制、返回 None/原对象语义）+ 既有 chat/retry/repeat 回归；docs 与 README API 面同步。
+
+#### 实施与验收口径
+
+- 同 Phase 18：每批受影响测试 + 全量 `pytest -m 'not integration and not slow'` / Ruff check+format / Mypy strict；契约变更同步文档与 CHANGELOG；新增参数可选、向后兼容；不改变权限/Hook/并发/取消/回报链顺序。
+- 19.1 为安全收紧（只会更严不会更宽），破坏性收紧按 CHANGELOG 迁移指引惯例登记；19.3/19.4 涉及公共 API 面，实施前在本节确认签名。
+- 真实联调沿用 7.2 既有条目（19.3 在 #4 追加核实项），不新增外部系统依赖。
+
 ## 6. 里程碑与优先级
 
 | 里程碑 | 包含阶段 | 可交付能力 |
@@ -890,6 +934,7 @@ class WorkerHook:
 | M9 可扩展 | 16 | Windows 实验性标注、Notebook、同步用法说明、版本策略、OTel |
 | M10 挂起对齐 | 17 | SUSPEND 生产者、检查点终态三态、回填/查询/投票客户端、waiting 对账、Worker/文档收尾 |
 | M11 工具契约补齐 | 18 | read_file 编码/按行读取、shell_exec 结构化参数（含 guardLoaderEnv 移植）、SKILL 标识面、write_file mode 与 file_edit 重试提示（✅ 2026-12-02 离线完成，Q17–Q21 已定案 A/B/A/B/B） |
+| M12 三端增量对齐 | 19 | M2 git 注入矩阵扩充（Electron `ff1c50e2`）、媒体 validation 收口（Java `cee51a3`）、恢复请求 client_mcp_servers 回填、FlowAdapter 定制钩子（待实施；Q22/Q23 待决策） |
 
 实施顺序默认 M1 → M2 → M3 → M4；M5 在既有离线实现之上按 11.1→11.5→12 增量推进，每批独立验收。M6–M9 对应工程化缺口修复：13.1–13.3 先行，14 可与 13.4/13.5 并行，15、16 依次推进。每个里程碑先交付可验证闭环，再扩展下一层；不在核心会话尚未稳定时并行堆叠 Worker 功能。
 
@@ -980,6 +1025,7 @@ class WorkerHook:
 - **真实联调与验收**：由使用方按第 7.2 节执行真实环境联调并回填记录表——#1–#14 待执行；#15 部分通过，剩余 17.7 Worker 冻结/收养/detach 路径、17.8 attach→resume 冻结快照闭环、17.9 取消契约闭环与 17.10 detached 对账（归 #9）；另含 Worker 容器接入真实平台后的 drain 与恢复、systemd 实机与 compose 实际启动。
 - **跨 SDK 对齐收尾**：H1/M2 Java 侧已落地（`ee3571a`）并于 2026-12-02 核对语义一致（见 14.3）；D-AI2-CONSUMED 双侧实施完成（Java `1db654b`，见 17.8 补丁记录）；Electron `security.js` 的 M2 守卫补盲已于 2026-12-02 在 Electron 仓完成离线实施与验证（`indirectExecutionMessage` 新增 find `-exec/-execdir/-ok/-okdir/-delete` DENY 矩阵与 git `-c/--config-env` 可执行键注入拦截，并修复既有 eval/env -S 嵌套递归未接线与 `guardDangerousCommand` 误传 preview 为 depth 的缺陷；security-approval 281 用例、agent-runtime+electron 回归 1735 passed、ESLint 全绿，未提交），三端 H1/M2 语义对齐闭环。同日完成 Electron 补盲后的 Python↔Electron 逐项读码复核（守卫实现实际位于 `src-electron/agent-runtime/security.js`），确认 Python 无需改动，两处表面差异（结构化 args 分析、guardLoaderEnv）核实为合理偏差并登记 18.2 接线提醒，核对日期与证据见 14.3「H1/M2 三端核对复核（2026-12-02）」。
 - **待决策/后续项**：14.1 的暂停状态覆盖问题（`_connection_ready→online()` 覆盖 PAUSED）仍待决策；L1 凭证密文 AAD 绑定（涉及格式迁移）登记为后续项。
+- **三端 2026-12-02 增量对齐（Phase 19，待实施）**：Phase 18 提交（`d4c1589`）后对三仓最新提交（Java `cee51a3`/`d83c3f8`、Electron `ff1c50e2`、后端 `f1ad807588` 等）盘点，登记 4 项真实差距——19.1 M2 git 注入矩阵扩充（P1，AUTO 档真实绕过面，Electron 已扩至 17 固定键 + 三段前缀 + 8 子键族 + `--config-env` fromEnv 直拒，Python/Java 均为旧矩阵，需向 Java 提对齐提案）、19.2 媒体 validation 阶段结构化收口（P1，Java `cee51a3` D-MEDIA-VALIDATION：前置错误无 failed_stage、预检非批量致部分上传）、19.3 恢复请求 client_mcp_servers 回填（P2，Java recoveryRequest 三路径回填而 Python RunContext 无字段，后端 origin_message 恢复可能掩盖，联调核实）、19.4 FlowAdapter 定制钩子（P2，retry/repeat 无请求定制面）。第二组后端新能力登记为 Q22（resume 换模）/Q23（通知中心扩展）待决策（第 14 节）。已核对无需改动项清单见 Phase 19 小节。
 - **Electron 工具契约差距（Phase 18，✅ 2026-12-02 离线完成）**：Q17–Q21 已按推荐定案（A/B/A/B/B）——18.1 read_file 编码/按行/二进制识别、18.2 shell_exec 结构化 args/env/stdin/按调用 timeout（含 Q19=A task_delete/task_cleanup 语义分离、gate 结构化分析接线与 guardLoaderEnv 移植）、18.3 SKILL skill_dir>slug>name 三级标识 + overwrite + 友好名 slug 推导 + upload 元数据、18.4 write_file mode 与 file_edit prefetched_read/retry_hint 均完成离线实施与本地验证（全量 1037+6 passed、Ruff/Mypy 全绿）；18.5 MCP SSE 型与管理面不纳入（Q20=B）、18.6 负载节流暂缓（Q21=B），口径已登记 docs/mcp.md。rawCommand 不引入（Q18=B，shell=True 安全底线）。文档同步 docs/plugins.md、docs/skills.md、CHANGELOG。
 - **发布**：0.1.0 发布待用户指令（`scripts/release.sh --upload` 未执行；PyPI 发布需仓库变量 `PUBLISH_TO_PYPI`、`PYPI_API_TOKEN` secret 与 `pypi` environment）；`build.yml` 尚无 tag 触发运行。
 - **CI 状态**：已完成实际运行核对（见 14.2 验证记录）——最新提交 `6929c97` 的 CI 与 docs 工作流均 success；`7e3283c` 一次 CI failure 系 macOS 3.13 单作业 cancelled，非代码缺陷。
@@ -1033,3 +1079,12 @@ Phase 13–16 与 Phase 17（17.1–17.10）离线实施均已完成并提交；
 | Q19 | task_delete 与 task_cleanup 语义分离 | **A：分离** | task_delete 仅删单个已结束任务（运行中拒绝），task_cleanup 批量清理；对齐 Electron 契约，消除模型跨端歧义 |
 | Q20 | MCP legacy SSE 型与运行时管理工具 7 件套 | **B：均不纳入** | SSE 型生态已迁 Streamable HTTP；管理面属部署者配置权（构造参数/YAML），运行时 CRUD 涉及持久化与多实例一致性；docs/mcp.md 登记口径，存量需求出现时再立项 |
 | Q21 | 负载感知节流（tool-throttle 等价） | **B：暂缓** | 登记后续项；Worker 长驻场景出现实际资源争抢时再评估，避免预设性扩展 |
+
+## 14. Phase 19 范围决策点（2026-12-02 登记，待决策）
+
+19.1–19.4 为已确认差距，直接按 Phase 19 实施（19.4 的回调签名实施时定案）；以下两项为后端新暴露能力，两侧 SDK 均未适配，属能力扩展而非缺陷，是否纳入待用户决策：
+
+| 编号 | 决策点 | 推荐 | 说明 |
+|------|--------|------|------|
+| Q22 | resume 换模能力（后端 `f1ad807588`，2026-12-01） | **B：暂不纳入，登记后续项** | 后端检查点 `model_key` 不一致不再阻断恢复，且 `_restore_agent_loop_resume_model` 优先采用客户端传入模型——新暴露「resume 时换模型续跑」能力。Java/Python recovery 请求均不带 model，非缺陷。若纳入则给 `resume()` 加可选 model 参数（纯增量、向后兼容）；无实际使用诉求前避免预设性扩展。租约失败错误码归一（`agent_loop_checkpoint_expired`）Python 走 ApiError 结构化 code 透传，无需改动 |
+| Q23 | 通知中心扩展（后端 `431014d673`/`4671696f6d` + Electron UI 系列） | **B：不纳入客户端面，仅登记边界；read_sync 观察回调可选** | `/recent` 增 offset/tab 分页、新增 `/counts`、`notification.read_sync` 跨终端已读同步事件、`notification_forbidden`/`notification_expired` 拆分错误码。主要服务桌面通知中心 UI，SDK 无 UI 面；Python `NotificationClient` 仅 recent(limit)+mark_read，协同插件不处理 `read_sync`（Java 同样落入 default 忽略，两侧一致）。推荐在 docs/collaboration.md 登记边界（与 18.5/18.6 同口径）；如需跨终端已读一致性可加纯观察回调（不改默认行为）；错误码拆分经 ApiError code 透传天然兼容，无需分支改动 |
