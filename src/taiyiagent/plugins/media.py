@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from ..errors import redact
 from ..models import ChatRequest, ToolCall, ToolResult
-from ..transport.capabilities import ConfigClient, FileClient, UploadedFile
+from ..transport.capabilities import ConfigClient, FileClient, UploadedFile, validate_files
 from ..transport.config import ServiceConfig
 from ..transport.flow_run import (
     FlowRunClient,
@@ -78,6 +78,11 @@ class MediaUnderstandingPlugin:
                 supported = config.document_extensions()
                 if supported and extension not in supported:
                     raise ValueError(f"Server does not support document extension: {extension}")
+            if context.flow_id is None or not context.flow_id.strip():
+                raise ValueError("Media understanding requires the current business flow")
+            # Batch pre-upload validation: any invalid file fails the whole
+            # batch with zero uploads (Java cee51a3 D-MEDIA-VALIDATION).
+            await validate_files(paths, config)
             uploaded = await self._upload(context, paths, config)
             request = _request(context, call.arguments_dict, uploaded)
             request.output_type = _text(call.arguments_dict, "output_type", "any")
@@ -91,7 +96,9 @@ class MediaUnderstandingPlugin:
         except _MediaOperationError as exc:
             return exc.result(call.id)
         except Exception as exc:
-            return ToolResult.fail(call.id, redact(exc))
+            # Config fetch / path resolution / extension checks must surface as
+            # a structured validation failure, never a bare tool error.
+            return _MediaOperationError("validation", paths, uploaded, exc).result(call.id)
 
     async def image(self, context: ToolExecutionContext, call: ToolCall) -> ToolResult:
         return await self._media_tool(context, call, "image")
@@ -134,25 +141,41 @@ class MediaUnderstandingPlugin:
         *,
         screenshot: bool = False,
     ) -> dict[str, Any]:
-        config = await self.config.get_service_config()
-        flow_id = {
-            "image": config.image_flow_id,
-            "audio": config.audio_flow_id,
-            "video": config.video_flow_id,
-        }[kind]()
-        paths = _resolve_paths(context, arguments)
-        supported = {
-            "image": _IMAGE_EXTENSIONS,
-            "audio": _AUDIO_EXTENSIONS,
-            "video": _VIDEO_EXTENSIONS,
-        }[kind]
-        for path in paths:
-            extension = _extension(path)
-            if extension not in supported:
-                raise ValueError(f"Unsupported {kind} extension: {extension}")
+        paths: list[Path] = []
         uploaded: list[UploadedFile] = []
         try:
+            # Config fetch, path resolution, extension checks and batch local
+            # pre-upload validation all belong to the validation stage: an
+            # unreachable platform or invalid file must surface as a structured
+            # failure, never a raw exception escaping the tool boundary
+            # (Java cee51a3 D-MEDIA-VALIDATION).
+            config = await self.config.get_service_config()
+            flow_id = {
+                "image": config.image_flow_id,
+                "audio": config.audio_flow_id,
+                "video": config.video_flow_id,
+            }[kind]()
+            paths = _resolve_paths(context, arguments)
+            supported = {
+                "image": _IMAGE_EXTENSIONS,
+                "audio": _AUDIO_EXTENSIONS,
+                "video": _VIDEO_EXTENSIONS,
+            }[kind]
+            for path in paths:
+                extension = _extension(path)
+                if extension not in supported:
+                    raise ValueError(f"Unsupported {kind} extension: {extension}")
+            if context.flow_id is None or not context.flow_id.strip():
+                raise ValueError("Media understanding requires the current business flow")
+            # Batch pre-upload validation: any invalid file fails the whole
+            # batch with zero uploads.
+            await validate_files(paths, config)
             uploaded = await self._upload(context, paths, config)
+        except _MediaOperationError:
+            raise
+        except Exception as exc:
+            raise _MediaOperationError("validation", paths, uploaded, exc) from exc
+        try:
             request = _request(context, arguments, uploaded)
             request.output_type = "any"
             if kind == "image":
@@ -204,11 +227,11 @@ class MediaUnderstandingPlugin:
     async def _upload(
         self, context: ToolExecutionContext, paths: list[Path], config: ServiceConfig
     ) -> list[UploadedFile]:
+        # Callers validate the batch up front (validation stage); keep the
+        # guards here so a direct _upload call also fails before any upload.
         if context.flow_id is None or not context.flow_id.strip():
             raise ValueError("Media understanding requires the current business flow")
-        count = config.once_max_file_count()
-        if count is not None and len(paths) > count:
-            raise ValueError("File count exceeds once_max_file_count")
+        await validate_files(paths, config)
         uploaded: list[UploadedFile] = []
         for path in paths:
             try:

@@ -24,6 +24,7 @@ from .capabilities import (
     ToolCallRecord,
     ToolCallRecordClient,
     UploadedFile,
+    validate_files,
 )
 from .config import FlowMetadata, LicenseSummary, ServiceConfig
 from .flow_run import (
@@ -86,6 +87,7 @@ __all__ = [
     "ToolCallRecord",
     "ToolCallRecordClient",
     "UploadedFile",
+    "validate_files",
     "WebSocketStreamClient",
     "append_query",
     "parse_sse_event",

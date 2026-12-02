@@ -135,10 +135,21 @@ Shell 不使用系统 shell 字符串解析，白名单按可执行命令收敛�
 
 文档使用同步 FlowRun；图像、音频和视频使用异步任务轮询。媒体先通过当前业务 Flow 上传，再调用服务端配置的专用理解 Flow。
 
+失败结果是结构化的，`result` 载荷携带 `failed_stage` 与 `uploaded_files`（已上传文件回执，含 `local_path`/`extension`/`remote_path`）：
+
+- `validation`：`/config` 拉取失败（平台不可达）、路径解析失败（不存在/越出 workspace）、扩展名不支持、业务 Flow 缺失，以及**上传前批量本地预检**失败（非普通文件、空文件、超过 `max_file_size_upload`、超过 `once_max_file_count`）。预检在任何上传动作之前对整批文件执行，任一文件非法则整批失败且**零上传**（`uploaded_files` 为空）。
+- `upload`：某个文件上传失败，`uploaded_files` 保留此前已成功上传文件的回执。
+- `understanding`：理解 Flow 提交/轮询失败，保留完整上传回执；轮询超时额外携带 `task_id` 与 `cancellation_requested`。
+
+其余约束：
+
+- workspace 内符号链接解析为真实路径后使用（与 Java `toRealPath` 一致）；指向 workspace 外的链接在 validation 阶段拒绝。
 - FlowRun 提交结果未知时抛出不确定状态，不自动重新 POST。
 - 轮询超时保留 task ID 与取消状态，不伪报成功。
 - 媒体工具不会隐式要求开启 Shell，也不会提升权限策略。
 - 真实媒体 Flow 与平台配置仍需使用方联调验收。
+
+批量预检独立能力从包根导出：`validate_files(files, limits=None, allowed_extensions=None)`（对齐 Java `FileClient.validateFiles`），`FileClient.upload_many` 同样先整批预检再上传。
 
 ## 工具结果可靠性
 

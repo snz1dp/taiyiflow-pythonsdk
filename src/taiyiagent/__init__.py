@@ -166,6 +166,7 @@ from .transport import (
     ToolCallRecord,
     ToolCallRecordClient,
     UploadedFile,
+    validate_files,
 )
 
 __version__ = "0.1.0"
@@ -328,4 +329,5 @@ __all__ = [
     "__version__",
     "load_client_instructions",
     "setup_json_logging",
+    "validate_files",
 ]

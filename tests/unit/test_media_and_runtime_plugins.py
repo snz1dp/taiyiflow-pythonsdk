@@ -169,6 +169,213 @@ async def test_unknown_media_submission_is_not_retried_and_keeps_upload_receipt(
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_media_validation_batch_precheck_fails_with_zero_uploads(tmp_path: Path) -> None:
+    # Second file invalid (empty): the whole batch must fail before the first
+    # valid file is uploaded (Java cee51a3 D-MEDIA-VALIDATION).
+    (tmp_path / "good.png").write_bytes(b"image")
+    (tmp_path / "empty.png").write_bytes(b"")
+    respx.get(BASE + "/api/v1/config").mock(
+        return_value=httpx.Response(200, json={"image_flow_id": "image-flow"})
+    )
+    upload = respx.post(BASE + "/api/v1/agents/upload/business-flow").mock(
+        return_value=httpx.Response(
+            201, json={"flow_id": "business-flow", "file_path": "remote/good.png"}
+        )
+    )
+    rest = rest_client()
+    plugin = MediaUnderstandingPlugin(rest)
+    try:
+        result = await plugin.image(
+            context(tmp_path),
+            call("image_understanding", paths=["good.png", "empty.png"]),
+        )
+    finally:
+        await rest.aclose()
+    assert not result.success
+    assert result.result["failed_stage"] == "validation"
+    assert result.result["uploaded_files"] == []
+    assert "must not be empty" in result.error
+    assert upload.call_count == 0
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_media_validation_config_unreachable_is_structured_failure(tmp_path: Path) -> None:
+    (tmp_path / "image.png").write_bytes(b"image")
+
+    def fail_config(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("unreachable", request=request)
+
+    respx.get(BASE + "/api/v1/config").mock(side_effect=fail_config)
+    upload = respx.post(BASE + "/api/v1/agents/upload/business-flow").mock(
+        return_value=httpx.Response(
+            201, json={"flow_id": "business-flow", "file_path": "remote/image.png"}
+        )
+    )
+    rest = rest_client()
+    plugin = MediaUnderstandingPlugin(rest)
+    try:
+        result = await plugin.image(
+            context(tmp_path), call("image_understanding", path="image.png")
+        )
+    finally:
+        await rest.aclose()
+    assert not result.success
+    assert result.result["failed_stage"] == "validation"
+    assert result.result["uploaded_files"] == []
+    assert upload.call_count == 0
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize(
+    ("setup", "match"),
+    [
+        ("oversized", "exceeds max_file_size_upload"),
+        # Workspace-internal symlinks resolve to their real path (same as Java
+        # toRealPath); only links escaping the workspace are rejected.
+        ("symlink_escape", "escapes the configured workspace"),
+        ("directory", "non-symbolic-link"),
+        ("bad_extension", "Unsupported image extension"),
+        ("count", "count exceeds once_max_file_count"),
+    ],
+)
+async def test_media_validation_matrix_is_structured_with_zero_uploads(
+    tmp_path: Path, setup: str, match: str
+) -> None:
+    config: dict[str, Any] = {"image_flow_id": "image-flow"}
+    paths = ["image.png"]
+    if setup == "oversized":
+        (tmp_path / "image.png").write_bytes(b"x" * (1024 * 1024 + 1))
+        config["max_file_size_upload"] = 1
+    elif setup == "symlink_escape":
+        outside = tmp_path.parent / f"outside-{tmp_path.name}.png"
+        outside.write_bytes(b"image")
+        (tmp_path / "image.png").symlink_to(outside)
+    elif setup == "directory":
+        (tmp_path / "image.png").mkdir()
+    elif setup == "bad_extension":
+        (tmp_path / "image.txt").write_bytes(b"image")
+        paths = ["image.txt"]
+    elif setup == "count":
+        (tmp_path / "image.png").write_bytes(b"image")
+        (tmp_path / "second.png").write_bytes(b"image")
+        paths = ["image.png", "second.png"]
+        config["once_max_file_count"] = 1
+    respx.get(BASE + "/api/v1/config").mock(return_value=httpx.Response(200, json=config))
+    upload = respx.post(BASE + "/api/v1/agents/upload/business-flow").mock(
+        return_value=httpx.Response(
+            201, json={"flow_id": "business-flow", "file_path": "remote/image.png"}
+        )
+    )
+    rest = rest_client()
+    plugin = MediaUnderstandingPlugin(rest)
+    try:
+        result = await plugin.image(context(tmp_path), call("image_understanding", paths=paths))
+    finally:
+        await rest.aclose()
+    assert not result.success
+    assert result.result["failed_stage"] == "validation"
+    assert result.result["uploaded_files"] == []
+    assert match in result.error
+    assert upload.call_count == 0
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_document_validation_precheck_is_structured_with_zero_uploads(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "good.pdf").write_bytes(b"pdf")
+    (tmp_path / "empty.pdf").write_bytes(b"")
+    respx.get(BASE + "/api/v1/config").mock(
+        return_value=httpx.Response(
+            200, json={"doc_unstructured_flow_id": "document-flow", "doc_exts": ["pdf"]}
+        )
+    )
+    upload = respx.post(BASE + "/api/v1/agents/upload/business-flow").mock(
+        return_value=httpx.Response(
+            201, json={"flow_id": "business-flow", "file_path": "remote/good.pdf"}
+        )
+    )
+    rest = rest_client()
+    plugin = MediaUnderstandingPlugin(rest)
+    try:
+        result = await plugin.document(
+            context(tmp_path),
+            call("document_unstructured", paths=["good.pdf", "empty.pdf"]),
+        )
+    finally:
+        await rest.aclose()
+    assert not result.success
+    assert result.result["failed_stage"] == "validation"
+    assert result.result["uploaded_files"] == []
+    assert "must not be empty" in result.error
+    assert upload.call_count == 0
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_document_validation_rejects_unsupported_extension_before_upload(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "report.xyz").write_bytes(b"data")
+    respx.get(BASE + "/api/v1/config").mock(
+        return_value=httpx.Response(
+            200, json={"doc_unstructured_flow_id": "document-flow", "doc_exts": ["pdf"]}
+        )
+    )
+    upload = respx.post(BASE + "/api/v1/agents/upload/business-flow").mock(
+        return_value=httpx.Response(
+            201, json={"flow_id": "business-flow", "file_path": "remote/report.xyz"}
+        )
+    )
+    rest = rest_client()
+    plugin = MediaUnderstandingPlugin(rest)
+    try:
+        result = await plugin.document(
+            context(tmp_path), call("document_unstructured", path="report.xyz")
+        )
+    finally:
+        await rest.aclose()
+    assert not result.success
+    assert result.result["failed_stage"] == "validation"
+    assert "not enabled" in result.error
+    assert upload.call_count == 0
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_media_upload_stage_failure_keeps_partial_receipt(tmp_path: Path) -> None:
+    # Validation passes for both files; the second upload fails at the server.
+    # The receipt of the first uploaded file must be preserved (upload stage).
+    (tmp_path / "first.png").write_bytes(b"image")
+    (tmp_path / "second.png").write_bytes(b"image")
+    respx.get(BASE + "/api/v1/config").mock(
+        return_value=httpx.Response(200, json={"image_flow_id": "image-flow"})
+    )
+    responses = [
+        httpx.Response(201, json={"flow_id": "business-flow", "file_path": "remote/first.png"}),
+        httpx.Response(500, json={"detail": "upload failed"}),
+    ]
+    respx.post(BASE + "/api/v1/agents/upload/business-flow").mock(side_effect=responses)
+    rest = rest_client()
+    plugin = MediaUnderstandingPlugin(rest)
+    try:
+        result = await plugin.image(
+            context(tmp_path),
+            call("image_understanding", paths=["first.png", "second.png"]),
+        )
+    finally:
+        await rest.aclose()
+    assert not result.success
+    assert result.result["failed_stage"] == "upload"
+    assert result.result["uploaded_files"][0]["remote_path"] == "remote/first.png"
+    assert len(result.result["uploaded_files"]) == 1
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_screenshot_understanding_adds_coordinate_prompt_and_text_output(
     tmp_path: Path,
 ) -> None:

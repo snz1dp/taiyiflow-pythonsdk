@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 修复（Phase 19.2：媒体理解 validation 阶段结构化收口，2026-12-02）
+
+- **媒体工具前置错误统一纳入 `failed_stage="validation"` 结构化失败**（对齐 Java `cee51a3` D-MEDIA-VALIDATION）：`/config` 拉取失败（平台不可达）、路径解析失败、扩展名不支持、业务 Flow 缺失此前落入无载荷的裸 `ToolResult.fail`，现与 upload/understanding 阶段一致携带 `failed_stage` 与 `uploaded_files` 回执；`document_unstructured` 同步收口。**上传前批量本地预检**（非普通文件/空文件/超限/超数量）提前到任何上传动作之前：任一文件非法则整批失败且零上传（原逐文件校验，第 2 个文件非法时第 1 个已上传）。行为收紧仅限失败路径的结构与上传时机，成功路径不变。
+- 新增包根导出 `validate_files(files, limits=None, allowed_extensions=None)`（对齐 Java `FileClient.validateFiles` 批量预检）；`FileClient.upload_many` 改为先整批预检再上传。失败载荷口径见[插件与工具](docs/plugins.md#媒体理解)。
+
 ### 变更（破坏性收紧，Phase 19.1：git 配置注入守卫矩阵扩充，2026-12-02）
 
 - **AUTO 高危守卫的 `git -c`/`--config-env` 注入键矩阵扩充**（对齐 Electron `ff1c50e2` / Java `a80fcd2`，三层拦截）：① 固定键由 5 个扩至 17 个精确匹配（新增 `core.askpass/gitProxy/hooksPath/alternateRefsCommand`、`sequence.editor`、`interactive.diffFilter`、`gpg.program`、`gpg.ssh.program`、`sendemail.sendmailcmd`、`uploadpack.packObjectsHook`、`instaweb.httpd`、`man.cmd`）；② 整段前缀拦截 `alias.`/`credential.`/`pager.`（原仅 `alias.` 前缀 + `credential.helper` 单键，`credential.<url>.helper`、`pager.<cmd>` 等此前放行）；③ 子键族由 `filter.*.clean/smudge/process` 1 族扩至 8 族（新增 `diff.*.textconv/command`、`difftool.*.cmd`、`mergetool.*.cmd/path`、`browser.*.cmd/path`、`man.*.cmd/path`、`merge.*.driver`、`tar.*.command`）。固定键改精确匹配（原前缀匹配），`core.pageroff` 等良性近似键不再误拦。④ `--config-env` 命中注入键**直接拒绝**：其值是环境变量名而非配置值，真实载荷在 argv 中不可见，`!` 前缀复查无法覆盖（原按 `-c` 同路径处理，无 `!` 前缀时放行）。**迁移**：AUTO 档依赖上述被拦形式的自动化需切换 `CONFIRM` 档（ASK 裁决不受影响）或配置显式 allow 权限规则；良性键（`user.name`、`color.ui`、`--config-env user.name=NAME_ENV` 等）不受影响。守卫口径见[权限策略](docs/hooks.md)与 SECURITY.md。

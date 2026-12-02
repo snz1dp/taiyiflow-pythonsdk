@@ -294,5 +294,11 @@ async def test_upload_preflight_rejects_invalid_files_and_limits(tmp_path: Path)
             await client.upload("flow", "session", oversized, limits=limits)
         with pytest.raises(ValueError, match="count"):
             await client.upload_many("flow", "session", [source, source], limits=limits)
+        # Batch precheck: an invalid second file fails before any upload of
+        # the first valid file (MockTransport would answer 500 if reached).
+        with pytest.raises(ValueError, match="must not be empty"):
+            await client.upload_many("flow", "session", [source, empty], limits=ServiceConfig({}))
+        with pytest.raises(ValueError, match="At least one upload file"):
+            await client.upload_many("flow", "session", [], limits=ServiceConfig({}))
     finally:
         await rest.aclose()

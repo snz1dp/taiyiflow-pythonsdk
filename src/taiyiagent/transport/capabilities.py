@@ -313,11 +313,9 @@ class FileClient:
         limits: ServiceConfig,
         allowed_extensions: Collection[str] | None = None,
     ) -> list[UploadedFile]:
-        if not files:
-            raise ValueError("At least one upload file is required")
-        maximum = limits.once_max_file_count()
-        if maximum is not None and len(files) > maximum:
-            raise ValueError("Upload file count exceeds once_max_file_count")
+        # Batch pre-upload validation: any invalid file fails the whole batch
+        # before a single upload happens (Java cee51a3 D-MEDIA-VALIDATION).
+        await validate_files(files, limits, allowed_extensions)
         return [
             await self.upload(
                 flow_id,
@@ -774,6 +772,26 @@ class McpServerClient:
 
     def _path(self, server_id: str) -> str:
         return f"{self._BASE}/{path_segment(server_id)}"
+
+
+async def validate_files(
+    files: Collection[str | Path],
+    limits: ServiceConfig | None = None,
+    allowed_extensions: Collection[str] | None = None,
+) -> None:
+    """Batch pre-upload validation (Java FileClient.validateFiles, cee51a3).
+
+    Validates every file before any upload starts so an invalid file fails
+    the whole batch with zero uploads.
+    """
+    if not files:
+        raise ValueError("At least one upload file is required")
+    if limits is not None:
+        maximum = limits.once_max_file_count()
+        if maximum is not None and len(files) > maximum:
+            raise ValueError("Upload file count exceeds once_max_file_count")
+    for file in files:
+        await _validate_upload(Path(file), limits, allowed_extensions)
 
 
 async def _validate_upload(
