@@ -532,3 +532,26 @@ def test_begin_resets_snapshot() -> None:
 
     context.begin(ChatRequest(input_value="again", session_id="session-1", run_id="run-2"))
     assert not context.is_snapshot_resumable
+
+
+def test_begin_snapshots_client_mcp_servers_deep_copy() -> None:
+    # Phase 19.3 (Java RunContext.begin parity): the finalized binding is
+    # deep-copied at begin; later request mutation must not leak into the
+    # snapshot, and a new begin without the field resets it to None.
+    binding: dict[str, object] = {"local": [{"name": "echo", "input_schema": {"type": "object"}}]}
+    request = ChatRequest(
+        input_value="hello",
+        session_id="session-1",
+        run_id="run-1",
+        client_mcp_servers=binding,
+    )
+    context = RunContext()
+    context.begin(request)
+    assert context.client_mcp_servers == binding
+    assert context.client_mcp_servers is not binding
+    local = context.client_mcp_servers["local"]  # type: ignore[index]
+    local[0]["name"] = "mutated"  # type: ignore[index]
+    assert binding["local"][0]["name"] == "echo"  # type: ignore[index]
+
+    context.begin(ChatRequest(input_value="again", session_id="session-1", run_id="run-2"))
+    assert context.client_mcp_servers is None

@@ -601,6 +601,10 @@ class RunContext(WireModel):
     last_request: ChatRequest | None = None
     options_snapshot: ChatRequest | None = None
     available_tools: list[Any] | None = None
+    # Finalized client_mcp_servers snapshot (Java RunContext.clientMcpServers
+    # parity, Phase 19.3): attach/resume recovery and retry/repeat templates
+    # replay the binding instead of re-deriving it from current plugins.
+    client_mcp_servers: dict[str, Any] | str | None = None
     client_skill_packages: list[dict[str, Any]] = Field(default_factory=list)
     requested_skill_names: list[str] = Field(default_factory=list)
     skill_diagnostics: list[str] = Field(default_factory=list)
@@ -630,6 +634,7 @@ class RunContext(WireModel):
         self.last_tweaks = dict(request.tweaks or {})
         self.last_input_files = list(request.input_files or [])
         self.request_type = request.request_type
+        self.client_mcp_servers = deepcopy(request.client_mcp_servers)
         self.client_skill_packages = deepcopy(
             request.client_skill_packages if isinstance(request.client_skill_packages, list) else []
         )

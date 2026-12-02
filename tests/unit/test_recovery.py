@@ -15,8 +15,10 @@ from taiyiagent import (
     SessionState,
     StreamEvent,
     TaiyiAgent,
+    ToolDefinition,
     ToolResult,
 )
+from taiyiagent.models import ToolCall
 
 
 def event(name: str, **data: object) -> StreamEvent:
@@ -47,6 +49,25 @@ def patch_stream(
     requests: list[ChatRequest],
 ) -> None:
     async def open_stream(request: ChatRequest) -> AsyncIterator[StreamEvent]:
+        requests.append(request.model_copy(deep=True))
+        return factory(request)
+
+    monkeypatch.setattr(agent, "_open_stream", open_stream)
+
+
+def patch_prepared_stream(
+    monkeypatch: pytest.MonkeyPatch,
+    agent: TaiyiAgent,
+    factory: Callable[[ChatRequest], AsyncIterator[StreamEvent]],
+    requests: list[ChatRequest],
+) -> None:
+    """Capture the finalized first frame: run tool-supply preparation first
+    (the real _open_stream does this before serializing), then intercept."""
+
+    async def open_stream(request: ChatRequest) -> AsyncIterator[StreamEvent]:
+        session = agent.sessions.get(request.session_id) if request.session_id else None
+        if session is not None:
+            await agent._prepare_tool_supply(session, request)
         requests.append(request.model_copy(deep=True))
         return factory(request)
 
@@ -830,4 +851,180 @@ async def test_auto_resume_close_is_done_even_if_checkpoint_still_listed(
     modes = [request.execution_mode for request in requests]
     assert modes == ["start", "resume"]
     assert requests[1].checkpoint_id == "checkpoint-1"
+    await agent.aclose()
+
+
+# ---------------------------------------------------------------------------
+# Recovery first-frame client_mcp_servers replay (Phase 19.3, Java
+# RunContext.clientMcpServers / recoveryRequest parity)
+# ---------------------------------------------------------------------------
+
+
+async def _noop_tool(_context: object, call: ToolCall) -> ToolResult:
+    return ToolResult.ok(call.id, {"ok": True})
+
+
+def _register_echo(agent: TaiyiAgent) -> dict[str, object]:
+    respx.get("https://example.test/api/v1/run/flow-1/metadata").mock(
+        return_value=httpx.Response(200, json={"id": "flow-1", "features": []})
+    )
+    definition = ToolDefinition("echo", "Echo tool", {"type": "object"})
+    agent.register_tool("echo", _noop_tool, definition=definition)
+    return definition.to_json()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_resume_replays_client_mcp_servers_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mock_control()
+    respx.get("https://example.test/api/v1/run/checkpoints/resumable").mock(
+        return_value=httpx.Response(200, json=[checkpoint("ready").model_dump(mode="json")])
+    )
+    agent = make_agent(tmp_path)
+    expected = _register_echo(agent)
+    requests: list[ChatRequest] = []
+
+    def factory(request: ChatRequest) -> AsyncIterator[StreamEvent]:
+        return initial_hold(request) if request.execution_mode == "start" else complete(request)
+
+    patch_prepared_stream(monkeypatch, agent, factory, requests)
+    session = agent.session("session-1")
+    stream = session.chat("hello")
+    await stream.__anext__()
+    assert requests[0].client_mcp_servers == {"local": [expected]}
+    assert session.run_context.client_mcp_servers == {"local": [expected]}
+    await session.pause()
+
+    # resume() directly from PAUSED (an attach close would settle DONE).
+    resumed = await session.resume()
+    assert [item.event async for item in resumed] == ["close"]
+    assert requests[1].execution_mode == "resume"
+    assert requests[1].client_mcp_servers == {"local": [expected]}
+    assert requests[1].available_tools == [expected]
+    await agent.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_recovery_replays_snapshot_not_current_plugins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mock_control()
+    agent = make_agent(tmp_path)
+    expected = _register_echo(agent)
+    requests: list[ChatRequest] = []
+
+    def factory(request: ChatRequest) -> AsyncIterator[StreamEvent]:
+        return initial_hold(request) if request.execution_mode == "start" else complete(request)
+
+    patch_prepared_stream(monkeypatch, agent, factory, requests)
+    session = agent.session("session-1")
+    stream = session.chat("hello")
+    await stream.__anext__()
+    await session.pause()
+    # The snapshot is authoritative: unregistering the plugin after the run
+    # started must not strip the binding from the recovery first frame.
+    agent.plugins.unregister("echo")
+
+    attached = await session.attach()
+    assert [item.event async for item in attached] == ["close"]
+    assert requests[1].client_mcp_servers == {"local": [expected]}
+    assert requests[1].available_tools == [expected]
+    await agent.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_retry_and_repeat_template_carries_client_mcp_servers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = make_agent(tmp_path)
+    expected = _register_echo(agent)
+    requests: list[ChatRequest] = []
+
+    async def initial(request: ChatRequest) -> AsyncIterator[StreamEvent]:
+        yield event("message", run_id="run-1", event_id="event-1")
+        yield event("close")
+
+    def factory(request: ChatRequest) -> AsyncIterator[StreamEvent]:
+        return initial(request) if len(requests) == 1 else complete(request)
+
+    patch_prepared_stream(monkeypatch, agent, factory, requests)
+    session = agent.session("session-1")
+    assert len([item async for item in session.chat("original")]) == 2
+    assert [item.event async for item in await session.retry()] == ["close"]
+    assert requests[1].execution_mode == "start"
+    assert requests[1].client_mcp_servers == {"local": [expected]}
+    # Python deviation from Java startFromTemplate: available_tools is not
+    # replayed from the snapshot on fresh runs; _prepare_tool_supply re-derives
+    # it from current plugins (definition objects here), while the binding
+    # snapshot rides along verbatim.
+    assert requests[1].available_tools == [expected]
+    assert [item.event async for item in await session.repeat()] == ["close"]
+    assert requests[2].client_mcp_servers == {"local": [expected]}
+    assert requests[2].available_tools == [expected]
+    await agent.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_execution_loss_restart_carries_client_mcp_servers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    respx.get("https://example.test/api/v1/run/checkpoints/resumable").mock(
+        return_value=httpx.Response(200, json=[])
+    )
+    respx.get("https://example.test/api/v1/agents/flows/flow-1/sessions/session-1").mock(
+        return_value=httpx.Response(200, json={"run_status": "failed", "executing": False})
+    )
+    agent = make_agent(tmp_path, recovery_policy="auto")
+    expected = _register_echo(agent)
+    requests: list[ChatRequest] = []
+
+    async def initial_eof(request: ChatRequest) -> AsyncIterator[StreamEvent]:
+        yield event("message", run_id="run-1", event_id="event-1")
+
+    async def open_stream(request: ChatRequest) -> AsyncIterator[StreamEvent]:
+        is_first = not requests
+        session = agent.sessions.get(request.session_id) if request.session_id else None
+        if session is not None:
+            await agent._prepare_tool_supply(session, request)
+        requests.append(request.model_copy(deep=True))
+        return initial_eof(request) if is_first else complete(request)
+
+    monkeypatch.setattr(agent, "_open_stream", open_stream)
+    session = agent.session("session-1")
+    assert [item.event async for item in session.chat("hello")] == ["message", "close"]
+    restart = requests[1]
+    assert restart.execution_mode == "start"
+    assert restart.client_mcp_servers == {"local": [expected]}
+    assert restart.available_tools == [expected]
+    await agent.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_recovery_without_local_tools_omits_client_mcp_servers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mock_control()
+    agent = make_agent(tmp_path)
+    requests: list[ChatRequest] = []
+
+    def factory(request: ChatRequest) -> AsyncIterator[StreamEvent]:
+        return initial_hold(request) if request.execution_mode == "start" else complete(request)
+
+    patch_prepared_stream(monkeypatch, agent, factory, requests)
+    session = agent.session("session-1")
+    stream = session.chat("hello")
+    await stream.__anext__()
+    assert requests[0].client_mcp_servers is None
+    await session.pause()
+
+    attached = await session.attach()
+    assert [item.event async for item in attached] == ["close"]
+    assert requests[1].client_mcp_servers is None
+    assert "client_mcp_servers" not in requests[1].to_wire()
     await agent.aclose()

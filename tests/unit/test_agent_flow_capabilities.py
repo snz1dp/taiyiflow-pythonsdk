@@ -85,11 +85,14 @@ async def test_tool_supply_filters_and_recovery_reuses_snapshot(tmp_path: Path) 
         assert request.client_mcp_servers == {"local": expected}
         assert request.available_tools == ["c_local_search", "c_local_write_file"]
         assert session.run_context.available_tools == expected
+        # Phase 19.3: the finalized binding is snapshotted for recovery replay.
+        assert session.run_context.client_mcp_servers == {"local": expected}
 
         agent.plugins.unregister("search")
         recovery = ChatRequest(session_id="session-1", execution_mode="attach")
         await agent._prepare_tool_supply(session, recovery)
         assert recovery.available_tools == expected
+        assert recovery.client_mcp_servers == {"local": expected}
     finally:
         await agent.aclose()
     assert metadata_route.call_count == 1

@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 修复（Phase 19.3：恢复请求回放 client_mcp_servers 快照，2026-12-02）
+
+- **attach/resume/retry/repeat 与执行丢失安全 restart 的首帧回放 `client_mcp_servers` 绑定快照**（对齐 Java `RunContext.clientMcpServers` / `recoveryRequest()`）：`RunContext` 新增 `client_mcp_servers` 深拷贝快照，在 start 路径工具装配完成后捕获；恢复与模板路径回放快照而非按当前插件重新派生——运行中注销插件不再导致恢复首帧丢失工具绑定。无本地工具时字段保持省略（线上 JSON 不变）。后端 resume 实际从落库 origin_message 恢复绑定（恢复首帧同名字段被忽略），本项为协议完整性对齐，不改变平台侧绑定行为；无 API 破坏。恢复首帧字段口径见[执行控制与恢复](docs/execution-control.md)。
+
 ### 修复（Phase 19.2：媒体理解 validation 阶段结构化收口，2026-12-02）
 
 - **媒体工具前置错误统一纳入 `failed_stage="validation"` 结构化失败**（对齐 Java `cee51a3` D-MEDIA-VALIDATION）：`/config` 拉取失败（平台不可达）、路径解析失败、扩展名不支持、业务 Flow 缺失此前落入无载荷的裸 `ToolResult.fail`，现与 upload/understanding 阶段一致携带 `failed_stage` 与 `uploaded_files` 回执；`document_unstructured` 同步收口。**上传前批量本地预检**（非普通文件/空文件/超限/超数量）提前到任何上传动作之前：任一文件非法则整批失败且零上传（原逐文件校验，第 2 个文件非法时第 1 个已上传）。行为收紧仅限失败路径的结构与上传时机，成功路径不变。

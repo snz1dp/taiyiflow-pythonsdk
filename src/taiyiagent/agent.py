@@ -542,6 +542,7 @@ class TaiyiAgent:
         flow_id = await self.resolve_flow_id()
         if request.execution_mode in {"attach", "resume"}:
             request.available_tools = deepcopy(session.run_context.available_tools)
+            request.client_mcp_servers = deepcopy(session.run_context.client_mcp_servers)
             request.client_skill_packages = deepcopy(session.run_context.client_skill_packages)
             request.requested_skill_names = list(session.run_context.requested_skill_names)
             session.run_context.last_request = request.model_copy(deep=True)
@@ -604,6 +605,12 @@ class TaiyiAgent:
                     else f"c_local_{item['name']}"
                     for item in definitions
                 ] + passthrough
+        # Snapshot the finalized binding after the start-path preparation so
+        # attach/resume/retry/repeat replay it verbatim (Java RunContext.begin
+        # parity). The backend resume path restores client_mcp_servers from the
+        # persisted origin_message and ignores the recovery first frame; the
+        # snapshot keeps the SDK wire contract complete regardless.
+        session.run_context.client_mcp_servers = deepcopy(request.client_mcp_servers)
         if self.skill_supplier is not None and request.client_skill_packages is None:
             query = SkillQuery(
                 flow_id=flow_id,

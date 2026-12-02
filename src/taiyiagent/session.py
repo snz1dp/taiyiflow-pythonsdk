@@ -536,6 +536,7 @@ class AgentSession:
             session_id=self.session_id,
             tweaks=dict(self._context.last_tweaks),
             request_type=self._context.request_type,
+            client_mcp_servers=deepcopy(self._context.client_mcp_servers),
             requested_skill_names=list(self._context.requested_skill_names),
             client_skill_packages=deepcopy(self._context.client_skill_packages),
             run_id=str(uuid.uuid4()),
@@ -992,6 +993,7 @@ class AgentSession:
         )
         self._apply_identity(request)
         request.available_tools = deepcopy(self._context.available_tools)
+        request.client_mcp_servers = deepcopy(self._context.client_mcp_servers)
         request.client_skill_packages = deepcopy(self._context.client_skill_packages)
         request.requested_skill_names = list(self._context.requested_skill_names)
         return request

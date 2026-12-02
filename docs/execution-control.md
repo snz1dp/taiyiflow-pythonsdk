@@ -48,6 +48,10 @@ async for event in await session.resume(checkpoint):
 
 没有可恢复 checkpoint 时应明确失败或交由人工处理，不能改成 `chat()` 伪装恢复。
 
+### 恢复首帧的工具绑定快照
+
+`attach()`/`resume()` 的首帧回放会话快照中的 `available_tools`、`client_mcp_servers` 与技能包（深拷贝，对齐 Java `RunContext`/`recoveryRequest()`）：绑定以 run 开始时的装配结果为准，运行中注册或注销插件不改变恢复首帧。`retry()`/`repeat()` 与执行丢失后的安全 restart 同样回放 `client_mcp_servers` 快照；`available_tools` 则按当前插件重新派生（与 Java 模板回放存在既有偏差，工具集可能随插件注册变化）。无本地工具时 `client_mcp_servers` 保持省略。注意：后端 resume 实际从落库的原始请求恢复工具绑定，恢复首帧的同名字段被服务端忽略——SDK 回放是协议完整性对齐，不改变平台侧绑定。
+
 ### attach 到冻结快照不误判完成
 
 attach 时后端会下发 `run_snapshot` 权威态（`run_status` + 最新 checkpoint）。若快照证明 run 冻结在可自动续跑的 ready 检查点（网络冻结场景），attach 流的 `close {run_finished:true}` 只是订阅结束，模型并未继续执行：MANUAL 下会话落 `DISCONNECTED`（可继续 attach 或 `resume(checkpoint)`），AUTO 直接走检查点恢复；`resume()` 或新 start 开始后快照即被消费，恢复执行自身的终态 close 才判 DONE。快照兜底仅限 attach 模式的流：resume 流的终态 close 一律权威判 DONE（即使平台检查点列表消费滞后仍列出同一 ready 检查点），不会反复重连重跑；后续 attach 收到新 `run_snapshot` 会重置消费标志。`run_status=running` 的快照不触发该分支。协议细节见[传输协议参考](protocol.md#attach-快照恢复语义run_snapshot)。
