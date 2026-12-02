@@ -35,6 +35,7 @@ sequenceDiagram
 - 挂起任务冻结与收养（对齐 Java `bc2baa8` TS-D）：默认任务路由的会话进入 SUSPENDED/PAUSED 时任务保持 RUNNING 等待唤醒，冻结期不回报终态、零平台进度；`WorkerHook.on_task_waiting(task_id, waiting_call_ids)` 本地单次通知（防重，观察者异常隔离）。重启对账对 running 的 agent-session 任务只读探查 `tool-calls/waiting`，命中则被动收养（`AgentSession.attach_waiting`，零重放零回报），探查失败 fail-closed 留待下轮；收养会话被平台 resume 驱动到终态后单次回报（`complete_adopted`，绝不重执行）。冻结任务的 cancel 仍发起远端取消；`interrupt()` 对冻结态为 no-op，保持服务端冻结。
 - stop() 本地脱离（对齐 Java `568225e` TS-7）：`DigitalWorker.aclose()` 先 `detach_all()` 本地脱离在途任务（不回报终态，平台任务保持 RUNNING，由平台恢复机制接管），再有界 drain；冻结任务不自行结束，用户取消仍走 task.cancel 通道。`TaskControl.detach()` 默认回退 cancel，自定义 handler 可覆写。
 - 连接 ready 后先补传 Outbox 与死信对账，再执行单飞并行恢复轮（每会话独立任务，单会话失败计入 pending 不中断整轮，MANUAL 策略下同样生效），最后上线接任务。恢复受 checkpoint 租约保护，见 [执行控制与恢复](execution-control.md)。
+- 显式暂停跨重连保持：`pause()` 后协同连接就绪（首连晚到或断线重连）不会恢复接单，状态保持 `paused`，仅显式 `resume()` 解除；暂停期间在途任务完成也不翻转状态，Outbox 补传与断连恢复轮照常执行（对账不是接新任务）。
 - 重连只自动执行平台明确 pending 且未取消的任务；其他状态只对账，不重放。
 - 终态回报失败进入不确定状态，不通过重跑任务修复。
 - 授权拒绝（对话 `license_expired`、协同 `license_terminal_limit`、REST 403）不触发重连、重试或恢复 start，见 [执行控制与恢复](execution-control.md#license-授权硬限制)。

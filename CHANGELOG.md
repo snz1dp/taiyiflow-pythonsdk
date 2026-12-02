@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 修复（Phase 22：Worker 显式暂停不再被协同重连覆盖，2026-12-02）
+
+- **`DigitalWorker.pause()` 后协同连接就绪（首连晚到或断线重连）不再意外恢复接单**（14.1 遗留缺陷收口，Q24=A）：`WorkerRuntime` 增显式暂停标志，`online()` 遇暂停保持 `PAUSED` 不接单，仅显式 `resume()` 解除；重连后的 Outbox 补传、死信对账与断连会话恢复轮照常执行（对账不是接新任务）。新增只读属性 `WorkerRuntime.paused` 与 `WorkerRuntime.resume()` 方法（`DigitalWorker` 公开 API 不变，`health_status()` 字段不变）。修复只会更严不会更宽：此前暂停被重连解除属缺陷行为。Java `WorkerRuntime.online()` 存在同源缺陷（且其任务完成回调在暂停期间也会翻转状态），Python 先行修复，跨 SDK 提案待提交。语义见[数字员工](docs/digital-worker.md)。
+
 ### 新增（Phase 21：后端挂起调用展示字段与主体口径对齐，2026-12-02）
 
 - **`WaitingToolCall` 展示字段补齐**（21.1，后端 `839f34b7ed`）：waiting 列表与详情模型增 `session_title`（会话无标题为 `None`）、`requester_user_id`、`requester_name`（服务端回退用户名→userid，用户不存在为 `None`）、`requester_kind`（主体类型：人账号 `desktop`，服务账号 `agentbot`）四个可空字段。`requester_kind` 保持字符串前向兼容（后端 `68944120f6` 已把 `virtual_person` 改名 `agentbot`，未来新增 kind 无需模型改动）。纯增量字段，旧载荷解析与既有调用不受影响。已办审批列表（`/agents/client/tool-calls/resolved`）按 Q23=B 口径不纳入客户端面。

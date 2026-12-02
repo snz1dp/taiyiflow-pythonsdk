@@ -763,3 +763,104 @@ async def test_drain_timeout_never_cancels_platform_tasks(tmp_path: Path) -> Non
         "connection-closed",
         "resources-released",
     ]
+
+
+@pytest.mark.asyncio
+async def test_explicit_pause_survives_reconnect_ready(tmp_path: Path) -> None:
+    # Phase 22 (Q24=A): connection-ready after an explicit user pause must not
+    # silently resume accepting tasks; only resume() clears the pause.
+    collaboration = FakeCollaboration()
+    handler = Handler({"ok": True})
+    handler.release.set()
+    worker = DigitalWorker(
+        base_url="https://example.test",
+        auth=WorkerAuth.api_key("secret"),
+        workspace=tmp_path / "workspace",
+        identity=WorkerIdentity("worker-1", "Worker"),
+        identity_validator=IdentityValidator(),
+        task_handler=handler,
+        task_reporter=Reporter(),
+        collaboration=collaboration,  # type: ignore[arg-type]
+    )
+    await worker.start()
+    assert worker.state is WorkerState.ONLINE
+
+    await worker.pause()
+    assert worker.state is WorkerState.PAUSED
+    assert worker._runtime.paused is True  # noqa: SLF001
+
+    # Reconnect ready fires again: reconciliation runs but the pause holds.
+    await collaboration.ready_handler({})
+    assert worker.state is WorkerState.PAUSED
+    assert await collaboration.dispatch(task("paused-task")) is False
+    assert handler.calls == 0
+
+    await worker.resume()
+    assert worker.state is WorkerState.ONLINE
+    assert worker._runtime.paused is False  # noqa: SLF001
+    assert await collaboration.dispatch(task("resumed-task")) is True
+    await asyncio.wait_for(handler.started.wait(), 1)
+    await worker.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pause_holds_when_inflight_task_completes(tmp_path: Path) -> None:
+    # Phase 22: an in-flight task finishing during a pause must not flip the
+    # worker back to ONLINE (the _complete callback keeps PAUSED), and a
+    # reconnect ready afterwards still must not resume accepting.
+    trace = Trace()
+    worker, collaboration, handler = await _worker_with_inflight_task(tmp_path, trace)
+    await worker.pause()
+    assert worker.state is WorkerState.PAUSED
+
+    handler.release.set()
+    for _ in range(100):
+        if worker.task_state(task()) is TaskExecutionState.SUCCESS:
+            break
+        await asyncio.sleep(0)
+    assert worker.task_state(task()) is TaskExecutionState.SUCCESS
+    assert worker.state is WorkerState.PAUSED
+
+    await collaboration.ready_handler({})
+    assert worker.state is WorkerState.PAUSED
+    assert await collaboration.dispatch(task("late-task")) is False
+    await worker.aclose()
+
+
+@pytest.mark.asyncio
+async def test_runtime_pause_flag_guards_online_and_resume() -> None:
+    from taiyiagent.worker.worker import WorkerRuntime
+
+    runtime = WorkerRuntime(1)
+    assert runtime.paused is False
+    runtime.online()
+    assert runtime.state is WorkerState.ONLINE
+
+    runtime.pause()
+    assert runtime.paused is True
+    assert runtime.state is WorkerState.PAUSED
+    # online() is a no-op while explicitly paused (reconnect parity).
+    runtime.online()
+    assert runtime.state is WorkerState.PAUSED
+    assert runtime.submit(_noop_operation) is None
+
+    runtime.resume()
+    assert runtime.paused is False
+    assert runtime.state is WorkerState.ONLINE
+    runner = runtime.submit(_noop_operation)
+    assert runner is not None
+    await runner
+
+    # drain() pauses; a late online() must not reopen acceptance either.
+    assert await runtime.drain(1) is True
+    assert runtime.paused is True
+    runtime.online()
+    assert runtime.state is WorkerState.PAUSED
+    await runtime.aclose()
+    # Terminated runtime ignores resume/online alike.
+    runtime.resume()
+    assert runtime.state is WorkerState.OFFLINE
+
+
+async def _noop_operation() -> None:
+    return None

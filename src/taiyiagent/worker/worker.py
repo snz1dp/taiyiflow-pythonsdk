@@ -123,6 +123,7 @@ class WorkerRuntime:
         self._queue_capacity = queue_capacity
         self._semaphore = asyncio.Semaphore(concurrency)
         self._accepting = False
+        self._paused = False
         self._terminated = False
         self._tasks: set[asyncio.Task[None]] = set()
         self._state = WorkerState.OFFLINE
@@ -137,8 +138,16 @@ class WorkerRuntime:
     def active_tasks(self) -> int:
         return len(self._tasks)
 
+    @property
+    def paused(self) -> bool:
+        """Explicit user pause; only resume() clears it (Phase 22, Q24=A)."""
+        return self._paused
+
     def online(self) -> None:
-        if not self._terminated:
+        # An explicit pause survives reconnects: connection-ready must not
+        # silently resume accepting tasks (Phase 22; Java same-source defect
+        # fixed in 1d9262a per proposal c136cf1, D1/D2=A).
+        if not self._terminated and not self._paused:
             self._accepting = True
             self._offline.clear()
             self._state = WorkerState.BUSY if self._tasks else WorkerState.ONLINE
@@ -146,7 +155,13 @@ class WorkerRuntime:
     def pause(self) -> None:
         if not self._terminated:
             self._accepting = False
+            self._paused = True
             self._state = WorkerState.PAUSED
+
+    def resume(self) -> None:
+        if not self._terminated:
+            self._paused = False
+            self.online()
 
     def submit(
         self,
@@ -453,7 +468,7 @@ class DigitalWorker:
 
     async def resume(self) -> None:
         await self._executor.resume_all()
-        self._runtime.online()
+        self._runtime.resume()
 
     async def drain(self, timeout: float) -> bool:  # noqa: ASYNC109
         return await self._runtime.drain(timeout)
