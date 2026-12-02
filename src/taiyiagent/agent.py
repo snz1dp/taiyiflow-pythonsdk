@@ -153,6 +153,7 @@ class TaiyiAgent:
         identity_path: str | Path | None = None,
         client_type: Literal["web", "device", "cli", "desktop"] = "device",
         request_defaults: RequestDefaults | None = None,
+        flow_adapter: Callable[[ChatRequest], ChatRequest | None] | None = None,
         instruction_directories: Sequence[str | Path] = (),
         http_client: httpx.AsyncClient | None = None,
         on_unauthorized: Callable[[], Awaitable[None]] | None = None,
@@ -212,6 +213,12 @@ class TaiyiAgent:
         self.client_type = client_type
         self.max_session_concurrency = max_session_concurrency
         self.request_defaults = request_defaults or RequestDefaults()
+        # Java FlowAdapter.customize parity (Phase 19.4): a synchronous in-place
+        # customizer applied to every new-start request (chat / retry / repeat /
+        # safe restart) after request_defaults and before identity/execution-mode
+        # assignment. Returning a ChatRequest replaces the request; returning
+        # None keeps the (possibly mutated) original. attach/resume never invoke it.
+        self.flow_adapter = flow_adapter
         self.instruction_directories = tuple(Path(item) for item in instruction_directories)
         self._credential_headers = dict(credential_headers or {})
         self._access_token = access_token or (lambda: api_key or "")

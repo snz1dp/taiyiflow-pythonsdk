@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 新增（Phase 19.4：flow_adapter 请求定制钩子，2026-12-02）
+
+- **`TaiyiAgent(flow_adapter=...)` 可选同步回调**（对齐 Java `FlowAdapter.customize`）：`Callable[[ChatRequest], ChatRequest | None]`，在每次新执行请求（`chat()`/`retry()`/`repeat()`/执行丢失安全 restart）出站前调用，时序与 Java 一致——`request_defaults` 之后、客户端身份与 `execution_mode` 装配之前；`attach()`/`resume()` 恢复请求不经过定制。返回 `None` 保留就地修改，返回 `ChatRequest` 替换请求（`session_id` 重新固定为当前会话），其他返回类型抛 `ConfigurationError`；回调异常向调用方传播、请求不发出。新增可选参数，无 API 破坏。用法见[Agent 与会话](docs/agent-and-session.md#flow_adapter-请求定制)。
+
 ### 修复（Phase 19.3：恢复请求回放 client_mcp_servers 快照，2026-12-02）
 
 - **attach/resume/retry/repeat 与执行丢失安全 restart 的首帧回放 `client_mcp_servers` 绑定快照**（对齐 Java `RunContext.clientMcpServers` / `recoveryRequest()`）：`RunContext` 新增 `client_mcp_servers` 深拷贝快照，在 start 路径工具装配完成后捕获；恢复与模板路径回放快照而非按当前插件重新派生——运行中注销插件不再导致恢复首帧丢失工具绑定。无本地工具时字段保持省略（线上 JSON 不变）。后端 resume 实际从落库 origin_message 恢复绑定（恢复首帧同名字段被忽略），本项为协议完整性对齐，不改变平台侧绑定行为；无 API 破坏。恢复首帧字段口径见[执行控制与恢复](docs/execution-control.md)。

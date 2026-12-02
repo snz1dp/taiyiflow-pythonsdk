@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from .errors import (
     ApiError,
+    ConfigurationError,
     LicenseError,
     LicenseExpiredError,
     ProtocolError,
@@ -272,6 +273,7 @@ class AgentSession:
             request.input_files = input_files
         request.session_id = self._session_id
         self._agent.request_defaults.apply_to(request)
+        request = self._apply_flow_adapter(request)
         request.relation_sessions = normalize_relation_sessions(request.relation_sessions)
         self._apply_identity(request)
         request.execution_mode = "start"
@@ -548,6 +550,7 @@ class AgentSession:
         if self._context.options_snapshot is not None:
             request.copy_options_from(self._context.options_snapshot)
         self._agent.request_defaults.apply_to(request)
+        request = self._apply_flow_adapter(request)
         self._apply_identity(request)
         return request
 
@@ -647,6 +650,24 @@ class AgentSession:
             raise SessionClosedError("Session has been closed")
         if self._state not in allowed:
             raise SessionConflictError(f"Session cannot start a new run: {self._state.value}")
+
+    def _apply_flow_adapter(self, request: ChatRequest) -> ChatRequest:
+        # Java AgentSessionImpl: requestDefaults.applyTo -> flowAdapter.customize
+        # -> applyClientIdentity -> setExecutionMode("start"). Only new-start
+        # paths (chat / retry / repeat / safe restart) invoke the adapter;
+        # attach/resume recovery requests never do. A returned ChatRequest
+        # replaces the request (session identity is re-pinned); None keeps the
+        # possibly-mutated original. Adapter exceptions propagate to the caller.
+        adapter = self._agent.flow_adapter
+        if adapter is None:
+            return request
+        customized = adapter(request)
+        if customized is None:
+            return request
+        if not isinstance(customized, ChatRequest):
+            raise ConfigurationError("flow_adapter must return a ChatRequest or None")
+        customized.session_id = self._session_id
+        return customized
 
     def _apply_identity(self, request: ChatRequest) -> None:
         request.client_id = self._agent.client_id

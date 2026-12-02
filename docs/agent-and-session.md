@@ -94,6 +94,7 @@ AUTO 读取服务端 `stream_protocol`。WebSocket 建连失败可以回退 SSE�
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
 | `request_defaults` | `RequestDefaults()` | Agent 级首帧请求默认值，只填充请求中为空的字段 |
+| `flow_adapter` | `None`（关闭） | 新执行请求定制回调，在默认值之后、身份装配之前调用（见下） |
 | `instruction_directories` | 空（关闭） | 显式目录列表，启用后从目录加载项目指令文件 |
 
 `RequestDefaults` 覆盖 `request_type`、`input_type`/`output_type`（默认 `chat`）、`model`、`reasoning`、`internet_search`、`knowledge_scopes`/`knowledge_docs`、`auto_loop_enabled`（默认 `False`）、`auto_loop_max_rounds`、`image_generation`、`group_id`、`relation_sessions`、`agent_app_id`/`agent_app_owner_id`、`client_context_dir`、`long_term_memory_enabled`、`cross_session_memory_enabled`：
@@ -120,6 +121,27 @@ agent = TaiyiAgent(
 - `relation_sessions` 在配置层校验：空白条目或去重后超过 5 个直接报错；会话层再做去空白、按序去重并截断到 5 个。
 - `retry()`、`repeat()` 与执行丢失后的安全 restart 复用首轮请求的选项快照，默认值变化不会导致重发漂移；`attach()`/`resume()` 不重发请求选项。
 - `auto_loop_enabled=True` 且未显式指定 `auto_loop_max_rounds` 时，首帧装配回落服务端 `/api/v1/config` 的 `agent_auto_loop_max_rounds`（`0` 有效）；配置不可用时保持未指定，不阻断对话。显式值始终优先。
+
+### flow_adapter 请求定制
+
+`flow_adapter` 是可选的同步回调 `Callable[[ChatRequest], ChatRequest | None]`（对齐 Java `FlowAdapter.customize`），在每次**新执行**请求出站前调用：`chat()`、`retry()`、`repeat()` 与执行丢失后的安全 restart。`attach()`/`resume()` 恢复请求不经过定制。
+
+```python
+from taiyiagent import ChatRequest, TaiyiAgent
+
+
+def adapter(request: ChatRequest) -> None:
+    # 就地修改：默认值已应用，定制值优先于 request_defaults
+    request.group_id = "my-group"
+
+
+agent = TaiyiAgent(..., flow_adapter=adapter)
+```
+
+- 调用时序与 Java 一致：`request_defaults` 应用之后、客户端身份与 `execution_mode="start"` 装配之前；回调内看到的 `execution_mode` 尚未赋值。
+- 返回 `None`（或无返回值）保留原请求（就地修改生效）；返回 `ChatRequest` 则替换请求，`session_id` 会被重新固定为当前会话；返回其他类型抛 `ConfigurationError`。
+- 回调异常直接向调用方传播，请求不会发出；回调应保持轻量同步，不做阻塞 IO。
+- 与权限/Hook 链无关：定制只改首帧请求字段，不改变工具权限、审批与回报链。
 
 `instruction_directories` 默认关闭，不扫描用户主目录。启用后按目录加载 `CLAUDE.md`、`AGENTS.md`、`.github/copilot-instructions.md` 及对应 `.local.md` 变体，以 `client_instructions` 随首帧发送。项目文件优先级 20 排在 local 变体（优先级 25）之前，同级按目录与文件发现顺序排列：
 

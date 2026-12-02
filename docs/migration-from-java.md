@@ -33,6 +33,7 @@
 | `await()` | `await session.wait(timeout=None)` | `await` 是 Python 关键字，方法名改为 `wait` |
 | `shutdown()` | `await agent.aclose()` / `async with` | 幂等释放会话、插件、MCP 与传输资源 |
 | `worker.start()` / `stop()` | `await worker.start()` / `aclose()` | 明确生命周期与资源所有权 |
+| `flowAdapter(FlowAdapter)` | `TaiyiAgent(flow_adapter=...)` | 同步回调 `Callable[[ChatRequest], ChatRequest | None]`；新执行（chat/retry/repeat/安全 restart）出站前定制，attach/resume 不经过；返回 `None` 保留就地修改，返回 `ChatRequest` 替换请求 |
 
 线上 JSON 字段与协议字符串保持原样（`input_value`、`session_id`、`run_id` 等）；只有 Python 属性名是 `snake_case`。
 

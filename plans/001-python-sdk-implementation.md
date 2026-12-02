@@ -148,6 +148,7 @@ async def main() -> None:
 | `await()` | `wait(timeout=None)` | 避免 Python 关键字冲突 |
 | `shutdown()` | `aclose()` / `async with` | 幂等释放会话、插件、MCP 与传输资源 |
 | `worker.start()/stop()` | `start()/aclose()` | 明确生命周期与资源所有权 |
+| `flowAdapter(FlowAdapter)` | `TaiyiAgent(flow_adapter=...)` | 19.4 补登（2026-12-02）：同步回调定制新执行首帧，attach/resume 不经过 |
 
 ### 3.3 模型与异常
 
@@ -877,7 +878,7 @@ class WorkerHook:
 
 ### Phase 19 — 三端 2026-12-02 增量对齐（2026-12-02 登记，实施中）
 
-- 状态：**实施中**——19.1（1092 passed）、19.2（1102 passed）与 19.3（1108 passed）已于 2026-12-02 完成离线实施与本地验证（Ruff/Mypy 全绿）；19.4 待实施；Q22/Q23 已定案 B/B（第 14 节）。依据：2026-12-02 Phase 18 提交（`d4c1589`）后对三仓最新提交的离线读码盘点——Java `cee51a3`/`568225e`/`d83c3f8`、Electron `ff1c50e2`（2026-12-02 14:01）、后端 `f1ad807588`/`1357b4b074`/`431014d673`/`4671696f6d`/`892e4e52d9` 等。发现 4 项真实代码差距（19.1–19.4）与 2 项后端新能力决策点（Q22/Q23，第 14 节）。
+- 状态：**✅ 离线完成（2026-12-02）**——19.1（1092 passed）、19.2（1102 passed）、19.3（1108 passed）与 19.4（1116 passed）均已完成离线实施与本地验证（Ruff/Mypy 全绿）；Q22/Q23 已定案 B/B（第 14 节）。依据：2026-12-02 Phase 18 提交（`d4c1589`）后对三仓最新提交的离线读码盘点——Java `cee51a3`/`568225e`/`d83c3f8`、Electron `ff1c50e2`（2026-12-02 14:01）、后端 `f1ad807588`/`1357b4b074`/`431014d673`/`4671696f6d`/`892e4e52d9` 等。发现 4 项真实代码差距（19.1–19.4）与 2 项后端新能力决策点（Q22/Q23，第 14 节）。
 - 已核对无需改动的项（本轮盘点结论，防止重复排查）：`package_file` 上传字段名（capabilities.py + 契约测试已对齐 Java `cee51a3` D-SKILL-UPLOAD 半边）；guardLoaderEnv（18.2 已移植，含 opaque 分支接线，与 Electron `ff1c50e2` 接线语义一致）；eval/env -S 嵌套递归预算（`MAX_DYNAMIC_NESTING=4` 两侧一致）；find `-exec/-execdir/-ok/-okdir/-delete` DENY 矩阵；D-AI2-CONSUMED（Java `1db654b` 已按 Python 语义修复）；`license_terminal_limit` 停止重连（Python 有、Java 协同插件无 connection.error 处理，Python 为超集）；Worker stop() detach/收养终态回报（17.7 已复刻 Java `568225e`）；后端 memory_compression、`is_target_dispatchable` 等修复均为服务端内部语义，SDK 无涉。
 - 实施顺序：19.1 → 19.2 → 19.3 → 19.4（安全绕过面优先）；每批独立验收，口径同 Phase 18（受影响测试 + 全量门禁 + 文档/CHANGELOG 同步）。
 
@@ -910,8 +911,9 @@ class WorkerHook:
 - 目标：`RunContext` 增 `client_mcp_servers` 快照（深拷贝语义对齐 Java），`_recovery_request` 三路径回填；补恢复首帧字段对照测试；在 7.2 #4 登记 attach 路径真实行为核实项（后端掩盖范围联调确认）。
 - 验收：恢复请求 fixture 对照（attach/resume/retry/repeat 首帧含 client_mcp_servers）+ 既有恢复/Outbox 回归。
 
-#### 19.4 FlowAdapter 请求定制钩子（P2，待实施，API 决策随批确认）
+#### 19.4 FlowAdapter 请求定制钩子（P2，✅ 2026-12-02 离线完成）
 
+- **实施记录（2026-12-02）**：① **签名定案**：`TaiyiAgent(flow_adapter=...)` 可选同步回调 `Callable[[ChatRequest], ChatRequest | None]`（Java `FlowAdapter.customize` 为 void 就地修改；Python 扩展允许返回 `ChatRequest` 替换请求，返回 `None`/无返回值保留就地修改；不引入 async 形式与抽象层）。② 调用点两处覆盖四路径：`session.chat()`（chat）与 `session._template_request()`（retry/repeat/执行丢失安全 restart 共用模板）；时序对齐 Java `AgentSessionImpl`——`request_defaults.apply_to` 之后、`_apply_identity` 与 `execution_mode="start"` 装配之前（回调内 `execution_mode` 尚未赋值）。attach/resume 恢复请求（`_recovery_request`）不经过定制。③ 返回替换对象时 `session_id` 重新固定为当前会话（防跨会话串写）；返回非 `ChatRequest`/`None` 类型抛 `ConfigurationError`；回调异常向调用方传播、请求不发出（会话保持原状态）。④ 测试 +8（`tests/unit/test_flow_adapter.py`）：chat 就地修改且优先于 defaults、message_id 透传（Java R4 同源场景）、retry/repeat 快照重建后逐次定制、返回替换对象 session 重固定、非法返回类型报错、回调异常不启动、执行丢失 restart 定制、attach/resume 双路径不调用、无 adapter 行为不变。门禁：`pytest -m 'not integration and not slow'` **1116 passed**（1108 + 8）、Ruff check/format、Mypy strict 全绿。⑤ 文档同步：docs/agent-and-session.md（参数表 + flow_adapter 小节）、docs/migration-from-java.md 命名映射、3.2 映射表补登 `flowAdapter → flow_adapter`、CHANGELOG「新增」。无 API 破坏（新增可选参数）。
 - 原状：Java 公共 API `flowAdapter(FlowAdapter)` 函数式接口在 chat/retry/repeat 发送前定制 `ChatRequest`（其 R4 验收用它测 message_id 透传）；Python `chat()` 可传完整 `ChatRequest`，但 retry/repeat 从快照重建请求后**无任何定制钩子**。3.2 命名映射表未列此项，属未登记的 API 面差距。
 - 目标：最小实现——`TaiyiAgent` 构造参数增可选 `flow_adapter` 回调（`Callable[[ChatRequest], ChatRequest | None]` 或等价 async 形式，签名实施时定案），在 chat/retry/repeat 出站前统一调用；3.2 映射表补登 `flowAdapter → flow_adapter`。不引入新抽象层。
 - 验收：三路径定制生效用例（含 retry/repeat 快照重建后定制、返回 None/原对象语义）+ 既有 chat/retry/repeat 回归；docs 与 README API 面同步。
@@ -937,7 +939,7 @@ class WorkerHook:
 | M9 可扩展 | 16 | Windows 实验性标注、Notebook、同步用法说明、版本策略、OTel |
 | M10 挂起对齐 | 17 | SUSPEND 生产者、检查点终态三态、回填/查询/投票客户端、waiting 对账、Worker/文档收尾 |
 | M11 工具契约补齐 | 18 | read_file 编码/按行读取、shell_exec 结构化参数（含 guardLoaderEnv 移植）、SKILL 标识面、write_file mode 与 file_edit 重试提示（✅ 2026-12-02 离线完成，Q17–Q21 已定案 A/B/A/B/B） |
-| M12 三端增量对齐 | 19 | M2 git 注入矩阵扩充（Electron `ff1c50e2`/Java `a80fcd2`，✅ 19.1 完成）、媒体 validation 收口（Java `cee51a3`，✅ 19.2 完成）、恢复请求 client_mcp_servers 回填（✅ 19.3 完成）、FlowAdapter 定制钩子（19.4 待实施；Q22/Q23 已定案 B/B） |
+| M12 三端增量对齐 | 19 | M2 git 注入矩阵扩充（Electron `ff1c50e2`/Java `a80fcd2`，✅ 19.1 完成）、媒体 validation 收口（Java `cee51a3`，✅ 19.2 完成）、恢复请求 client_mcp_servers 回填（✅ 19.3 完成）、FlowAdapter 定制钩子（✅ 19.4 完成；Q22/Q23 已定案 B/B）——Phase 19 全部离线完成 |
 
 实施顺序默认 M1 → M2 → M3 → M4；M5 在既有离线实现之上按 11.1→11.5→12 增量推进，每批独立验收。M6–M9 对应工程化缺口修复：13.1–13.3 先行，14 可与 13.4/13.5 并行，15、16 依次推进。每个里程碑先交付可验证闭环，再扩展下一层；不在核心会话尚未稳定时并行堆叠 Worker 功能。
 
@@ -1028,7 +1030,7 @@ class WorkerHook:
 - **真实联调与验收**：由使用方按第 7.2 节执行真实环境联调并回填记录表——#1–#14 待执行；#15 部分通过，剩余 17.7 Worker 冻结/收养/detach 路径、17.8 attach→resume 冻结快照闭环、17.9 取消契约闭环与 17.10 detached 对账（归 #9）；另含 Worker 容器接入真实平台后的 drain 与恢复、systemd 实机与 compose 实际启动。
 - **跨 SDK 对齐收尾**：H1/M2 Java 侧已落地（`ee3571a`）并于 2026-12-02 核对语义一致（见 14.3）；D-AI2-CONSUMED 双侧实施完成（Java `1db654b`，见 17.8 补丁记录）；Electron `security.js` 的 M2 守卫补盲已于 2026-12-02 在 Electron 仓完成离线实施与验证（`indirectExecutionMessage` 新增 find `-exec/-execdir/-ok/-okdir/-delete` DENY 矩阵与 git `-c/--config-env` 可执行键注入拦截，并修复既有 eval/env -S 嵌套递归未接线与 `guardDangerousCommand` 误传 preview 为 depth 的缺陷；security-approval 281 用例、agent-runtime+electron 回归 1735 passed、ESLint 全绿，未提交），三端 H1/M2 语义对齐闭环。同日完成 Electron 补盲后的 Python↔Electron 逐项读码复核（守卫实现实际位于 `src-electron/agent-runtime/security.js`），确认 Python 无需改动，两处表面差异（结构化 args 分析、guardLoaderEnv）核实为合理偏差并登记 18.2 接线提醒，核对日期与证据见 14.3「H1/M2 三端核对复核（2026-12-02）」。
 - **待决策/后续项**：14.1 的暂停状态覆盖问题（`_connection_ready→online()` 覆盖 PAUSED）仍待决策；L1 凭证密文 AAD 绑定（涉及格式迁移）登记为后续项。
-- **三端 2026-12-02 增量对齐（Phase 19，实施中）**：Phase 18 提交（`d4c1589`）后对三仓最新提交（Java `cee51a3`/`d83c3f8`、Electron `ff1c50e2`、后端 `f1ad807588` 等）盘点，登记 4 项真实差距——19.1 M2 git 注入矩阵扩充（P1，✅ 2026-12-02 完成：17 固定键 + 三段前缀 + 8 子键族 + `--config-env` fromEnv 直拒，Java 已于 `a80fcd2` 自行跟随 Electron 同语义落地，无需另提提案，三端闭环）、19.2 媒体 validation 阶段结构化收口（P1，✅ 2026-12-02 完成：Java `cee51a3` D-MEDIA-VALIDATION 对齐，前置错误纳入 failed_stage=validation、`validate_files` 批量预检零上传、document() 同步收口，包根导出 `validate_files`）、19.3 恢复请求 client_mcp_servers 回填（P2，✅ 2026-12-02 完成：RunContext 深拷贝快照 + attach/resume/retry/repeat/restart 五路径回放，后端离线核实 resume 从 origin_message 恢复绑定、恢复首帧字段被忽略——本项为协议完整性对齐，真实行为核实项登记 7.2 #4）、19.4 FlowAdapter 定制钩子（P2，retry/repeat 无请求定制面）。第二组后端新能力 Q22（resume 换模）/Q23（通知中心扩展）已于 2026-12-02 定案 B/B（第 14 节）。已核对无需改动项清单见 Phase 19 小节。
+- **三端 2026-12-02 增量对齐（Phase 19，✅ 离线完成）**：Phase 18 提交（`d4c1589`）后对三仓最新提交（Java `cee51a3`/`d83c3f8`、Electron `ff1c50e2`、后端 `f1ad807588` 等）盘点，登记 4 项真实差距——19.1 M2 git 注入矩阵扩充（P1，✅ 2026-12-02 完成：17 固定键 + 三段前缀 + 8 子键族 + `--config-env` fromEnv 直拒，Java 已于 `a80fcd2` 自行跟随 Electron 同语义落地，无需另提提案，三端闭环）、19.2 媒体 validation 阶段结构化收口（P1，✅ 2026-12-02 完成：Java `cee51a3` D-MEDIA-VALIDATION 对齐，前置错误纳入 failed_stage=validation、`validate_files` 批量预检零上传、document() 同步收口，包根导出 `validate_files`）、19.3 恢复请求 client_mcp_servers 回填（P2，✅ 2026-12-02 完成：RunContext 深拷贝快照 + attach/resume/retry/repeat/restart 五路径回放，后端离线核实 resume 从 origin_message 恢复绑定、恢复首帧字段被忽略——本项为协议完整性对齐，真实行为核实项登记 7.2 #4）、19.4 FlowAdapter 定制钩子（P2，✅ 2026-12-02 完成：`TaiyiAgent(flow_adapter=...)` 同步回调 `Callable[[ChatRequest], ChatRequest | None]`，chat/retry/repeat/安全 restart 四路径在 defaults 之后、身份装配之前定制，attach/resume 不经过；返回替换对象 session 重固定，非法返回抛 ConfigurationError；1116 passed）。第二组后端新能力 Q22（resume 换模）/Q23（通知中心扩展）已于 2026-12-02 定案 B/B（第 14 节）。已核对无需改动项清单见 Phase 19 小节。
 - **Electron 工具契约差距（Phase 18，✅ 2026-12-02 离线完成）**：Q17–Q21 已按推荐定案（A/B/A/B/B）——18.1 read_file 编码/按行/二进制识别、18.2 shell_exec 结构化 args/env/stdin/按调用 timeout（含 Q19=A task_delete/task_cleanup 语义分离、gate 结构化分析接线与 guardLoaderEnv 移植）、18.3 SKILL skill_dir>slug>name 三级标识 + overwrite + 友好名 slug 推导 + upload 元数据、18.4 write_file mode 与 file_edit prefetched_read/retry_hint 均完成离线实施与本地验证（全量 1037+6 passed、Ruff/Mypy 全绿）；18.5 MCP SSE 型与管理面不纳入（Q20=B）、18.6 负载节流暂缓（Q21=B），口径已登记 docs/mcp.md。rawCommand 不引入（Q18=B，shell=True 安全底线）。文档同步 docs/plugins.md、docs/skills.md、CHANGELOG。
 - **发布**：0.1.0 发布待用户指令（`scripts/release.sh --upload` 未执行；PyPI 发布需仓库变量 `PUBLISH_TO_PYPI`、`PYPI_API_TOKEN` secret 与 `pypi` environment）；`build.yml` 尚无 tag 触发运行。
 - **CI 状态**：已完成实际运行核对（见 14.2 验证记录）——最新提交 `6929c97` 的 CI 与 docs 工作流均 success；`7e3283c` 一次 CI failure 系 macOS 3.13 单作业 cancelled，非代码缺陷。
