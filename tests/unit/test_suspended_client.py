@@ -138,6 +138,11 @@ async def test_list_waiting_parses_calls_and_paginates() -> None:
                 {
                     "call_id": "call-1",
                     "run_id": "run-1",
+                    "session_id": "session-1",
+                    "session_title": "报销审批会话",
+                    "requester_user_id": "user-r",
+                    "requester_name": "申请人",
+                    "requester_kind": "agentbot",
                     "status": "suspended",
                     "tool_name": "expense_approval",
                     "approval": {"mode": "any"},
@@ -152,6 +157,11 @@ async def test_list_waiting_parses_calls_and_paginates() -> None:
     assert len(calls) == 1
     assert calls[0].call_id == "call-1"
     assert calls[0].tally is None
+    # Phase 21.1: backend 839f34b7ed display fields survive the REST parse.
+    assert calls[0].session_title == "报销审批会话"
+    assert calls[0].requester_user_id == "user-r"
+    assert calls[0].requester_name == "申请人"
+    assert calls[0].requester_kind == "agentbot"
     assert route.calls.last.request.url.params["limit"] == "10"
     assert route.calls.last.request.url.params["offset"] == "20"
 

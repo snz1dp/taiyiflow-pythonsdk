@@ -535,14 +535,27 @@ class WaitingToolCall(WireModel):
     ``result``/``response`` are the provider-declared suspension metadata with
     secrets already stripped by the platform; ``approval`` carries the
     any/all/quorum rule and ``tally`` is ``None`` for any-mode calls.
+
+    Display fields (backend 839f34b7ed, Phase 21.1): ``session_title`` is the
+    owning session's title (``None`` when untitled); ``requester_user_id`` is
+    the user who initiated the call; ``requester_name`` falls back to username
+    then user id server-side (``None`` when the user no longer exists);
+    ``requester_kind`` is the requester principal kind — ``desktop`` for human
+    accounts, ``agentbot`` for service accounts (renamed from ``virtual_person``
+    by backend 68944120f6). Kept as plain ``str | None`` for forward
+    compatibility with future principal kinds.
     """
 
     call_id: str
     status: str
     run_id: str | None = None
     session_id: str | None = None
+    session_title: str | None = None
     flow_id: str | None = None
     tool_name: str | None = None
+    requester_user_id: str | None = None
+    requester_name: str | None = None
+    requester_kind: str | None = None
     correlation_id: str | None = None
     result: Any = None
     response: str | None = None

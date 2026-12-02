@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 新增（Phase 21：后端挂起调用展示字段与主体口径对齐，2026-12-02）
+
+- **`WaitingToolCall` 展示字段补齐**（21.1，后端 `839f34b7ed`）：waiting 列表与详情模型增 `session_title`（会话无标题为 `None`）、`requester_user_id`、`requester_name`（服务端回退用户名→userid，用户不存在为 `None`）、`requester_kind`（主体类型：人账号 `desktop`，服务账号 `agentbot`）四个可空字段。`requester_kind` 保持字符串前向兼容（后端 `68944120f6` 已把 `virtual_person` 改名 `agentbot`，未来新增 kind 无需模型改动）。纯增量字段，旧载荷解析与既有调用不受影响。已办审批列表（`/agents/client/tool-calls/resolved`）按 Q23=B 口径不纳入客户端面。
+- **主体口径核查注记**（21.2，后端 `68944120f6`/`038224f83d`，无代码改动）：`ChatRequest.client_type` 取值与后端一致；协同握手终端映射由后端统一负责（SDK 自报 `device-type=python` 与 Java 同构）；`client_directory.principals()` 透传天然兼容 agentbot 改名与新增部门字段；`task_kinds` 新增 `todo` 仅存在于主体联系名单策略面，协同任务派发枚举不变。口径见[协同与定时任务](docs/collaboration.md)。
+
 ### 新增（Phase 20：Schedule 链路对齐 Java a78c9c8/ce58518 差距审查，2026-12-02）
 
 - **Schedule 创建/更新链路对齐 Electron**（20.1/20.2，S-1~S-6）：`schedule_create`/`schedule_update` 的 `session_mode`/`timeout_seconds`/`mcp_server_ids`/`skill_names` 收敛进 `metadata_payload`（后端顶层静默丢弃这些字段）；`reasoning`/`model` 运行策略快照持久化（缺省取会话 RequestDefaults）；update 先读 saved 合并 metadata 再 PATCH（防整体替换丢字段）；`timeout_seconds` 取整并接受数字字符串，参数类型非法报错不静默清除；existing 会话终态校验；working_directory 以 workspace 兜底；调度类型切换清理互斥参数。

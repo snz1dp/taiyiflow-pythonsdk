@@ -963,6 +963,26 @@ Java 差距审查（`review-taiyiflowJavaSdk-schedule-security-gap.prompt.md`，
 - 门禁：`pytest -m 'not integration and not slow'` **1161 passed**（Phase 19 收口 1116 + 本批 schedule 三件套 45：test_schedule_tools 16 / test_schedule_execution 15 / test_schedule_recovery 14）、Ruff check/format、Mypy strict 全绿。新增 `TaskTimeoutError`/`TaskExecutionState.TIMEOUT`/`ScheduleRoute` 包根或 worker 面导出；`TaskReporter` SPI 增 `timeout()` 方法（协议带默认实现回退 failure，自定义 reporter 向后兼容；reconcile 快照 timeout→TIMEOUT 映射为行为变更，CHANGELOG 登记）。
 - 真实联调：schedule 创建路由派发目标、command 模式执行、timeout 回报、断连阶梯恢复与 summary 面板展示均**待联调**（登记 7.2 #16）。
 
+### Phase 21 — 后端挂起调用展示字段与主体口径对齐（2026-12-02 登记，后端 `839f34b7ed`/`68944120f6`/`038224f83d` 跟随，✅ 离线完成）
+
+Phase 20 提交（`7ba0efa`）后对三仓最新提交盘点：Java HEAD `ce58518`（Phase 20 已对齐）、Electron HEAD `1d47ec7e`（通知面板 UI，Q23=B 口径不纳入）；后端新增两组与 SDK 契约面相关的变更——① `839f34b7ed`（2026-12-01 22:16）挂起工具调用 waiting 列表/详情与 resolved 列表返回 `session_title`/`requester_user_id`/`requester_name`/`requester_kind` 四个展示字段；② `68944120f6`/`038224f83d`（2026-12-02）主体类型 `virtual_person` 改名 `agentbot`、desktop 主体按终端 client_type 拆分（新增 desktop 终端值）、联系名单扩展 `all_users`/`user:`/`dept:` 与黑名单 `deny_from`、`task_kinds` 增加 `todo`。Java `SuspendedToolCall` 未建模这四个字段（Java 侧同样存在缺口，后续可提跨 SDK 对齐提案）；Python 按后端权威先行补齐。
+
+#### 21.1 WaitingToolCall 展示字段补齐（后端 `839f34b7ed`，✅ 2026-12-02 离线完成）
+
+- 范围：`models.py` `WaitingToolCall` 增 `session_title`/`requester_user_id`/`requester_name`/`requester_kind` 四个可空字段（waiting 列表与详情共用同一 shape，后端 `serialize_suspended_tool_call` 权威）；`requester_kind` 保持 `str | None` 前向兼容不做 Literal 收紧（后端注释口径 desktop / agentbot，服务账号为 agentbot）。同步契约 round-trip 测试与 `list_waiting` 解析测试、docs/protocol.md 字段说明。
+- **实施记录**：四字段落地（含 docstring 口径说明）；`test_suspend_protocol.py` round-trip 用例补四字段断言 + 新增 `test_waiting_tool_call_display_fields_forward_compatible`（旧载荷缺字段兼容、agentbot 服务账号、未知 kind 透传不收紧）；`test_suspended_client.py` `list_waiting` 解析用例补展示字段断言。
+- 不做：resolved 列表（`GET /api/v1/agents/client/tool-calls/resolved`，`ResolvedToolCallPage`）客户端封装——两侧 SDK 均未封装，属通知中心「已办」UI 面能力，按 Q23=B 同口径登记边界不纳入；出现使用诉求再评估。
+
+#### 21.2 主体口径核查与文档同步（后端 `68944120f6`/`038224f83d`，核查为主，✅ 2026-12-02 离线完成）
+
+- 核查结论（离线读码）：① `ChatRequest.client_type` Literal `web/device/cli/desktop` 与后端 `SimplifiedAPIRequest`（schema/run.py:69）一致，无需改动（`dialogue` 仅限服务端语音链路内部构造，HTTP 收到即拒，SDK 不暴露）；② 协同 WS 握手 `device-type=python`/`client-type=text` 与 Java `device-type=java`/`client-type=text` 同构，主体终端映射由后端 `terminal_client_type_for` 统一负责（python/java 均落账号级 default 主体），SDK 无需自报终端值；③ `client_directory.principals()` 返回裸 JsonObject 透传，`kind=agentbot` 改名与新增 `report_to_principal_id`/`department_id`/`department_path` 字段天然兼容，无模型分支依赖 `virtual_person` 字面量（全仓 grep 无命中）；④ `task_kinds` 新增 `todo` 仅存在于主体联系名单策略（`_ALLOWED_TASK_KINDS`），协同任务派发枚举 `ClientCollaborationTaskKind` 仍只有 `remote_task`/`dialogue_subtask`，Worker 任务路由无需改动；⑤ 联系名单 `deny_from`/`all_users`/`user:`/`dept:` 与助理出站限制均为服务端治理逻辑，SDK 不实现另一套名单判定。
+- 文档：docs/collaboration.md 主体口径注记（agentbot 术语、终端拆分、todo 仅策略面）；无代码改动项。
+
+#### 实施与验收口径
+
+- 门禁：受影响测试（suspend 四件套 52 passed）+ 全量 `pytest -m 'not integration and not slow'` **1162 passed**（Phase 20 收口 1161 + 本批前向兼容契约用例 1）+ Ruff check/format + Mypy strict（77 源码文件）全绿。纯增量可空字段，无破坏性变更。
+- 真实联调：waiting 列表展示字段随 7.2 #15 既有挂起闭环脚本顺带核实，不单开联调项。
+
 ## 6. 里程碑与优先级
 
 | 里程碑 | 包含阶段 | 可交付能力 |
@@ -980,6 +1000,7 @@ Java 差距审查（`review-taiyiflowJavaSdk-schedule-security-gap.prompt.md`，
 | M11 工具契约补齐 | 18 | read_file 编码/按行读取、shell_exec 结构化参数（含 guardLoaderEnv 移植）、SKILL 标识面、write_file mode 与 file_edit 重试提示（✅ 2026-12-02 离线完成，Q17–Q21 已定案 A/B/A/B/B） |
 | M12 三端增量对齐 | 19 | M2 git 注入矩阵扩充（Electron `ff1c50e2`/Java `a80fcd2`，✅ 19.1 完成）、媒体 validation 收口（Java `cee51a3`，✅ 19.2 完成）、恢复请求 client_mcp_servers 回填（✅ 19.3 完成）、FlowAdapter 定制钩子（✅ 19.4 完成；Q22/Q23 已定案 B/B）——Phase 19 全部离线完成 |
 | M13 Schedule 链路对齐 | 20 | Java `a78c9c8`/`ce58518` 差距审查 S-1~S-13 跟随：创建/更新链路（metadata 收敛/快照/读合并写/ScheduleRoute 受信路由）、执行侧（metadata 消费/request_mode 路由/timeout 预算与终态/summary 分段/duration_ms/会话标题）、断连 10 轮阶梯恢复——✅ 全部离线完成，真实联调登记 7.2 #16 |
+| M14 后端契约跟进 | 21 | 后端 `839f34b7ed` 挂起调用展示字段（WaitingToolCall 增 session_title/requester_*）与 `68944120f6`/`038224f83d` 主体口径核查（agentbot 改名/desktop 终端拆分/todo 策略面，核查结论无需代码改动）——✅ 全部离线完成（1162 passed），resolved 列表按 Q23=B 口径不纳入 |
 
 实施顺序默认 M1 → M2 → M3 → M4；M5 在既有离线实现之上按 11.1→11.5→12 增量推进，每批独立验收。M6–M9 对应工程化缺口修复：13.1–13.3 先行，14 可与 13.4/13.5 并行，15、16 依次推进。每个里程碑先交付可验证闭环，再扩展下一层；不在核心会话尚未稳定时并行堆叠 Worker 功能。
 
@@ -1074,6 +1095,7 @@ Java 差距审查（`review-taiyiflowJavaSdk-schedule-security-gap.prompt.md`，
 - **待决策/后续项**：14.1 的暂停状态覆盖问题（`_connection_ready→online()` 覆盖 PAUSED）仍待决策；L1 凭证密文 AAD 绑定（涉及格式迁移）登记为后续项。
 - **三端 2026-12-02 增量对齐（Phase 19，✅ 离线完成）**：Phase 18 提交（`d4c1589`）后对三仓最新提交（Java `cee51a3`/`d83c3f8`、Electron `ff1c50e2`、后端 `f1ad807588` 等）盘点，登记 4 项真实差距——19.1 M2 git 注入矩阵扩充（P1，✅ 2026-12-02 完成：17 固定键 + 三段前缀 + 8 子键族 + `--config-env` fromEnv 直拒，Java 已于 `a80fcd2` 自行跟随 Electron 同语义落地，无需另提提案，三端闭环）、19.2 媒体 validation 阶段结构化收口（P1，✅ 2026-12-02 完成：Java `cee51a3` D-MEDIA-VALIDATION 对齐，前置错误纳入 failed_stage=validation、`validate_files` 批量预检零上传、document() 同步收口，包根导出 `validate_files`）、19.3 恢复请求 client_mcp_servers 回填（P2，✅ 2026-12-02 完成：RunContext 深拷贝快照 + attach/resume/retry/repeat/restart 五路径回放，后端离线核实 resume 从 origin_message 恢复绑定、恢复首帧字段被忽略——本项为协议完整性对齐，真实行为核实项登记 7.2 #4）、19.4 FlowAdapter 定制钩子（P2，✅ 2026-12-02 完成：`TaiyiAgent(flow_adapter=...)` 同步回调 `Callable[[ChatRequest], ChatRequest | None]`，chat/retry/repeat/安全 restart 四路径在 defaults 之后、身份装配之前定制，attach/resume 不经过；返回替换对象 session 重固定，非法返回抛 ConfigurationError；1116 passed）。第二组后端新能力 Q22（resume 换模）/Q23（通知中心扩展）已于 2026-12-02 定案 B/B（第 14 节）。已核对无需改动项清单见 Phase 19 小节。
 - **Schedule 链路对齐（Phase 20，✅ 离线完成）**：跟随 Java `a78c9c8`（S-1~S-4 创建侧）与 `ce58518`（S-1~S-13/G-1~G-3 差距审查报告），用户定案范围 B（创建+执行全量）、路由来源 A（TaiyiAgent 复用自身身份）、command 模式 A（复用 shell 工具链边界）。20.1/20.2 创建侧（metadata 收敛/快照/读合并写/ScheduleRoute/兜底与互斥清理）、20.3 执行侧 metadata 消费与 request_mode 路由、20.4 timeout 预算与独立 TIMEOUT 终态（`TaskReporter.timeout()` SPI 破坏性新增）、20.5 split 分段 summary/duration_ms/会话标题、20.6 断连 10 轮阶梯恢复全部落地；G-1/G-2 已由 19.1 覆盖无需重复。门禁 1161 passed、Ruff/Mypy 全绿；真实联调登记 7.2 #16。
+- **后端契约跟进（Phase 21，✅ 离线完成）**：Phase 20 提交（`7ba0efa`）后盘点三仓——Java HEAD `ce58518`（已对齐）、Electron HEAD `1d47ec7e`（通知 UI，Q23=B 不纳入）、后端新增 `839f34b7ed`（挂起调用展示字段）与 `68944120f6`/`038224f83d`（agentbot 改名/desktop 终端拆分）。21.1 `WaitingToolCall` 增 `session_title`/`requester_user_id`/`requester_name`/`requester_kind` 四个可空字段（`requester_kind` 字符串前向兼容；Java `SuspendedToolCall` 未建模，Python 先行，后续可提跨 SDK 提案）；resolved 列表按 Q23=B 口径不纳入。21.2 主体口径核查结论无需代码改动（client_type Literal 与后端一致、WS 握手与 Java 同构、principals() 透传天然兼容、todo 仅策略面），docs/collaboration.md 注记。门禁 1162 passed、Ruff/Mypy 全绿；展示字段随 7.2 #15 顺带核实。
 - **Electron 工具契约差距（Phase 18，✅ 2026-12-02 离线完成）**：Q17–Q21 已按推荐定案（A/B/A/B/B）——18.1 read_file 编码/按行/二进制识别、18.2 shell_exec 结构化 args/env/stdin/按调用 timeout（含 Q19=A task_delete/task_cleanup 语义分离、gate 结构化分析接线与 guardLoaderEnv 移植）、18.3 SKILL skill_dir>slug>name 三级标识 + overwrite + 友好名 slug 推导 + upload 元数据、18.4 write_file mode 与 file_edit prefetched_read/retry_hint 均完成离线实施与本地验证（全量 1037+6 passed、Ruff/Mypy 全绿）；18.5 MCP SSE 型与管理面不纳入（Q20=B）、18.6 负载节流暂缓（Q21=B），口径已登记 docs/mcp.md。rawCommand 不引入（Q18=B，shell=True 安全底线）。文档同步 docs/plugins.md、docs/skills.md、CHANGELOG。
 - **发布**：0.1.0 发布待用户指令（`scripts/release.sh --upload` 未执行；PyPI 发布需仓库变量 `PUBLISH_TO_PYPI`、`PYPI_API_TOKEN` secret 与 `pypi` environment）；`build.yml` 尚无 tag 触发运行。
 - **CI 状态**：已完成实际运行核对（见 14.2 验证记录）——最新提交 `6929c97` 的 CI 与 docs 工作流均 success；`7e3283c` 一次 CI failure 系 macOS 3.13 单作业 cancelled，非代码缺陷。

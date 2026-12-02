@@ -92,8 +92,8 @@ attach 时后端下发 `message` 事件 `data.name=run_snapshot`，携带权威�
 | 方法 | 端点 | 说明 |
 |------|------|------|
 | `submit_results` | `POST /api/v1/run/sessions/{sid}/tool-results` | 幂等回填终态结果；`submission_id`≤64（缺省 uuid），同 id 同内容幂等、同 id 异内容拒绝；每项 `call_id`（配 run_id）与 `correlation_id` 二选一；`success=false` 必带 `error` |
-| `list_waiting` | `GET /api/v1/run/tool-calls/waiting` | 当前用户可处理的挂起调用，limit 1–200 分页 |
-| `get` | `GET /api/v1/run/tool-calls/{run_id}/{call_id}` | 详情含脱敏 `suspend_metadata`、`approval` 规则与 `tally`（any 模式为 `None`） |
+| `list_waiting` | `GET /api/v1/run/tool-calls/waiting` | 当前用户可处理的挂起调用，limit 1–200 分页；含展示字段 `session_title`（会话无标题为 `None`）、`requester_user_id`、`requester_name`（服务端回退用户名→userid，用户不存在为 `None`）、`requester_kind`（主体类型：人账号 `desktop`，服务账号 `agentbot`——后端已由 `virtual_person` 改名，SDK 保持字符串前向兼容） |
+| `get` | `GET /api/v1/run/tool-calls/{run_id}/{call_id}` | 详情含脱敏 `suspend_metadata`、`approval` 规则与 `tally`（any 模式为 `None`）；展示字段与 `list_waiting` 同一 shape |
 | `decide` | `POST /api/v1/run/tool-calls/{run_id}/{call_id}/decisions` | approve/reject 投票；驳回 `comment` 必填≤2000；同人同决定幂等，改投 409 `approval_already_voted` |
 
 ### 外部系统回填入口（`agent.external_tool_results`）

@@ -85,7 +85,9 @@ await collaboration.fetch_recent_notifications(limit=50, cursor=None)  # limit 1
 
 REST 兜底走 `agent.notifications`（`NotificationClient`）：`recent(limit)`（`GET /api/v1/client/notifications/recent`）与 `mark_read(notification_id)`（`POST /api/v1/client/notifications/{id}/read`）。路径权威为后端 `api/v1/client_notification.py`（前缀 `/client/notifications`，与桌面端一致；对齐 Java `bc4ab4d` 纠正，旧 `/api/v1/agents/client/notifications` 路径不存在）。**REST 已读用 notification_id，WS 已读用 delivery_id**，两者不可混用。REST 兜底由调用方按需发起，SDK 不自动切换。
 
-**通知中心扩展不纳入 SDK 客户端面（决策 Q23=B，2026-12-02）**：后端新增的 `/recent` offset/tab 分页、`/counts` 未读计数、`notification.read_sync` 跨终端已读同步事件主要服务桌面通知中心 UI，SDK 无 UI 面，与 Java SDK 保持一致不封装（协同插件对 `read_sync` 落入未知消息忽略分支，不影响既有事件处理）。`notification_forbidden`/`notification_expired` 拆分错误码经 `ApiError` 结构化 `code` 透传，调用方按 code 分支即可，无需 SDK 改动。如后续需要跨终端已读一致性，可评估增加纯观察回调（不改默认行为）。
+**通知中心扩展不纳入 SDK 客户端面（决策 Q23=B，2026-12-02）**：后端新增的 `/recent` offset/tab 分页、`/counts` 未读计数、`notification.read_sync` 跨终端已读同步事件主要服务桌面通知中心 UI，SDK 无 UI 面，与 Java SDK 保持一致不封装（协同插件对 `read_sync` 落入未知消息忽略分支，不影响既有事件处理）。`notification_forbidden`/`notification_expired` 拆分错误码经 `ApiError` 结构化 `code` 透传，调用方按 code 分支即可，无需 SDK 改动。如后续需要跨终端已读一致性，可评估增加纯观察回调（不改默认行为）。已办审批列表（`GET /api/v1/agents/client/tool-calls/resolved`，后端 `839f34b7ed`）同属通知中心「已办」UI 面，两侧 SDK 均未封装，按同一口径不纳入（Phase 21.1 登记）；waiting 列表/详情的展示字段（`session_title`/`requester_*`）已随后端补齐进 `WaitingToolCall`。
+
+**主体口径注记（后端 `68944120f6`/`038224f83d`，2026-12-02，Phase 21.2 核查）**：协同主体类型收敛为 `desktop`/`assistant`/`agentbot`（`virtual_person` 改名 `agentbot`，服务账号主体）；desktop 主体按终端 `client_type`（default/web/cli/dialogue/desktop/esp32）拆分，终端映射由后端 `terminal_client_type_for` 统一负责——SDK 协同握手自报 `device-type=python`/`client-type=text`（与 Java `device-type=java` 同构），落账号级 default 主体，无需自报终端值。`client_directory.principals()` 为 JsonObject 透传，改名与新增 `report_to_principal_id`/`department_id`/`department_path` 字段天然兼容。联系名单 `deny_from` 黑名单、`all_users`/`user:`/`dept:` 白名单扩展与助理出站限制均为服务端治理逻辑，SDK 不实现另一套名单判定；`task_kinds` 新增 `todo` 仅存在于主体联系名单策略面，协同任务派发枚举仍为 `remote_task`/`dialogue_subtask`，Worker 任务路由不变。
 
 ## 平台驱动恢复（agent_loop.resume.v1）
 

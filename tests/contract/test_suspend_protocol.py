@@ -101,8 +101,12 @@ def test_waiting_tool_call_round_trip() -> None:
         "run_id": "run-0001",
         "call_id": "call-0003",
         "session_id": "session-0001",
+        "session_title": "报销审批会话",
         "flow_id": "flow-0001",
         "tool_name": "expense_approval",
+        "requester_user_id": "user-r",
+        "requester_name": "申请人",
+        "requester_kind": "desktop",
         "status": "suspended",
         "correlation_id": "corr-0001",
         "result": {"amount": 1200},
@@ -125,10 +129,46 @@ def test_waiting_tool_call_round_trip() -> None:
     call = WaitingToolCall.from_wire(wire)
     assert call.tally is not None
     assert call.tally.approved_by == ["user-a"]
+    assert call.session_title == "报销审批会话"
+    assert call.requester_user_id == "user-r"
+    assert call.requester_name == "申请人"
+    assert call.requester_kind == "desktop"
     assert WaitingToolCall.from_wire(call.to_wire()).to_wire() == call.to_wire()
     # any-mode calls carry no tally
     any_mode = WaitingToolCall.from_wire({**wire, "tally": None, "approval": {"mode": "any"}})
     assert any_mode.tally is None
+
+
+def test_waiting_tool_call_display_fields_forward_compatible() -> None:
+    # Backend 839f34b7ed display fields are all optional: older payloads
+    # without them still parse; requester_kind stays a plain string so the
+    # agentbot rename (68944120f6) and future kinds need no model change.
+    legacy = WaitingToolCall.from_wire({"call_id": "call-0003", "status": "suspended"})
+    assert legacy.session_title is None
+    assert legacy.requester_user_id is None
+    assert legacy.requester_name is None
+    assert legacy.requester_kind is None
+    wire = legacy.to_wire()
+    assert wire["call_id"] == "call-0003"
+    assert "session_title" not in wire
+    assert "requester_user_id" not in wire
+    assert "requester_name" not in wire
+    assert "requester_kind" not in wire
+    service_account = WaitingToolCall.from_wire(
+        {
+            "call_id": "call-0004",
+            "status": "suspended",
+            "requester_user_id": "svc-1",
+            "requester_name": "服务账号",
+            "requester_kind": "agentbot",
+        }
+    )
+    assert service_account.requester_kind == "agentbot"
+    # Unknown future kinds pass through untouched (no Literal narrowing).
+    future = WaitingToolCall.from_wire(
+        {"call_id": "call-0005", "status": "suspended", "requester_kind": "assistant"}
+    )
+    assert future.requester_kind == "assistant"
 
 
 def test_submit_result_wire_shape() -> None:
