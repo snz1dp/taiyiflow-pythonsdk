@@ -112,7 +112,7 @@ async def test_ready_session_recent_and_no_register_frame(
         "tasks.fetch_recent",
     ]
     query = parse_qs(urlsplit(captured[0][0]).query)
-    assert query["__TOKEN__"] == ["token-1"]
+    assert "__TOKEN__" not in query  # 令牌只走 Bearer 头（与 Java SDK 对齐）
     assert query["device-type"] == ["python"]
     assert query["connection-role"] == ["collaboration_worker"]
     assert "task.remote_task.v1" in query["capabilities"][0]
@@ -259,6 +259,7 @@ async def test_reconnect_refreshes_token_and_close_cancels_task(
 ) -> None:
     websockets = [FakeWebSocket(), FakeWebSocket()]
     urls: list[str] = []
+    headers_seen: list[str] = []
     tokens = iter(("token-1", "token-2"))
     connected_twice = asyncio.Event()
     task_started = asyncio.Event()
@@ -266,9 +267,9 @@ async def test_reconnect_refreshes_token_and_close_cancels_task(
 
     async def connect(url: str, **kwargs: Any) -> FakeWebSocket:
         urls.append(url)
-        # 令牌每次连接只取一次（URL 与 Bearer 头共用），与 Java R5 语义一致
-        token = parse_qs(urlsplit(url).query)["__TOKEN__"][0]
-        assert kwargs["additional_headers"]["Authorization"] == f"Bearer {token}"
+        # 令牌每次重连动态取最新值注入 Bearer 头，URL 不携带令牌（与 Java 对齐）
+        assert "__TOKEN__" not in url
+        headers_seen.append(kwargs["additional_headers"]["Authorization"])
         if len(urls) == 2:
             connected_twice.set()
         return websockets[len(urls) - 1]
@@ -290,7 +291,8 @@ async def test_reconnect_refreshes_token_and_close_cancels_task(
     await asyncio.wait_for(task_started.wait(), timeout=1)
     await websockets[0].close()
     await asyncio.wait_for(connected_twice.wait(), timeout=1)
-    assert parse_qs(urlsplit(urls[1]).query)["__TOKEN__"] == ["token-2"]
+    assert headers_seen == ["Bearer token-1", "Bearer token-2"]
+    assert all("__TOKEN__" not in url for url in urls)
     await plugin.aclose()
     await asyncio.wait_for(task_cancelled.wait(), timeout=1)
     assert plugin.task_count == 0

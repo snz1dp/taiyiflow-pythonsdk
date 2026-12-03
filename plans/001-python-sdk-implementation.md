@@ -217,7 +217,7 @@ class WorkerHook:
 
 ### 4.1 对话与 REST
 
-- WS：`/api/v1/run/{flow_id}/websocket`，鉴权 query 为 `__TOKEN__`；路径段和 query 必须正确编码。
+- WS：`/api/v1/run/{flow_id}/websocket`，鉴权使用 `Authorization: Bearer` 握手头（2026-12-03 起与 Java 双侧移除 `__TOKEN__` query，见 Phase 23）；路径段必须正确编码。
 - 建连后 10 秒内发送首帧；首帧覆盖 Java `ChatRequest` 的全部线上字段。首帧之后服务端不再读取对话 WS，工具结果禁止经 WS 回传。
 - SSE：`POST /api/v1/run/{flow_id}/stream`，支持 `event:`、多行 `data:`、封套 JSON、EOF 与错误响应，读取 `X-TaiyiFlow-Session-id`。
 - `/api/v1/config` 的 `stream_protocol` 决定 AUTO 协议；显式配置优先，WS 连接失败按配置回退 SSE，不得在活跃执行中盲目切换并重复产生副作用。
@@ -1005,6 +1005,23 @@ Phase 21 提交（`2311aba`）后盘点三仓：Java HEAD `ce58518`、Electron H
 - 退出条件：受影响测试 + 全量 pytest + Ruff check/format + Mypy strict 全绿；docs/digital-worker.md 运行模型补暂停语义一句；CHANGELOG 修复条目；Java 同源缺陷已合并 21.1 四字段缺口登记跨 SDK 提案（2026-12-02 提交 Java 仓 `c136cf1`）。真实平台重连场景随 7.2 #10/#13 既有联调顺带核实，不单开联调项。
 - **实施记录（2026-12-02，离线完成）**：`WorkerRuntime` 增 `_paused` 标志与只读 `paused` 属性；`online()` 守卫 `not terminated and not paused`；新增 `resume()`（清标志后走 online 语义）；`pause()` 置标志；`DigitalWorker.resume()` 改调 `runtime.resume()`；`_complete`/`drain`/`aclose`/`_connection_ready` 既有逻辑不变（drain 内部 pause 同样置标志，aclose 后 terminated 拒绝 resume/online）。新增 3 个对照用例（`test_explicit_pause_survives_reconnect_ready`、`test_pause_holds_when_inflight_task_completes`、`test_runtime_pause_flag_guards_online_and_resume`，覆盖上述 ①–⑤，⑤ 由既有 `test_worker_routes_custom_handler_and_finishes_online` 回归覆盖）。门禁：Worker 四件套 79 passed；全量 `pytest -m 'not integration and not slow'` **1165 passed / 49 deselected**（1162 + 3），Ruff check 全绿、format 214 文件通过、Mypy strict 77 源码文件通过。文档：CHANGELOG 修复条目、docs/digital-worker.md 运行模型暂停语义。**Java 同源缺陷已提案**：`WorkerRuntime.online()` 不判暂停 + `TrackedTask` 完成回调按 `acceptingTasks` 重算状态两处（后者 Python `_complete` 已按 `_accepting` 正确保持 PAUSED，Java 触点①修复后自然正确，无需单独改完成回调）；可与 21.1 `SuspendedToolCall` 四字段缺口合并一份跨 SDK 提案，**已于 2026-12-02 提交 Java 仓 `c136cf1`**（`.github/prompts/proposal-taiyiflowJavaSdk-worker-pause-and-suspend-fields.prompt.md`，D-WORKER-PAUSE / D-SUSPEND-FIELDS 合并提案，决策点 D1/D2/D3 推荐 A/A/A；**Java 已于 2026-12-03 按用户定案 A/A/A 实施**：paused 标志 + online 守卫 + resume 清位 + 包内 paused() getter、SuspendedToolCall 四组件 + from() 解析，WorkerRuntimeTest +3 / SuspendedToolCallClientTest +1 及字段断言，全仓 954 tests BUILD SUCCESS，两侧语义核对一致，双侧闭环）。
 
+### Phase 23 — WS 握手移除 `__TOKEN__` query，统一 Bearer 头（Java 2026-12-03 变更跟随，✅ 离线完成）
+
+Java SDK 于 2026-12-03 按用户决策移除对话 WS（`StreamClient`）与协同 WS（`CollaborationPlugin`）握手的 `__TOKEN__` query，统一 `Authorization: Bearer` 头。依据（双侧已核实）：生产网关 ssoauth 对 WS 握手只认 Bearer 头；后端 `get_websocket_loginuser` 只读 headers，后端全仓无 `__TOKEN__` 消费点——此前「query 保留以兼容直连后端」的说法不成立，query 纯属冗余泄漏面（访问日志/代理日志/URL 留存）。Python 按用户指令同日跟随移除，与 Java 对齐。
+
+#### 23.1 实施范围
+
+- `transport/websocket.py`（对话 WS）：`_build_url` 由「返回带令牌 query 的 builder」简化为返回无 query 的固定 URL 字符串；`stream()` 保持每次连接动态取最新令牌注入 Bearer 头（显式 `credential_headers` 的 Authorization 优先、空令牌跳过），URL 不再携带任何令牌。
+- `collaboration/client.py`（协同 WS）：`_build_websocket_url()` 去掉 `token` 参数与 `__TOKEN__` 键，client-id/device-id/connection-role/device-type/client-type/instance-id/capabilities 等握手 query 不变；`_run()` Bearer 头注入逻辑不变。
+- 脱敏链（`errors.redact` 的 `__TOKEN__=` 模式）**保留**：防御性覆盖历史日志与第三方异常文本，不因自家不再产生该 query 而收窄。
+- Electron 不受影响：浏览器 WebSocket API 无法携带请求头，`__TOKEN__` query 是其唯一通道，网关继续支持该 query。
+
+#### 23.2 对照测试与验证
+
+- `test_transport.py`：既有两用例改为断言 URL 无 `__TOKEN__`；新增 `test_websocket_reconnect_uses_fresh_token_header`（两次连接 Bearer 头分别为最新令牌）与 `test_websocket_empty_token_skips_authorization`（空令牌不注入头、无 query）。
+- `test_collaboration.py`：ready 用例断言 query 无 `__TOKEN__` 且 Bearer 头正确；reconnect 用例改为按连接序断言 Bearer 头 `token-1`→`token-2`、URL 全程无令牌。
+- **实施记录（2026-12-03，离线完成）**：主代码 2 处（`transport/websocket.py`、`collaboration/client.py`），对照测试改造 3 处 + 新增 2 用例。门禁：全量 `pytest -m 'not integration and not slow'` **1170 passed / 49 deselected**（1168 + 2），Ruff check 全绿、format 214 文件通过、Mypy strict 77 源码文件通过。文档同步：AGENTS.md 状态段、CHANGELOG [Unreleased] 变更条目（含迁移指引）、docs/protocol.md 对话 WS 鉴权行、docs/deployment.md 网关鉴权段、本计划 4.1 协议清单行。真实经网关的对话 WS 与协同 WS 握手随 7.2 #1/#5/#10 既有联调顺带核实（Java 侧同口径），不单开联调项。
+
 ## 6. 里程碑与优先级
 
 | 里程碑 | 包含阶段 | 可交付能力 |
@@ -1109,9 +1126,10 @@ Phase 21 提交（`2311aba`）后盘点三仓：Java HEAD `ce58518`、Electron H
 - 2026-11-29 按用户指令完成 Phase 15（15.1–15.5）离线实施与本地验证：全量 787 passed / 35 skipped、覆盖率 85%、Ruff 与 Mypy strict 全绿、pdoc + VitePress 构建无死链；`make bench` 四个基准脚本实际运行并记录基线（过程中发现并修复 Outbox O(n²) 记账缺陷），`make stress` 7 个 slow 长稳用例通过且默认 pytest 与 CI 排除。
 - 2026-11-29 按用户指令（决策 Q13，方案 B）完成 14.3 审计定向加固四批次离线实施：M3+L5（redact 扩展 + 换牌异常链切断 + `RedactingFormatter`）、M4（指令目录符号链接）、L1（凭证权限告警）、L6（`list_files` lstat）；新增 36 用例，全量 836 passed / 47 deselected，Ruff/Mypy strict 全绿；SECURITY.md 边界声明扩为 12 条，H1/M2 跨 SDK 对齐提案已提交 Java 仓（2026-11-29，`377dfac`）。2026-11-29 用户确认 D1/D2/D3 按推荐 A/A/A 定案，Python 已按 P4 模式先行跟随实施 H1/M2（READONLY 白名单化 + 守卫间接执行补盲，全量 892 passed 门禁全绿）；Java 侧已于 `ee3571a` 落地，2026-12-02 逐项核对语义一致（Electron M2 守卫补盲已于同日在 Electron 仓完成离线实施与验证，见第 9 节「跨 SDK 对齐收尾」）。实施与验证记录见 14.3 小节。
 - 2026-11-29 按用户指令完成 16.6（OpenTelemetry）离线实施与本地验证：新增 `taiyiagent.otel` 与 `otel` extra、五类 span 与四个 metric 布线、`tests/unit/test_otel.py` 18 用例、`docs/observability.md` 与相关文档同步；全量 800 passed / 47 deselected（40 integration + 7 slow），Ruff check/format 全绿、Mypy strict 75 个源码文件通过、VitePress 构建无死链。核心包不依赖 OpenTelemetry，包根导出保持 147 项。验证记录与边界见 16.6 小节。
-- 2026-11-30 联调排查发现并修复协同 WS 握手鉴权缺口（对齐 Java R5 修复）：真实后端直连探针复现「WS 握手成功但收不到 connection.ready、约 15s 后关闭」，定位为生产网关/直连身份解析不识别 `__TOKEN__` query，而 Python 协同 WS 仅带 query 未带 `Authorization: Bearer` 头（Java `CollaborationPlugin` R5 已修，Python 漏跟随）。修复：`_run()` 每次连接/重连取一次令牌快照，URL query 与 Bearer 头共用（`credential_headers` 显式 Authorization 优先）；对话 WS 维持 query-only（与 Java StreamClient 一致）。验证：全量 931 passed、Ruff/Mypy 全绿；修复后 SDK 直连真实后端（127.0.0.1:7860，credential_headers 提供身份头）实测收到 connection.ready。另查实直连后端时协同 WS 身份解析只读凭证头（`get_websocket_loginuser` 不消费 `__TOKEN__`），docs/deployment.md 已补直连场景必须提供 `credential_headers` 的说明。经网关的 Bearer 头行为待使用方按 7.2 #5/#10 联调确认。
+- 2026-11-30 联调排查发现并修复协同 WS 握手鉴权缺口（对齐 Java R5 修复）：真实后端直连探针复现「WS 握手成功但收不到 connection.ready、约 15s 后关闭」，定位为生产网关/直连身份解析不识别 `__TOKEN__` query，而 Python 协同 WS 仅带 query 未带 `Authorization: Bearer` 头（Java `CollaborationPlugin` R5 已修，Python 漏跟随）。修复：`_run()` 每次连接/重连取一次令牌快照，URL query 与 Bearer 头共用（`credential_headers` 显式 Authorization 优先）；对话 WS 维持 query-only（与 Java StreamClient 一致）。验证：全量 931 passed、Ruff/Mypy 全绿；修复后 SDK 直连真实后端（127.0.0.1:7860，credential_headers 提供身份头）实测收到 connection.ready。另查实直连后端时协同 WS 身份解析只读凭证头（`get_websocket_loginuser` 不消费 `__TOKEN__`），docs/deployment.md 已补直连场景必须提供 `credential_headers` 的说明。经网关的 Bearer 头行为待使用方按 7.2 #5/#10 联调确认。（2026-12-03 后续：`__TOKEN__` query 已按 Phase 23 双侧移除，本段「query 保留/query-only」为当时历史事实。）
+- 2026-12-03 按用户指令完成 Phase 23（Java 同日 WS 认证变更跟随）离线实施：对话 WS 与协同 WS 握手移除 `__TOKEN__` query，统一 `Authorization: Bearer` 头（网关与后端均无 query 消费点，「直连兼容」理由经核实不成立）；每次连接动态取最新令牌、显式 Authorization 优先、空令牌跳过，协同握手其余 query 与脱敏链不变。门禁 1170 passed / 49 deselected、Ruff/Mypy 全绿；文档五处同步。真实握手随 7.2 #1/#5/#10 顺带核实。
 
-下一步（2026-12-02 更新）：
+下一步（2026-12-03 更新）：
 
 - **真实联调与验收**：由使用方按第 7.2 节执行真实环境联调并回填记录表——#1–#14 待执行；#15 部分通过，剩余 17.7 Worker 冻结/收养/detach 路径、17.8 attach→resume 冻结快照闭环、17.9 取消契约闭环与 17.10 detached 对账（归 #9）；另含 Worker 容器接入真实平台后的 drain 与恢复、systemd 实机与 compose 实际启动。
 - **跨 SDK 对齐收尾**：H1/M2 Java 侧已落地（`ee3571a`）并于 2026-12-02 核对语义一致（见 14.3）；D-AI2-CONSUMED 双侧实施完成（Java `1db654b`，见 17.8 补丁记录）；Electron `security.js` 的 M2 守卫补盲已于 2026-12-02 在 Electron 仓完成离线实施与验证（`indirectExecutionMessage` 新增 find `-exec/-execdir/-ok/-okdir/-delete` DENY 矩阵与 git `-c/--config-env` 可执行键注入拦截，并修复既有 eval/env -S 嵌套递归未接线与 `guardDangerousCommand` 误传 preview 为 depth 的缺陷；security-approval 281 用例、agent-runtime+electron 回归 1735 passed、ESLint 全绿，未提交），三端 H1/M2 语义对齐闭环。同日完成 Electron 补盲后的 Python↔Electron 逐项读码复核（守卫实现实际位于 `src-electron/agent-runtime/security.js`），确认 Python 无需改动，两处表面差异（结构化 args 分析、guardLoaderEnv）核实为合理偏差并登记 18.2 接线提醒，核对日期与证据见 14.3「H1/M2 三端核对复核（2026-12-02）」。

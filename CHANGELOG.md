@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 变更（Phase 23：WS 握手移除 `__TOKEN__` query，统一 Bearer 头，2026-12-03）
+
+- **对话 WS 与协同 WS 握手不再携带 `__TOKEN__` query，鉴权统一 `Authorization: Bearer` 头**（对齐 Java SDK 同日变更）：生产网关 ssoauth 对 WS 握手只认 Bearer 头，后端身份解析（`get_websocket_loginuser`）同样只读 headers，`__TOKEN__` query 在网关与后端均无消费点，此前「保留以兼容直连后端」的说法不成立；移除后令牌不再进入 URL（访问日志/代理日志/URL 留存的泄漏面收敛）。每次连接/重连仍动态取最新令牌注入 Bearer 头，`credential_headers` 显式提供的 Authorization 优先，空令牌不注入头。协同 WS 的 client-id/device-id/connection-role 等握手 query 不变；日志与异常脱敏对 `__TOKEN__=` 的防御性覆盖保留。**迁移**：正常调用方无需改动；依赖「从 WS URL query 读取令牌」的自建代理/网关旁路需改为读取 Authorization 头。直连后端时协同 WS 身份解析只读凭证头的既有要求不变（`credential_headers` 提供 `X-Credential-Username` 等），详见[部署指南](docs/deployment.md)。
+
 ### 修复（Phase 17.11：执行控制死锁与 pause 终态缺口，2026-12-03）
 
 - **本地 `pause()` 受理（`pause_requested`）后将正确终态化 `PAUSED`**：服务端用户暂停检查点事件到达、或检查点事件丢失但流 close 到达时，会话不再被误读 `DONE` 或悬挂在 `PAUSING`（对齐 Java `finalizeUserPause`/`handleStreamClose` PAUSING 分支）。

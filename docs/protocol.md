@@ -19,7 +19,7 @@
 
 ## 对话 WebSocket
 
-- 鉴权 query 使用 `__TOKEN__`；路径段和 query 正确编码，日志必须脱敏。
+- 鉴权使用 `Authorization: Bearer` 握手头（与 REST、协同 WS 一致；`__TOKEN__` query 已移除，网关与后端均无消费点）；路径段正确编码，日志必须脱敏。
 - 建连后 10 秒内发送首帧。
 - 首帧之后服务端不再读取对话 WS。
 - 工具结果禁止通过 WS 回传，只能走 REST 结果端点。
