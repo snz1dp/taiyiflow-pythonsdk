@@ -42,6 +42,24 @@ def build_agent(settings: IntegrationSettings, workspace: Path, **options: Any) 
     client_type = optional("TAIYIFLOW_IT_CLIENT_TYPE")
     if client_type is not None:
         options.setdefault("client_type", client_type)
+    # SSE 分块间隔可能超过默认 30s 读超时（长回答/慢模型），联调可用
+    # TAIYIFLOW_IT_HTTP_TIMEOUT 放宽 HTTP 读超时；流级空闲仍由 watchdog 兜底。
+    http_timeout = optional("TAIYIFLOW_IT_HTTP_TIMEOUT")
+    if http_timeout is not None:
+        options.setdefault("timeout", float(http_timeout))
+    # SSO 令牌时效短：TAIYIFLOW_IT_TOKEN_FILE 指向可热更新的令牌文件时，
+    # 用动态供应器按请求读取最新令牌（外部进程负责刷新文件内容）。
+    token_file = optional("TAIYIFLOW_IT_TOKEN_FILE")
+    if token_file is not None:
+        path = Path(token_file)
+
+        def _read_token() -> str:
+            try:
+                return path.read_text(encoding="utf-8").strip()
+            except OSError:
+                return settings.api_key
+
+        options.setdefault("access_token", _read_token)
     return TaiyiAgent(
         base_url=settings.base_url,
         api_key=settings.api_key,
@@ -64,9 +82,19 @@ async def start_collaboration(agent: TaiyiAgent, settings: IntegrationSettings) 
         CollaborationPlugin,
     )
 
+    token_file = optional("TAIYIFLOW_IT_TOKEN_FILE")
+
+    def _collab_token() -> str:
+        if token_file is not None:
+            try:
+                return Path(token_file).read_text(encoding="utf-8").strip()
+            except OSError:
+                pass
+        return settings.api_key
+
     plugin = CollaborationPlugin(
         settings.base_url,
-        access_token=lambda: settings.api_key,
+        access_token=_collab_token,
         role=ROLE_COLLABORATION_WORKER,
         client_id=agent.client_id,
         device_id=agent.device_id,

@@ -46,6 +46,7 @@ from .tools import (
 )
 from .tools.outbox import PreparedToolResults, entry_id
 from .transport.websocket import StreamClosedError
+from .watchdog import StreamIdleWatchdog
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -115,8 +116,21 @@ class SessionEventQueue:
         return await self._queue.get()
 
     def close_nowait(self, reason: str) -> None:
-        while not self._queue.empty():
-            self._queue.get_nowait()
+        # Append the terminal marker after already-queued events instead of
+        # purging them: pause/cancel/interrupt must not swallow events the
+        # consumer has not read yet (e.g. the pause checkpoint event itself).
+        while self._queue.full():
+            if not self._drop_heartbeat():
+                break
+        if self._queue.full():
+            # The terminal marker must never be lost nor block: when the queue
+            # is saturated with real events, replace the oldest queued event
+            # (bounded buffer, guaranteed close delivery).
+            try:
+                self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            log.warning("Session event queue overflow; oldest event replaced by close marker")
         self._queue.put_nowait(_QueueItem(close_reason=reason))
 
     async def _put_preserving_events(self, item: _QueueItem) -> None:
@@ -228,6 +242,7 @@ class AgentSession:
         self._concurrency_pending = False
         self._otel_chat_span: Span | None = None
         self._otel_chat_started: float = 0.0
+        self._tool_tasks: set[asyncio.Task[None]] = set()
 
     @property
     def session_id(self) -> str:
@@ -576,6 +591,9 @@ class AgentSession:
         self._terminal_notified = False
         self._terminal_stream_error = None
         self._suspension_observed = False
+        # A new stream supersedes any in-flight tool dispatch of the previous run.
+        for task in list(self._tool_tasks):
+            task.cancel()
         # A real resume/restart supersedes the attach snapshot; its terminal close is
         # authoritative. attach() keeps the snapshot observable so its run_finished=true
         # close is not misread DONE (Java d6aa402 D-AI2-SNAPSHOT). A fresh start clears
@@ -715,22 +733,31 @@ class AgentSession:
                                 self._acknowledge_resume_submission()
                                 self._context.update(event)
                                 await self._notify_stream_event(event)
-                                if event.is_user_pause_checkpoint and self._state not in {
-                                    SessionState.PAUSING,
-                                    SessionState.PAUSED,
-                                    SessionState.CANCELLED,
-                                    SessionState.INTERRUPTED,
-                                }:
-                                    # Java fc769db parity: the server marks unfinished
-                                    # calls cancelled at the pause checkpoint and ends
-                                    # the stream with close {run_finished:true}; without
-                                    # this branch the run would be misread as DONE.
-                                    self._tool_cancellation.cancel()
-                                    await self._events.put_event(event)
-                                    await self._finish(
-                                        SessionState.PAUSED, "Execution requires user resume"
-                                    )
-                                    return
+                                if event.is_user_pause_checkpoint:
+                                    if self._state is SessionState.PAUSING:
+                                        # pause() 已受理（pause_requested），服务端检查点
+                                        # 在此落地：终态化 PAUSED（Java finalizeUserPause，
+                                        # 含 PAUSING 分支——此前 Python 漏掉该分支，导致
+                                        # 本地发起的 pause 在检查点事件后被误读 DONE）。
+                                        self._tool_cancellation.cancel()
+                                        await self._events.put_event(event)
+                                        await self._finish(SessionState.PAUSED, "Paused")
+                                        return
+                                    if self._state not in {
+                                        SessionState.PAUSED,
+                                        SessionState.CANCELLED,
+                                        SessionState.INTERRUPTED,
+                                    }:
+                                        # Java fc769db parity: the server marks unfinished
+                                        # calls cancelled at the pause checkpoint and ends
+                                        # the stream with close {run_finished:true}; without
+                                        # this branch the run would be misread as DONE.
+                                        self._tool_cancellation.cancel()
+                                        await self._events.put_event(event)
+                                        await self._finish(
+                                            SessionState.PAUSED, "Execution requires user resume"
+                                        )
+                                        return
                                 if event.is_tool_suspend_checkpoint or event.is_agent_loop_waiting:
                                     # Waiting checkpoint: results arrive externally and
                                     # the platform drives resume (resume_requested). The
@@ -747,7 +774,6 @@ class AgentSession:
                                         self._terminal_stream_error = ProtocolError(
                                             f"Agent error: {event.error_message or 'Unknown error'}"
                                         )
-                                await self._events.put_event(event)
                                 is_tool = event.event in {
                                     EventType.CLIENT_TOOL,
                                     EventType.MCP_TOOL,
@@ -755,17 +781,55 @@ class AgentSession:
                                 }
                                 if is_tool:
                                     watchdog.tool_started(stream_timeout)
-                                try:
-                                    await self._agent._dispatch_tool_event(self, event)
-                                finally:
-                                    if is_tool:
-                                        watchdog.tool_finished(stream_timeout)
+                                    # Observe the tool call synchronously: recovery
+                                    # safety (_tool_execution_observed / TOOL_CALLING)
+                                    # must hold before the producer can reach EOF or
+                                    # close, even though execution runs concurrently.
+                                    self._agent._observe_tool_call(self, event)
+                                    # Dispatch concurrently: a tool awaiting approval
+                                    # must not block the producer loop, or a consumer
+                                    # callback calling pause()/cancel() would deadlock
+                                    # (the control call needs the producer to observe
+                                    # the server's pause checkpoint / close).
+                                    task = asyncio.create_task(
+                                        self._run_tool_dispatch(event, stream_timeout, watchdog),
+                                        name=f"taiyiagent-tool:{self.session_id}",
+                                    )
+                                    self._tool_tasks.add(task)
+                                    task.add_done_callback(self._tool_tasks.discard)
+                                    # Let the dispatch register its approval request
+                                    # before the consumer can observe the tool event
+                                    # (approve(call_id) right after reading it must
+                                    # find the pending approval). A bounded spin is
+                                    # needed: the dispatch path crosses several
+                                    # coroutine awaits before wait_for registers.
+                                    for _ in range(8):
+                                        await asyncio.sleep(0)
+                                        if self._agent.tools.approvals.has_pending(self.session_id):
+                                            break
+                                await self._events.put_event(event)
                     if self._stream is not stream or self._terminal_notified:
                         return
                     if self._terminal_stream_error is not None:
                         await self._fail(self._terminal_stream_error)
                         return
                     if server_closed:
+                        # Tool dispatch runs concurrently with the producer; let
+                        # in-flight dispatches finish their REST report before the
+                        # terminal transition would cancel them.
+                        pending = [t for t in self._tool_tasks if not t.done()]
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
+                        if self._stream is not stream or self._terminal_notified:
+                            return
+                        if self._state is SessionState.PAUSING:
+                            # Java handleStreamClose PAUSING 分支：pause 已受理
+                            # （pause_requested）但 checkpoint-created 事件可能丢失
+                            # （跨实例发布失败）；服务端在暂停检查点结束流，此 close
+                            # 即持久暂停的确认——终态化 PAUSED 而非误读 DONE。
+                            self._tool_cancellation.cancel()
+                            await self._finish(SessionState.PAUSED, "Paused")
+                            return
                         if self._suspension_observed:
                             await self._finish(
                                 SessionState.SUSPENDED,
@@ -792,6 +856,15 @@ class AgentSession:
                             continue
                         else:
                             await self._finish(SessionState.DONE, "Execution completed")
+                        return
+                    # EOF without a server close: let in-flight dispatches finish
+                    # their REST report before recovery decides (a persisted result
+                    # keeps automatic recovery safe; an unpersisted one must not be
+                    # silently discarded by the terminal transition below).
+                    pending = [t for t in self._tool_tasks if not t.done()]
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    if self._stream is not stream or self._terminal_notified:
                         return
                     request = await self._disconnected(
                         stream, "Stream ended before the server close event"
@@ -827,6 +900,26 @@ class AgentSession:
                 await self._fail(exc)
         finally:
             stream._done.set()
+
+    async def _run_tool_dispatch(
+        self,
+        event: StreamEvent,
+        stream_timeout: asyncio.Timeout,
+        watchdog: StreamIdleWatchdog,
+    ) -> None:
+        try:
+            await self._agent._dispatch_tool_event(self, event)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # The producer no longer awaits dispatch; surface protocol-level
+            # failures (invalid tool event, report failure) as a terminal
+            # session error instead of an unretrieved task exception.
+            log.exception("Tool dispatch failed for session %s", self.session_id)
+            if not self._terminal_notified:
+                await self._fail(exc)
+        finally:
+            watchdog.tool_finished(stream_timeout)
 
     async def _disconnected(self, stream: SessionStream, reason: str) -> ChatRequest:
         if self._active_resume_entry is not None:
@@ -1163,6 +1256,13 @@ class AgentSession:
             and stream._task is not asyncio.current_task()
         ):
             stream._task.cancel()
+        # In-flight tool dispatch tasks belong to this run: cancel them so a
+        # denied/timed-out approval or a paused run never leaves an orphan
+        # executing after the terminal transition (late results are already
+        # discarded by the generation/cancellation guards in _dispatch_tool_event).
+        for task in list(self._tool_tasks):
+            if task is not asyncio.current_task():
+                task.cancel()
         self._agent.sessions.remove(self)
 
     async def _finish(self, state: SessionState, reason: str) -> None:
@@ -1171,6 +1271,10 @@ class AgentSession:
         self._state = state
         self._end_otel_chat()
         if state not in {SessionState.PAUSED, SessionState.SUSPENDED}:
+            # Terminal runs must not leave in-flight tool dispatch tasks behind.
+            for task in list(self._tool_tasks):
+                if task is not asyncio.current_task():
+                    task.cancel()
             await self._notify_finish()
         await self._notify_stream_close(reason)
         self._agent.sessions.remove(self)
@@ -1195,6 +1299,9 @@ class AgentSession:
         self._terminal_notified = True
         self._state = SessionState.ERROR
         self._end_otel_chat(error)
+        for task in list(self._tool_tasks):
+            if task is not asyncio.current_task():
+                task.cancel()
         self._agent.tools.approvals.deny_all("Session execution failed", session_id=self.session_id)
         await self._notify_stream_error(error)
         await self._notify_finish()

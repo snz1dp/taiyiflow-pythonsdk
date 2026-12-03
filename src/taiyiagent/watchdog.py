@@ -46,6 +46,15 @@ class StreamIdleWatchdog:
         return self._idle_timeout if self._idle_timeout > 0 else None
 
     def _reschedule(self, timeout: asyncio.Timeout) -> None:
+        if timeout.expired():
+            # The stream timeout already fired (or its context exited): a tool
+            # dispatch finishing after the terminal transition must not raise.
+            return
         effective = self._effective()
         deadline = None if effective is None else asyncio.get_running_loop().time() + effective
-        timeout.reschedule(deadline)
+        try:
+            timeout.reschedule(deadline)
+        except RuntimeError:
+            # Timeout finished between the check and reschedule (terminal close
+            # raced the dispatch completion); nothing left to guard.
+            pass

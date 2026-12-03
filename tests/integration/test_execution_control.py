@@ -31,7 +31,11 @@ from tests.integration.support import (
 
 pytestmark = pytest.mark.integration
 
-LONG_PROMPT = "请分十步详细分析分布式系统中的幂等设计，每步单独成段并编号，不要使用任何工具。"
+LONG_PROMPT = (
+    "请撰写一篇不少于 6000 字的超长技术综述，主题是分布式系统中的幂等设计。"
+    "要求分二十个章节逐一展开，每章单独编号并包含原理阐述、正反案例、实现细节与常见误区，"
+    "每章不少于 300 字。必须一次性完整输出全部二十章，中途不要总结、不要省略、不要使用任何工具。"
+)
 PAUSE_TOO_LATE = "平台在 pause 生效前已结束回答，未能进入 PAUSED；请换输出更长的 Flow 或提示词"
 NO_CHECKPOINT = "平台未返回当前 run 的可恢复检查点"
 FINISHED_STATES = {SessionState.DONE, SessionState.IDLE}
@@ -83,17 +87,19 @@ async def test_resume_keeps_run_and_restart_creates_new_runs(
         session = await _paused_session(agent, time_budget)
         paused_run = _run_id(session)
 
-        resumed = await consume(session.resume(await _checkpoint_for(agent, session)), time_budget)
+        resumed = await consume(
+            await session.resume(await _checkpoint_for(agent, session)), time_budget
+        )
         assert not error_events(resumed)
         assert session.run_context.run_id == paused_run, "resume 不得创建新 run"
         assert session.state in FINISHED_STATES
         assert not recorder.duplicated(), "resume 后出现重复执行的工具调用"
 
-        await consume(session.retry(), time_budget)
+        await consume(await session.retry(), time_budget)
         retried_run = _run_id(session)
         assert retried_run != paused_run, "retry 应创建新 run"
 
-        await consume(session.repeat(), time_budget)
+        await consume(await session.repeat(), time_budget)
         assert _run_id(session) not in {paused_run, retried_run}, "repeat 应创建新 run"
         assert not recorder.duplicated()
 
@@ -107,7 +113,7 @@ async def test_attach_replays_without_new_execution(
         paused_run = _run_id(session)
 
         before = list(recorder.executed)
-        attached = await consume(session.attach(), time_budget)
+        attached = await consume(await session.attach(), time_budget)
         assert not error_events(attached)
         assert session.run_context.run_id == paused_run, "attach 不得创建新 run"
         assert recorder.executed == before, "attach 回放不得再次执行工具"
@@ -120,7 +126,7 @@ async def test_checkpoint_is_not_resumed_twice_in_parallel(
         session = await _paused_session(agent, time_budget)
         checkpoint = await _checkpoint_for(agent, session)
 
-        first = asyncio.create_task(consume(session.resume(checkpoint), time_budget))
+        first = asyncio.create_task(consume(await session.resume(checkpoint), time_budget))
         await asyncio.sleep(0)
         with pytest.raises(SessionConflictError):
             await session.resume(checkpoint)

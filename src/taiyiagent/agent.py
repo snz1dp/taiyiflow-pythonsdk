@@ -723,6 +723,26 @@ class TaiyiAgent:
     async def _new_session_id(self) -> str:
         return await self.session_api.create_session_id()
 
+    def _observe_tool_call(self, session: AgentSession, event: StreamEvent) -> None:
+        """Synchronously mark a tool call as observed before concurrent dispatch.
+
+        Recovery safety must not depend on the dispatch task getting a chance
+        to run: the producer can reach EOF/close in the same loop iteration
+        (e.g. a tool event immediately followed by stream end), and an
+        unobserved tool side effect would wrongly permit an automatic restart.
+        """
+        if event.event not in {EventType.CLIENT_TOOL, EventType.MCP_TOOL, EventType.BUILT_IN}:
+            return
+        if session.state in {
+            SessionState.PAUSING,
+            SessionState.PAUSED,
+            SessionState.CANCELLED,
+            SessionState.INTERRUPTED,
+        }:
+            return
+        session._tool_execution_observed = True
+        session._state = SessionState.TOOL_CALLING
+
     async def _dispatch_tool_event(self, session: AgentSession, event: StreamEvent) -> None:
         if event.event not in {EventType.CLIENT_TOOL, EventType.MCP_TOOL, EventType.BUILT_IN}:
             return

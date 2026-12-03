@@ -6,6 +6,13 @@
 
 ## [Unreleased]
 
+### 修复（Phase 17.11：执行控制死锁与 pause 终态缺口，2026-12-03）
+
+- **本地 `pause()` 受理（`pause_requested`）后将正确终态化 `PAUSED`**：服务端用户暂停检查点事件到达、或检查点事件丢失但流 close 到达时，会话不再被误读 `DONE` 或悬挂在 `PAUSING`（对齐 Java `finalizeUserPause`/`handleStreamClose` PAUSING 分支）。
+- **消费者回调内调用 `pause()`/`cancel()` 不再死锁**：工具分派改为并发任务执行，等待审批的工具不再阻塞事件流读取；控制调用可正常观察服务端检查点/close。终态转换（`interrupt`/失败/新流）统一取消在飞工具任务，不留后台孤儿；流结束前在飞工具的 REST 回报仍先完成再终态化（工具结果回报契约不变）。
+- **并发化配套时序保障**：工具调用在分派前同步标记观察（AUTO 恢复不会在「工具事件+立即断流」时误判可安全 restart）；消费者读到工具事件后立即 `approve(call_id)` 能命中已注册的审批请求；流终态后完成的工具分派不再抛 `Cannot change state of finished Timeout`。
+- **`pause`/`cancel`/`interrupt` 不再吞掉消费者未读事件**：终止标记追加在已排队事件之后（如暂停检查点事件本身可被消费）；事件队列背压语义不变（慢消费者不丢消息，仅心跳可丢弃）。
+
 ### 修复（Phase 22：Worker 显式暂停不再被协同重连覆盖，2026-12-02）
 
 - **`DigitalWorker.pause()` 后协同连接就绪（首连晚到或断线重连）不再意外恢复接单**（14.1 遗留缺陷收口，Q24=A）：`WorkerRuntime` 增显式暂停标志，`online()` 遇暂停保持 `PAUSED` 不接单，仅显式 `resume()` 解除；重连后的 Outbox 补传、死信对账与断连会话恢复轮照常执行（对账不是接新任务）。新增只读属性 `WorkerRuntime.paused` 与 `WorkerRuntime.resume()` 方法（`DigitalWorker` 公开 API 不变，`health_status()` 字段不变）。修复只会更严不会更宽：此前暂停被重连解除属缺陷行为。Java `WorkerRuntime.online()` 存在同源缺陷（且其任务完成回调在暂停期间也会翻转状态），Python 先行修复，跨 SDK 提案待提交。语义见[数字员工](docs/digital-worker.md)。

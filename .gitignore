@@ -16,3 +16,4 @@ deploy/worker.env
 
 # Client-local artifacts (browser screenshots, session caches)
 .snz1dp/
+logs/

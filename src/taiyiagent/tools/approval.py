@@ -30,6 +30,15 @@ class ApprovalBroker:
             if current is not None and current[1] is future:
                 del self._pending[call_id]
 
+    def has_pending(self, session_id: str) -> bool:
+        """Whether any approval request of this session is already registered.
+
+        The producer uses this to yield until a concurrently dispatched tool
+        call has registered its approval, so a consumer approving right after
+        reading the tool event never races the registration.
+        """
+        return any(pending_session == session_id for pending_session, _ in self._pending.values())
+
     def approve(self, call_id: str) -> bool:
         return self._complete(call_id, Approval(PermissionDecision.ALLOW))
 

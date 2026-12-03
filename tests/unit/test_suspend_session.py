@@ -233,6 +233,96 @@ async def test_user_pause_checkpoint_then_close_ends_paused(
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_local_pause_requested_checkpoint_finalizes_paused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """本地 pause() 受理（pause_requested）后，服务端 checkpoint-created 事件
+    落地即终态化 PAUSED（Java finalizeUserPause 的 PAUSING 分支；2026-12-03
+    联调 #4 发现 Python 漏掉该分支导致误读 DONE）。"""
+    from taiyiagent import AgentLoopControlResult
+
+    agent = make_agent(tmp_path)
+    requests: list[ChatRequest] = []
+    checkpoint_seen = __import__("asyncio").Event()
+
+    async def paused_run(request: ChatRequest) -> AsyncIterator[StreamEvent]:
+        yield event("message", run_id="run-1", event_id="event-1", chunk="第一段")
+        await checkpoint_seen.wait()
+        yield event(
+            "message",
+            name="agent_loop_checkpoint_created",
+            run_id="run-1",
+            checkpoint_id="checkpoint-1",
+            checkpoint_status="paused",
+            pause_reason="user",
+            requires_user_resume=True,
+        )
+        yield event("close", run_finished=True)
+
+    async def pause(session_id: str, run_id: str | None = None) -> AgentLoopControlResult:
+        return AgentLoopControlResult(
+            session_id=session_id,
+            run_id=run_id or "run-1",
+            status="pause_requested",
+            request_id="pause-req-1",
+        )
+
+    monkeypatch.setattr(agent.execution, "pause", pause)
+    patch_stream(monkeypatch, agent, paused_run, requests)
+    session = agent.session("session-1")
+    received: list[StreamEvent] = []
+    async for item in session.chat("hello"):
+        received.append(item)
+        if item.message_text:
+            result = await session.pause()
+            assert result.status == "pause_requested"
+            assert session.state is SessionState.PAUSING
+            checkpoint_seen.set()
+    assert session.state is SessionState.PAUSED
+    assert received[-1].message_name == "agent_loop_checkpoint_created"
+    await agent.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_local_pause_requested_close_without_checkpoint_finalizes_paused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pause 已受理但 checkpoint-created 事件丢失（跨实例发布失败）：服务端
+    close 即持久暂停确认，终态化 PAUSED 而非 DONE（Java handleStreamClose
+    PAUSING 分支）。"""
+    from taiyiagent import AgentLoopControlResult
+
+    agent = make_agent(tmp_path)
+    requests: list[ChatRequest] = []
+    close_gate = __import__("asyncio").Event()
+
+    async def paused_run(request: ChatRequest) -> AsyncIterator[StreamEvent]:
+        yield event("message", run_id="run-1", event_id="event-1", chunk="第一段")
+        await close_gate.wait()
+        yield event("close", run_finished=True)
+
+    async def pause(session_id: str, run_id: str | None = None) -> AgentLoopControlResult:
+        return AgentLoopControlResult(
+            session_id=session_id,
+            run_id=run_id or "run-1",
+            status="pause_requested",
+            request_id="pause-req-1",
+        )
+
+    monkeypatch.setattr(agent.execution, "pause", pause)
+    patch_stream(monkeypatch, agent, paused_run, requests)
+    session = agent.session("session-1")
+    async for item in session.chat("hello"):
+        if item.message_text:
+            await session.pause()
+            close_gate.set()
+    assert session.state is SessionState.PAUSED
+    await agent.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_agent_loop_waiting_then_close_ends_suspended(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

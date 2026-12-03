@@ -16,6 +16,12 @@
 
 取消、确认暂停与 interrupt 置位本轮工具取消标记后，在途工具的迟到结果按代次 + 取消标记 + 会话状态（PAUSING/PAUSED/CANCELLED/INTERRUPTED）短路丢弃，不再 REST 回传——服务端会在取消/暂停检查点把未完成调用标记为 cancelled。取消标记在新建流时单点重置，旧轮工具上下文仍持有已取消的旧标记。
 
+### 本地 pause 的终态化与回调内控制调用
+
+`pause()` 返回 `pause_requested` 后会话进入 `PAUSING`；服务端用户暂停检查点事件（`agent_loop_checkpoint_created`，`pause_reason=user`）到达即终态化 `PAUSED`。若检查点事件丢失（跨实例发布失败）而流以 close 结束，该 close 同样视为持久暂停确认，终态化 `PAUSED` 而非 `DONE`（对齐 Java `finalizeUserPause`/`handleStreamClose`）。
+
+工具分派与事件流读取并发执行：等待审批的工具不会阻塞流读取，因此可以在 `StreamHook.on_event` 等消费者回调里直接 `await session.pause()` / `session.cancel()`——控制调用能正常观察服务端检查点/close，不会与审批等待互相死锁。消费者读到工具事件后可立即 `approve(call_id)`/`deny(call_id)`（审批请求在事件可见前已注册）。流正常结束（close 或 EOF）时，在飞工具会先完成 REST 结果回报再落终态；`interrupt()`、失败与新流启动则直接取消在飞工具任务，迟到结果按上述短路规则丢弃。
+
 ### Worker 任务取消的执行方确认通道
 
 Worker 收到平台取消后以 `PlatformTaskReporter.cancelled` 向平台确认。**非 schedule 任务的确认通道为协同 WS `task.status(status=cancelled)`**（对齐 Java `0a75f3a` D-AI4-CANCEL：后端 REST PATCH 的 status 枚举不含 cancelled，PATCH 会被 422 拒绝；WS 通道由后端 `_resolve_feedback_status` 允许 cancelled 并幂等落库）。WS 未连接或发送器未接线时抛异常进入 `REPORT_UNKNOWN`，`connection.ready` 后由 `flush_unknown_reports()` 补传，不静默丢弃；平台快照已 cancelled 且 `cancel_request_id` 一致时幂等短路不重发。schedule 任务的 cancelled 仍走 Schedule REST report。详见[协同插件](collaboration.md#取消终态确认taskstatus)。
