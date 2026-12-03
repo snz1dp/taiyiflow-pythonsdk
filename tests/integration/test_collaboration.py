@@ -11,11 +11,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
 from tests.integration.conftest import IntegrationSettings
-from tests.integration.support import optional, wait_until
+from tests.integration.support import build_agent, optional, wait_until
 
 pytest.importorskip("cryptography", reason="worker extra is required")
 
@@ -89,7 +90,7 @@ def _worker_id() -> str:
 
 
 def _phase(
-    settings: IntegrationSettings, workspace: Path, state_dir: Path
+    settings: IntegrationSettings, workspace: Path, state_dir: Path, worker_id: str
 ) -> tuple[DigitalWorker, _Journal]:
     """一次 Worker 生命周期：handler、回报器与 Worker 共用同一个认证对象。"""
     auth = WorkerAuth.api_key(settings.api_key)
@@ -98,7 +99,10 @@ def _phase(
         base_url=settings.base_url,
         auth=auth,
         workspace=workspace,
-        identity=WorkerIdentity(_worker_id(), "taiyiflow-it-worker"),
+        identity=WorkerIdentity(worker_id, "taiyiflow-it-worker"),
+        client_id=worker_id,
+        device_id=worker_id + "-dev",
+        client_type="desktop",
         abilities=frozenset({Ability.files()}),
         identity_validator=_AcceptIdentity(),
         state_dir=state_dir,
@@ -114,10 +118,27 @@ async def test_dispatched_task_reports_running_first_and_restart_does_not_replay
 ) -> None:
     observe = float(optional("TAIYIFLOW_IT_RESTART_OBSERVE_SECONDS") or 20)
     state_dir = workspace.parent / "state"
+    # 缺省用随机 workerId 并由脚本经 REST 自行下发任务（fail_if_offline 立即
+    # WS 派发，2026-12-03 联调实证）；显式 TAIYIFLOW_IT_WORKER_ID 时保留
+    # 由操作者在平台下发任务的原口径。
+    explicit_worker = optional("TAIYIFLOW_IT_WORKER_ID")
+    worker_id = explicit_worker or f"py-it-worker-{uuid4().hex[:10]}"
 
-    worker, journal = _phase(settings, workspace, state_dir)
+    worker, journal = _phase(settings, workspace, state_dir, worker_id)
     async with worker:
         assert worker.is_connected
+        if explicit_worker is None:
+            driver = build_agent(settings, workspace.parent / "driver-ws")
+            async with driver:
+                created = await driver.collaboration_tasks.create(
+                    {
+                        "task_kind": "remote_task",
+                        "delivery_policy": "fail_if_offline",
+                        "target_client_id": worker_id,
+                        "command_payload": {"prompt": "it-collaboration-roundtrip"},
+                    }
+                )
+                assert isinstance(created, dict) and (created.get("id") or created.get("task_id"))
         if not await wait_until(lambda: bool(journal.completed()), time_budget):
             pytest.fail(NO_TASK)
 
@@ -129,7 +150,7 @@ async def test_dispatched_task_reports_running_first_and_restart_does_not_replay
             f"任务 {task_id} 的回报顺序错误：{order}"
         )
 
-    worker, restarted = _phase(settings, workspace, state_dir)
+    worker, restarted = _phase(settings, workspace, state_dir, worker_id)
     async with worker:
         assert worker.is_connected, "重启后未能重新连接平台"
         await asyncio.sleep(observe)

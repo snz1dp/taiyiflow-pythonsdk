@@ -124,7 +124,11 @@ async def test_websocket_sends_one_request_frame(monkeypatch: pytest.MonkeyPatch
 
     async def connect(url: str, **kwargs: object) -> FakeWebSocket:
         captured_url.append(url)
-        assert kwargs["additional_headers"] == {"X-Credential": "credential"}
+        # 对话 WS 与协同 WS 同源携带 Bearer 头（网关 ssoauth 不消费 __TOKEN__ query）。
+        assert kwargs["additional_headers"] == {
+            "X-Credential": "credential",
+            "Authorization": "Bearer token with space",
+        }
         return websocket
 
     monkeypatch.setattr("taiyiagent.transport.websocket.connect", connect)
@@ -141,6 +145,32 @@ async def test_websocket_sends_one_request_frame(monkeypatch: pytest.MonkeyPatch
     assert websocket.closed
     assert "/root/api/v1/run/flow%2Fa/websocket" in captured_url[0]
     assert "__TOKEN__=token+with+space" in captured_url[0]
+
+
+@pytest.mark.asyncio
+async def test_websocket_explicit_authorization_wins(monkeypatch: pytest.MonkeyPatch) -> None:
+    """显式 credential_headers 的 Authorization 优先；令牌快照 URL 与头共用。"""
+    websocket = FakeWebSocket()
+    captured: list[tuple[str, dict[str, str]]] = []
+    tokens = iter(["first-token", "second-token"])
+
+    async def connect(url: str, **kwargs: object) -> FakeWebSocket:
+        headers = kwargs["additional_headers"]
+        assert isinstance(headers, dict)
+        captured.append((url, headers))
+        return websocket
+
+    monkeypatch.setattr("taiyiagent.transport.websocket.connect", connect)
+    client = WebSocketStreamClient(
+        "https://example.test",
+        lambda: next(tokens),
+        "flow",
+        credential_headers={"Authorization": "Bearer explicit"},
+    )
+    _ = [event async for event in client.stream(ChatRequest(input_value="hello"))]
+    url, headers = captured[0]
+    assert headers["Authorization"] == "Bearer explicit"
+    assert "__TOKEN__=first-token" in url  # 每次连接只取一次令牌快照
 
 
 class BlockingWebSocket(FakeWebSocket):

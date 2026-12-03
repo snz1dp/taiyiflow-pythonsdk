@@ -34,4 +34,6 @@ async def test_chat_over_each_protocol(
     assert any(event.is_close for event in events), "no close event received"
     assert not [event for event in events if event.is_error], "unexpected error event"
     assert session.state is SessionState.DONE
-    assert session.run_context.recovery_generation == 0, "unexpected recovery attempt"
+    # recovery_generation 是流启动代际计数（Java startExecution 同源）：
+    # 正常一次 start 后为 1；>1 才意味着发生了恢复/重启。
+    assert session.run_context.recovery_generation == 1, "unexpected recovery attempt"

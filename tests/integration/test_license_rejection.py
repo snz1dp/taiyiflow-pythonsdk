@@ -84,7 +84,8 @@ async def test_expired_license_chat_fails_without_retry_or_recovery(
 
         assert _is_license_rejection(raised, events), f"未识别为授权拒绝：{raised!r}"
         assert session.state is SessionState.ERROR
-        assert session.run_context.recovery_generation == 0, "授权拒绝后不得进入恢复流程"
+        # 首次 start 计 1 代；授权拒绝后不得再进入恢复/重启（>1）。
+        assert session.run_context.recovery_generation <= 1, "授权拒绝后不得进入恢复流程"
 
 
 async def test_terminal_limit_stops_collaboration_reconnect(time_budget: float) -> None:
