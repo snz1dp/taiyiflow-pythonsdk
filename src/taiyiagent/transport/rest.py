@@ -274,6 +274,7 @@ class RestClient:
                         _parse_detail(body),
                         method=method,
                         path=path,
+                        headers=response.headers,
                     )
                 yield response
                 return
@@ -297,6 +298,7 @@ class RestClient:
             _parse_detail(response.content[: 64 * 1024]),
             method=method,
             path=path,
+            headers=response.headers,
         )
 
 

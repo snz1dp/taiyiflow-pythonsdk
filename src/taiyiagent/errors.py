@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from typing import Any
+
+# Machine-readable refusal code on selected backend HTTP errors (utils/constants.py).
+FLOW_ERROR_CODE_HEADER = "x-taiyiflow-error-code"
 
 # Key/value style secrets: query parameters, header lines and bare assignments.
 # Optional quotes around the separator let JSON bodies ("api_key": "…") match;
@@ -20,6 +24,15 @@ _URL_USERINFO = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^\s/?#@]+@")
 def redact(value: object) -> str:
     text = _SENSITIVE.sub(lambda match: match.group(1) + "***", str(value))
     return _URL_USERINFO.sub(r"\1***@", text)
+
+
+def _header(headers: Mapping[str, str] | None, name: str) -> str | None:
+    if headers is None:
+        return None
+    for key, value in headers.items():
+        if key.lower() == name and value.strip():
+            return value.strip()
+    return None
 
 
 class TaiyiFlowError(Exception):
@@ -96,11 +109,13 @@ class ApiError(TransportError):
         *,
         method: str | None = None,
         path: str | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> None:
         self.status_code = status_code
         self.detail = detail
         self.method = method
         self.path = path
+        self.error_code = _header(headers, FLOW_ERROR_CODE_HEADER)
         location = f" for {method} {path}" if method and path else ""
         super().__init__(f"REST error {status_code}{location}")
 

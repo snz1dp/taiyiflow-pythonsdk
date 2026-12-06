@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
-from ..errors import redact
+from ..errors import ApiError, redact
 from ..models import ChatRequest, ToolCall, ToolResult
-from ..transport.capabilities import ConfigClient, FileClient, UploadedFile, validate_files
+from ..transport.capabilities import (
+    ConfigClient,
+    FileClient,
+    ModelsClient,
+    UploadedFile,
+    validate_files,
+)
 from ..transport.config import ServiceConfig
 from ..transport.flow_run import (
     FlowRunClient,
@@ -19,6 +26,20 @@ from ..transport.flow_run import (
 from ..transport.rest import RestClient
 from .definitions import tool_definition
 from .manager import PluginManager, ToolExecutionContext
+
+log = logging.getLogger(__name__)
+
+# Server refusals of the selected image model that a resubmission without the
+# model can survive: the understanding flow then uses its own default model.
+_MODEL_REJECTED_CODES = frozenset(
+    {
+        "model_key_not_allowed",
+        "model_not_found",
+        "provider_unavailable",
+        "api_key_invalid",
+        "api_key_decrypt_failed",
+    }
+)
 
 _IMAGE_EXTENSIONS = frozenset({"jpg", "jpeg", "png", "gif", "svg", "webp", "bmp", "tif", "tiff"})
 _AUDIO_EXTENSIONS = frozenset({"mp3", "wav", "ogg", "flac", "aif", "m4a", "aac"})
@@ -57,6 +78,8 @@ class MediaUnderstandingPlugin:
         self.config = ConfigClient(rest)
         self.files = FileClient(rest)
         self.flow_runs = FlowRunClient(rest)
+        self.models = ModelsClient(rest)
+        self._multimodal_models: dict[str, frozenset[str]] = {}
         self.synchronous_timeout = synchronous_timeout
         self.image_poll_options = image_poll_options or FlowRunPollOptions(overall_timeout=29 * 60)
         self.audio_video_poll_options = audio_video_poll_options or FlowRunPollOptions(
@@ -179,6 +202,9 @@ class MediaUnderstandingPlugin:
             request = _request(context, arguments, uploaded)
             request.output_type = "any"
             if kind == "image":
+                model = await self._image_model(context)
+                if model:
+                    request.model_key = model
                 tweaks: dict[str, Any] = {"TextOutput-fXIUJ": {"output_format": "text"}}
                 if screenshot:
                     request.input_value = _screenshot_input(arguments)
@@ -193,15 +219,7 @@ class MediaUnderstandingPlugin:
                     tweaks["image_compression_strategy"] = compression
                 request.tweaks = tweaks
             try:
-                submitted = await self.flow_runs.submit_async(flow_id, request)
-                options = (
-                    self.image_poll_options if kind == "image" else self.audio_video_poll_options
-                )
-                task = await self.flow_runs.await_task(
-                    submitted.task_id,
-                    options=options,
-                    cancellation_requested=context.cancellation_requested,
-                )
+                task = await self._run_task(context, flow_id, request, kind)
                 if task.status != "success":
                     raise RuntimeError(_task_error(task))
             except Exception as exc:
@@ -243,6 +261,68 @@ class MediaUnderstandingPlugin:
             except Exception as exc:
                 raise _MediaOperationError("upload", paths, uploaded, exc) from exc
         return uploaded
+
+    async def _image_model(self, context: ToolExecutionContext) -> str | None:
+        """The session's selected model when it supports images; None keeps the flow default.
+
+        A text-only model would not fail on the server: the image is silently
+        dropped and the answer degrades, so the catalog decides, not the request.
+        """
+        flow_id = (context.flow_id or "").strip()
+        model = _selected_model(context)
+        if not model or not flow_id:
+            return None
+        keys = self._multimodal_models.get(flow_id)
+        if keys is None:
+            keys = await self._load_multimodal_models(flow_id)
+        return model if model in keys else None
+
+    async def _load_multimodal_models(self, flow_id: str) -> frozenset[str]:
+        try:
+            response = await self.models.list(flow_id)
+        except Exception:
+            # An unavailable catalog must not block image understanding: the flow's
+            # default model is used and nothing is cached, so the next call asks again.
+            log.warning(
+                "Multimodal model catalog unavailable for flow %s; using flow default model",
+                flow_id,
+                exc_info=True,
+            )
+            return frozenset()
+        keys = _multimodal_keys(response)
+        self._multimodal_models[flow_id] = keys
+        return keys
+
+    async def _run_task(
+        self,
+        context: ToolExecutionContext,
+        flow_id: str,
+        request: ChatRequest,
+        kind: Literal["image", "audio", "video"],
+    ) -> FlowRunTask:
+        options = self.image_poll_options if kind == "image" else self.audio_video_poll_options
+        task = await self.flow_runs.await_task(
+            (await self._submit(flow_id, request)).task_id,
+            options=options,
+            cancellation_requested=context.cancellation_requested,
+        )
+        if task.status == "success" or not _rejected_selected_model(task.error, request):
+            return task
+        request.model_key = None
+        return await self.flow_runs.await_task(
+            (await self.flow_runs.submit_async(flow_id, request)).task_id,
+            options=options,
+            cancellation_requested=context.cancellation_requested,
+        )
+
+    async def _submit(self, flow_id: str, request: ChatRequest) -> FlowRunTask:
+        try:
+            return await self.flow_runs.submit_async(flow_id, request)
+        except ApiError as exc:
+            if not _model_rejected(exc.error_code, request):
+                raise
+            request.model_key = None
+            return await self.flow_runs.submit_async(flow_id, request)
 
     @staticmethod
     def register(manager: PluginManager, rest: RestClient) -> MediaUnderstandingPlugin:
@@ -340,6 +420,46 @@ class _MediaOperationError(Exception):
             details["cancellation_requested"] = self.cause.cancellation_requested
         result.result = details
         return result
+
+
+def _model_rejected(code: str | None, request: ChatRequest) -> bool:
+    if code not in _MODEL_REJECTED_CODES or request.model_key is None:
+        return False
+    log.warning(
+        "Image understanding model %s was rejected (%s); resubmitting without it",
+        request.model_key,
+        code,
+    )
+    return True
+
+
+def _rejected_selected_model(error: Any, request: ChatRequest) -> bool:
+    code = error.get("code") if isinstance(error, Mapping) else None
+    return _model_rejected(code if isinstance(code, str) else None, request)
+
+
+def _selected_model(context: ToolExecutionContext) -> str | None:
+    candidates: list[Any] = []
+    if context.chat_request is not None:
+        candidates.append(context.chat_request.model_key)
+    if context.capabilities is not None:
+        candidates.append(context.capabilities.get("model"))
+    for value in candidates:
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _multimodal_keys(response: object) -> frozenset[str]:
+    models = response.get("available_models") if isinstance(response, dict) else None
+    keys: set[str] = set()
+    for item in models if isinstance(models, list) else []:
+        if not isinstance(item, dict) or item.get("multimodal_supported") is not True:
+            continue
+        key = item.get("model_key")
+        if isinstance(key, str) and key.strip():
+            keys.add(key)
+    return frozenset(keys)
 
 
 def _resolve_paths(context: ToolExecutionContext, arguments: Mapping[str, Any]) -> list[Path]:
