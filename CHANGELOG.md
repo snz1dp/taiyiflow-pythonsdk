@@ -6,6 +6,48 @@
 
 ## [Unreleased]
 
+### 变更（Phase 26–28 收尾补齐，2026-12-12）
+
+- **会话关闭时停止后台进程**：`AgentSession.aclose()` 会停止该会话仍在运行的后台进程（对齐 Java `ShellPlugin` 的 `onClose`）。**行为变更**：此前关闭会话后这些进程会继续运行，直到自然退出或 Agent/Worker 关闭。一次运行到达终态（如 DONE）不停止后台进程。
+- `write_file` 与 `file_edit` 原子写的临时文件改名为 `.taiyiflow-*.tmp`，与工作区扫描的跳过规则一致，扫描进行期间的写入不再可能被计为文件变更。
+- **修复 Worker 的平台恢复通知竞态**（对齐 Java D-AT-RESUME-RACE）：恢复通知早于被冻结的源流关闭到达时，此前回 `already_running`，任务随后永久搁浅；现在把恢复延迟到会话落定后执行，运行已直接结束则回 `ignored_stale`。等待上限 120 秒，到期不回执，由平台重投通知。
+- **ready 检查点复位挂起标志**（对齐 Java D-AT-RESUME-RACE-2）。**行为变更**：同一次运行的流上先出现 waiting、后出现 ready 的 `tool_suspend` 检查点时，流正常结束后会话状态由 SUSPENDED 改为 DONE；未出现 ready 检查点的挂起运行仍为 SUSPENDED。`RunContext` 新增 `has_outstanding_suspensions`，并以 `tool_suspend` 检查点事件中的 `waiting_call_ids`/`uncertain_call_ids`（如有）作为权威挂起集。
+
+### 新增（Phase 27：介入事项，上游对齐 2026-12 批次，2026-12-11）
+
+- **`request_user_action`（27.1，对齐 Java AT-A）**：请用户本人完成登录、授权、扫码等操作并挂起会话，等待用户在待办中确认。`TaiyiAgent(enable_request_user_action=True)` 或 Worker 配置 `tools.request-user-action.enabled: true` 显式开启，默认不注册。参数为 `title`、`reason`、`url`、`timeout_seconds`；平台 `/config` 的 `feature_flags.support_suspend` 不为 `true`（含读取失败）时返回降级提示而不挂起。该工具归入需要确认的写操作类。用法见[插件](docs/plugins.md#request_user_action)。
+- **浏览器登录页探测（27.2，对齐 Java AT-B）**：`navigate`、`tabs_create`、`click` 后判断当前页面是否为登录/授权页，命中时在结果末尾追加系统提示。**行为变更**：命中时这三个工具的结果由对象变为文本（原结果的 JSON 加提示）。`BrowserSettings` 新增 `login_gate_detection`（默认开）、`login_path_patterns`、`sso_login_url`，Worker 对应 `tools.browser.login-gate-detection`、`login-path-patterns`、`sso-login-url`；未显式配置 `sso_login_url` 时会读取一次平台 `/config` 的 `xeai_sso_login_url`。规则见[浏览器工具](docs/browser.md#登录页探测)。
+- `ServiceConfig` 新增 `support_suspend()` 与 `sso_login_url()`。
+
+### 新增（Phase 26：执行面与连接诊断，上游对齐 2026-12 批次，2026-12-11）
+
+- **工作区扫描审计（26.4，对齐 Java XD-A）**：`shell_exec`（及 `shell`、`bash`、`execute_command`）新增 `scan_workspace` 与 `fileOperations` 参数，结果新增 `file_operations` 与 `workspace_audit`。命令结束后按元数据比对工作区（忽略依赖、构建、缓存、状态与凭证目录），上报 `create`/`edit`/`delete`；命令也可以声明自己创建、修改、移动或删除的文件，目录声明展开为逐个文件（上限 1000）。扫描有硬上限（深度 12、条目 20000、耗时 250 毫秒），命中上限、读取失败或扫描期间目录被修改时标记为不完整，不输出部分结果。新增 `taiyiagent.WorkspaceAudit`。**行为变更**：(1) 解释器与构建类命令缺省开启扫描，这类命令的结果多了上述两个字段，按字段集合做严格断言的调用方需同步；(2) 四个别名的工具描述改为中文，与平台其他工具一致；(3) 工具注册时新增会话结束回调，`PluginManager` 新增 `register_session_finish()`。规则见[插件](docs/plugins.md#工作区扫描审计)。
+- **协同连接诊断（26.1）**：就绪超时的异常文案改为 `Collaboration connection was not ready before timeout`，期间有过连接失败时附上最近一次错误的摘要（仅异常类名与 HTTP 状态码，不含消息、URL 与凭证）。
+- **握手 `device-name`（26.2）**：协同握手 query 新增 `device-name`，取 Worker 配置 `identity.device-name`，留空时取主机名（截断到 64 字符）。
+- **`notification.read_sync` 显式忽略（26.3）**：该事件此前落入未知消息分支，现在显式忽略并做去重日志，行为不变。
+
+### 新增（Phase 25：协同主体、通知与待办，上游对齐 2026-12 批次，2026-12-11）
+
+- **接入凭证与握手类型（25.1/25.2，对齐 Java PN-B/D4）**：`WorkerAuth.with_principal_credential()` 把 `tyac-` 接入凭证叠加在账号凭证上，仅经 `X-Taiyi-Principal-Credential` 头发送；配置新增 `auth.principal-credential-secret`、`identity.principal-id`、`auth-base-url`（persistentToken 的换牌基址，首次换牌与 401 刷新都使用）与 `collaboration-client-type`。握手 `client-type` 缺省按认证形态推导：接入凭证 `assistant`、API Key/JWT `agentbot`、persistentToken `text`；人账号自报 `assistant`/`agentbot` 在认证前报错。
+- **行为变更：API Key/JWT 形态 Worker 的协同握手 `client-type` 由固定 `text` 改为 `agentbot`**。依赖旧值的部署请显式配置 `collaboration-client-type: text`。
+- **会话归属主体（25.2）**：`ChatRequest` 新增可空的 `principal_id` 与 `actor_principal_id`；`TaiyiAgent(principal_id_supplier=...)` 在每次发起对话时读取并填充未设置的 `principal_id`（显式值优先）。
+- **todo 派发执行（25.3/25.4，PN-C）**：能力串补 `task.todo.v1` 与 `coordination.v1`；`TaskDispatch` 新增 `target_principal_id`、`source_principal_type`、`source_principal_id`、`files`。todo 与 remote_task 走同一 Flow 会话链路：`child_session_id`/`child_run_id` 作为会话与运行标识，`files` 进入 `input_files`，`request_mode` 非空时必须是 `ask`/`plan`/`agent`；与 Worker 绑定 flow 不一致时拒绝执行。来源主体为其他 `agent` 且两步只读确认同账号时转发 `actor_principal_id`，其余情况不转发。
+- **通知回调与结果对账（25.5，PN-A）**：`WorkerHook.on_notification(delivery)`；就绪后补拉最近 50 条通知；`intent=task_result` 触发只读对账——平台终态与本地不一致时告警并回调 `on_error("task-result-reconcile", ...)`，不取消、不重放。同一 `任务:状态` 只对账一次（上限 1000 条），查询失败的任务冷却 60 秒，本地无执行记录的任务不查询平台。带接入凭证的 Worker 被踢出且原因含「凭证」时按 `on_error("credential", ...)` 通知。
+- **派发待办与知会（25.6，PN-D/D2）**：新增 `TodoCreate`、`NoticeCreate`、`NotificationPolicy`、`PrincipalClient`（包根与 `taiyiagent.worker` 均导出）；`DigitalWorker.dispatch_todo()`、`dispatched_todo_status()`、`send_notice()`、`notification_policy()`、`update_notification_policy()`。带 `tyac-` 接入凭证时这些调用在本地拒绝（不在后端 REST 白名单内）。
+- **通知类调度（25.7，S-14）**：`schedule_create`/`schedule_update` 新增 `action_kind` 与 `notice_payload`（白名单键，`text` 必填）；`ScheduleRoute` 新增 `principal_id`。
+- **行为变更：任务结果文本剥离 think 块（25.8）**：默认任务路由与 schedule 的结果 `text` 去除 `<think>…</think>` 块，可见段以空行拼接，未闭合块之后的内容丢弃；此前结果文本保留 think 标签。`summary` 的取值不变。
+- `PlatformTaskReporter` 新增可选参数 `credential_headers`；`WorkerConfig` 新增 `auth_base_url`、`collaboration_client_type`。
+
+### 修复（Phase 24：可靠性与现网契约修复，上游对齐 2026-12 批次，2026-12-11）
+
+- **定时任务终态回报改走协同 WS（破坏性：`TaskReporter.timeout()` 签名变更）**（24.1，对齐 Java S-7/D1）：schedule 的 ack 与终态回报封套补 `task_id=run_record_id`（后端对 `task.*` 事件必填，此前被封套校验拒绝、只能靠 REST 兜底）。`DigitalWorker` 为默认 `PlatformTaskReporter` 接线 WS 发送器后，success/failed/running/timeout/cancelled **只走 WS**，WS 不可达时抛错并进入 `REPORT_UNKNOWN`，待 `connection.ready` 后补传（只补回报，不重新执行）；未启动协同插件的 Worker 仍回退 REST。新增 `ScheduleStatusReport`、`ScheduleStatusSender`、`PlatformTaskReporter.set_schedule_status_sender()`；`TaskTimeoutError` 增 `duration_ms`。**迁移**：`TaskReporter.timeout` 签名由 `(task, error)` 改为 `(task, error, duration_ms=0)`，执行器以三个位置参数调用——自定义 reporter 必须同步增加该参数，否则回报抛 `TypeError` 并落入 `REPORT_UNKNOWN`。`CollaborationPlugin.send_schedule_status` 增可选 `duration_ms`（仅正整数时发送）与 `cancel_request_id`。
+- **平台取消正在执行的定时任务（D6）**：新增入站分支 `schedule_task.cancel`（`on_schedule_cancel` 回调、`ScheduleCancel` 模型）与重连后的 `schedule_runs.recent` 取消补投（按 `cancel_request_id` 去重）。`TaskExecutor.schedule_cancel` 以 `run_record_id` 为锚点：取消先于派发到达时暂存并在派发时拒绝启动，重复取消幂等，已终态返回 `False`。**行为变更**：`TaskExecutor.cancel_all` 现在同时取消在途的 schedule 运行（此前显式跳过）。
+- **重连补投改用偏移量分页（D2）**：`tasks.fetch_recent` 与新增的 `schedule_runs.fetch_recent` 使用 `{limit, offset}`，不再依赖后端已不返回的 `next_cursor`；未完成任务超过 20 条时可继续拉取后续页。**Python 新增的有界保护**：每次连接每个事件最多续拉 50 页（Java 不设上限），剩余条目留待下一次重连补投。
+- **任务执行中断连不再误报失败（D3）**：默认任务路由的会话在执行中进入断连后，任务保持 RUNNING 等待重连恢复续跑。**Python 新增的有界保护**：等待上限 300 秒（Java 不设上限），超时后仍按失败收尾。
+- **服务端优雅停机的网络冻结不再误判为执行成功（D4）**：收到 `agent_loop_network_freeze_requested` 或 `pause_reason=network` 检查点后，WS 关闭即使带 `run_finished:true` 也落 `DISCONNECTED` 而非 `DONE`，截断的输出不再作为成功结果回报。恢复退避以冻结事件的 `retry_after` 与 503 `server_draining` 的 `retry_after` 为下限，并受 `recovery_max_backoff` 封顶。新增关闭码 `CloseCode.SERVICE_RESTART = 1012`：MANUAL 下该关闭码按可恢复断连处理（此前按错误失败）。用户暂停/取消、工具挂起与 license 终态错误的既有优先级不变。
+- **网关登录页按凭证失效处理（D5）**：凭证失效时部分网关对 JSON 调用返回 200 的 HTML 登录页，此前抛通用 `TransportError`（JSON 解析失败）。现在 JSON 调用路径收到「2xx 但响应体不是 JSON」（不限于 `text/html`）时，先触发一次换牌重试，仍为异常则抛 `ApiError(401)` 并带明确 detail；空响应体仍按无内容处理返回 `{}`。**行为变更（2026-12-11 口径明确）**：任意调用（含 `get_bytes`、`request_raw`、`stream`）收到 302 时同样按凭证失效处理并触发一次换牌重试，此前抛 `ApiError(302)`；JSON 调用收到 2xx 非 JSON 响应体此前抛通用 `TransportError`，现在按 401 处理。其他 3xx 与非 2xx 的 HTML 保持原状态码；原始字节与下载路径的 2xx 响应体不做 JSON 判定。persistentToken 换牌端点返回登录页时抛明确文案的 `AuthenticationError`（不清除已存凭证）。依赖旧解析错误的调用方需改为按 `ApiError.status_code == 401` 分支。
+- **派单缺 `flow_id` 时回填默认 flow（G5）**：新增 Worker 配置 `request.default-flow-id` 与 `DigitalWorker(default_flow_id=...)`；payload 缺 `flow_id` 时按 `request.default-flow-id` 的取值处理：留空则任务快速失败，不发起任何执行；显式 flow 用它回填；哨兵 `SERVER_DEFAULT` 解析平台 `/config` 的 `default_flow_id`。回填的 flow 同时作为 todo 的跨 flow 绑定 flow。payload 自带的 `flow_id` 不受影响。与 Java 一致；唯一的差异是 `SERVER_DEFAULT` 按需解析，而不是在 Worker 启动时解析。用法见[数字员工](docs/digital-worker.md)。
+
 ### 变更（Phase 23：WS 握手移除 `__TOKEN__` query，统一 Bearer 头，2026-12-03）
 
 - **对话 WS 与协同 WS 握手不再携带 `__TOKEN__` query，鉴权统一 `Authorization: Bearer` 头**（对齐 Java SDK 同日变更）：生产网关 ssoauth 对 WS 握手只认 Bearer 头，后端身份解析（`get_websocket_loginuser`）同样只读 headers，`__TOKEN__` query 在网关与后端均无消费点，此前「保留以兼容直连后端」的说法不成立；移除后令牌不再进入 URL（访问日志/代理日志/URL 留存的泄漏面收敛）。每次连接/重连仍动态取最新令牌注入 Bearer 头，`credential_headers` 显式提供的 Authorization 优先，空令牌不注入头。协同 WS 的 client-id/device-id/connection-role 等握手 query 不变；日志与异常脱敏对 `__TOKEN__=` 的防御性覆盖保留。**迁移**：正常调用方无需改动；依赖「从 WS URL query 读取令牌」的自建代理/网关旁路需改为读取 Authorization 头。直连后端时协同 WS 身份解析只读凭证头的既有要求不变（`credential_headers` 提供 `X-Credential-Username` 等），详见[部署指南](docs/deployment.md)。

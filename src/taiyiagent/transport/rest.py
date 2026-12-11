@@ -15,6 +15,27 @@ from ..models import AgentLoopControlResult, ResumableCheckpoint
 TokenProvider = Callable[[], str]
 UnauthorizedHandler = Callable[[], Awaitable[None]]
 
+LOGIN_PAGE_DETAIL = "凭证已失效（网关返回登录页），请更新凭证或检查 persistentToken 换牌配置"
+LOGIN_REDIRECT_STATUS = 302
+
+
+def is_login_page(response: httpx.Response, *, json_expected: bool = True) -> bool:
+    """A response an authenticated API call never legitimately gets: the
+    gateway's redirect to its login page, or, on a JSON call, a 2xx body that is
+    not JSON (the gateway serving its login page directly). An empty body is not
+    a login page: it stays the caller's no-content result."""
+    if response.status_code == LOGIN_REDIRECT_STATUS:
+        return True
+    if not json_expected or not 200 <= response.status_code < 300:
+        return False
+    if not response.content.strip():
+        return False
+    try:
+        response.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return True
+    return False
+
 
 def path_segment(value: str) -> str:
     return quote(value, safe="")
@@ -159,7 +180,7 @@ class RestClient:
         )
 
     async def request(self, method: str, path: str, **kwargs: Any) -> Any:
-        response = await self._send(method, path, **kwargs)
+        response = await self._send(method, path, _login_page_check=True, **kwargs)
         if not response.content.strip():
             return {}
         try:
@@ -214,6 +235,9 @@ class RestClient:
         raise_for_status = bool(kwargs.pop("_raise_for_status", True))
         anonymous = bool(kwargs.pop("_anonymous", False))
         content_factory = kwargs.pop("_content_factory", None)
+        # Only JSON calls treat a non-JSON 2xx body as a login page: a raw
+        # download may legitimately be HTML. A redirect is abnormal on every call.
+        login_page_check = bool(kwargs.pop("_login_page_check", False))
         if kwargs.get("timeout") is None:
             kwargs.pop("timeout", None)
         for attempt in range(2):
@@ -230,6 +254,11 @@ class RestClient:
                 )
             except (httpx.HTTPError, OSError) as exc:
                 raise TransportError(f"REST request failed: {method} {path}") from exc
+            if is_login_page(response, json_expected=login_page_check):
+                if self._on_unauthorized and attempt == 0 and not anonymous:
+                    await self._on_unauthorized()
+                    continue
+                raise ApiError(401, {"detail": LOGIN_PAGE_DETAIL}, method=method, path=path)
             if (
                 response.status_code == 401
                 and self._on_unauthorized
@@ -264,6 +293,11 @@ class RestClient:
                 await context.__aexit__(None, None, None)
                 raise TransportError(f"Stream request failed: {method} {path}") from exc
             try:
+                if is_login_page(response, json_expected=False):
+                    if self._on_unauthorized and attempt == 0:
+                        await self._on_unauthorized()
+                        continue
+                    raise ApiError(401, {"detail": LOGIN_PAGE_DETAIL}, method=method, path=path)
                 if response.status_code == 401 and self._on_unauthorized and attempt == 0:
                     await self._on_unauthorized()
                     continue

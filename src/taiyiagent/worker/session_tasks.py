@@ -3,10 +3,9 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
-import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal, cast
 
 from ..agent import TaiyiAgent
@@ -49,11 +48,28 @@ _ACTIVE_STATES = frozenset(
 # (Phase 17.7, Java WAITING == Python SUSPENDED): the task loop waits for an
 # external wake-up instead of reporting a terminal status.
 _FROZEN_STATES = frozenset({SessionState.PAUSED, SessionState.SUSPENDED})
+# A platform resume notification may arrive while the frozen origin stream is
+# still active (D-AT-RESUME-RACE): these are the states it can still be in.
+_PRE_FREEZE_ACTIVE_STATES = frozenset(
+    {SessionState.CONNECTING, SessionState.STREAMING, SessionState.TOOL_CALLING}
+)
+_DEFERRED_RESUME_WAIT_SECONDS = 120.0
+_DEFERRED_RESUME_POLL_SECONDS = 0.2
 
 # Schedule run defaults (Phase 20.3/20.4, Electron schedule-run-policy.js).
 _SCHEDULE_DEFAULT_TIMEOUT_SECONDS = 300.0
 _SCHEDULE_REQUEST_MODES = frozenset({"agent", "ask", "plan", "command"})
-_THINK_BLOCK = re.compile(r"<think>[\s\S]*?</think>")
+# Opt-in fallback for dispatches without a payload flow_id (Java
+# DigitalWorker.USE_SERVER_DEFAULT_FLOW): resolve /config default_flow_id.
+SERVER_DEFAULT_FLOW = "SERVER_DEFAULT"
+_THINK_OPEN_TAG = "<think>"
+_THINK_CLOSE_TAG = "</think>"
+
+# D3 (Java fd540d3): a task whose session drops mid-run stays RUNNING while
+# reconnect recovery resumes it. Java waits without a bound; here the wait is
+# capped so a worker that never reconnects still reports a failure.
+_DISCONNECT_WAIT_TIMEOUT_SECONDS = 300.0
+_DISCONNECT_POLL_SECONDS = 0.2
 
 # Disconnect recovery ladder (Phase 20.6 S-12, Electron
 # agent-loop-recovery-policy.js): first probe immediately, then one round per
@@ -146,8 +162,25 @@ def pick_schedule_checkpoint(
 
 
 def _strip_think(text: str) -> str:
-    """Remove think blocks like Electron splitThinkingContent (S-11)."""
-    return _THINK_BLOCK.sub("", text).strip()
+    """Keep only the non-think segments (Java stripThinking, Phase 25.8).
+
+    Every closed think block is removed; an unclosed block (interrupted run)
+    drops everything after the tag, since the remainder is reasoning.
+    """
+    visible: list[str] = []
+    cursor = 0
+    while cursor < len(text):
+        open_index = text.find(_THINK_OPEN_TAG, cursor)
+        segment = text[cursor:] if open_index < 0 else text[cursor:open_index]
+        if segment.strip():
+            visible.append(segment.strip())
+        if open_index < 0:
+            break
+        close_index = text.find(_THINK_CLOSE_TAG, open_index + len(_THINK_OPEN_TAG))
+        if close_index < 0:
+            break
+        cursor = close_index + len(_THINK_CLOSE_TAG)
+    return "\n\n".join(visible)
 
 
 def _schedule_summary(text: str) -> str:
@@ -231,6 +264,8 @@ class _SessionExecution:
     adopted_text: list[str] = field(default_factory=list)
     adopted_error: str | None = None
     adopted_watch: asyncio.Task[None] | None = None
+    # One parked resume waiter per execution; redeliveries while parked are absorbed.
+    deferred_resume: asyncio.Task[None] | None = None
 
 
 def _new_execution(agent: TaiyiAgent, session_id: str | None = None) -> _SessionExecution:
@@ -283,6 +318,10 @@ class _SessionControl:
         self._valid = False
         self._resume.set()
 
+    @property
+    def valid(self) -> bool:
+        return self._valid
+
     async def wait_resume(self) -> None:
         # SUSPENDED is woken by the platform resume notification (resume_agent_loop
         # -> session.resume(checkpoint) leaves the frozen state); the poll fallback
@@ -318,8 +357,26 @@ class AgentSessionTaskHandler:
         on_adopted_success: Callable[[TaskDispatch, JsonObject], Awaitable[None] | None]
         | None = None,
         on_adopted_failure: Callable[[TaskDispatch, str], Awaitable[None] | None] | None = None,
+        default_flow_id: str = "",
+        bound_flow_id: str = "",
+        session_principal_id: Callable[[], str | None] | None = None,
+        same_owner_probe: Callable[[TaskDispatch], Awaitable[bool | None] | bool | None]
+        | None = None,
     ) -> None:
         self._agent_factory = agent_factory
+        # PN-C: a todo whose payload flow_id differs from the worker's binding
+        # is refused instead of silently switching flows. An unset binding (or
+        # SERVER_DEFAULT before /config resolves) disables the check.
+        self._bound_flow_id = bound_flow_id.strip()
+        # Caller-identity attribution (PN-B / Q29=A): resolved per request.
+        self._session_principal_id = session_principal_id
+        self._same_owner_probe = same_owner_probe
+        # Fallback for dispatches whose payload carries no flow_id (Java
+        # AgentSessionTaskHandler.defaultFlowId): an explicit flow id, the
+        # SERVER_DEFAULT sentinel, or empty = fail fast. An explicit payload
+        # flow_id always wins; it is never rewritten.
+        self._default_flow_id = default_flow_id.strip()
+        self._default_flow_agent: TaiyiAgent | None = None
         self._agents: dict[str, TaiyiAgent] = {}
         self._sessions: dict[str, _SessionExecution] = {}
         self._resume_gates: dict[str, asyncio.Lock] = {}
@@ -341,11 +398,69 @@ class AgentSessionTaskHandler:
             self._agents[flow_id] = agent
         return agent
 
+    async def _with_flow_id(self, task: TaskDispatch) -> TaskDispatch:
+        """Fill a missing payload flow_id from the configured default.
+
+        Unset fails fast (Java default); an explicit flow id is used as-is;
+        SERVER_DEFAULT resolves the platform default flow (/config
+        default_flow_id), which also becomes the todo cross-flow binding. The
+        resolved value is written back so session keys, checkpoints and
+        platform reports carry the same flow identity."""
+        if task.flow_id.strip():
+            return task
+        if not self._default_flow_id:
+            raise ConfigurationError(
+                "Agent session task requires flow_id (payload flow_id is missing "
+                "and no default flow is configured)"
+            )
+        flow_id = await self._resolve_default_flow_id()
+        log.info("Task %s has no payload flow_id; falling back to default flow", task.task_id)
+        return replace(task, flow_id=flow_id)
+
+    async def _resolve_default_flow_id(self) -> str:
+        flow_id = self._default_flow_id
+        if flow_id != SERVER_DEFAULT_FLOW:
+            return flow_id
+        if self._default_flow_agent is None:
+            # The factory receives None: the agent resolves /config
+            # default_flow_id lazily, like an agent built without a flow.
+            self._default_flow_agent = self._agent_factory(cast("str", None))
+        return (await self._default_flow_agent.resolve_flow_id()).strip()
+
+    async def _bound_flow_id_or_none(self) -> str:
+        """The todo cross-flow binding, or empty when it is unknown.
+
+        Unset disables the check. SERVER_DEFAULT is bound to the platform
+        default flow once it resolves; unlike the dispatch fallback an
+        unresolved binding never blocks a todo that already carries a flow_id.
+        """
+        if self._bound_flow_id != SERVER_DEFAULT_FLOW:
+            return self._bound_flow_id
+        try:
+            return await self._resolve_default_flow_id()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.debug("Flow binding unavailable; todo cross-flow check skipped", exc_info=True)
+            return ""
+
     async def execute(self, task: TaskDispatch, progress: ProgressReporter) -> JsonValue:
+        if task.task_kind == "todo" and task.flow_id.strip():
+            # PN-C: refuse a cross-flow todo before any agent/session is created.
+            bound = await self._bound_flow_id_or_none()
+            if bound and bound != task.flow_id.strip():
+                raise ConfigurationError(
+                    f"Todo task flow_id {task.flow_id} does not match the worker's bound "
+                    f"flow {bound}; cross-flow todo execution is not supported"
+                )
+        task = await self._with_flow_id(task)
         if not task.flow_id.strip() or not task.input_value.strip():
             raise ConfigurationError("Agent session task requires flow_id and input_value")
         if task.task_type == "schedule":
             return await self._run_schedule(task)
+        if task.task_kind == "todo" and task.child_session_id.strip():
+            # The platform-issued child session identifies the run's owner side.
+            task = replace(task, session_id=task.child_session_id)
         agent = self.agent_for(task.flow_id)
         if task.session_id:
             key = f"{task.flow_id}\0{task.session_id}"
@@ -438,13 +553,16 @@ class AgentSessionTaskHandler:
         async with execution.lock:
             try:
                 async with asyncio.timeout(budget):
-                    result = await self._run(execution, task, request_type=mode)
+                    result = await self._run(
+                        execution, task, request_type=mode, wait_for_recovery=False
+                    )
             except TimeoutError:
                 # S-10: interrupt local execution only; the platform task
                 # terminal status is decided by the timeout report, never by
                 # a server-side cancel of a possibly-frozen loop.
                 await execution.session.interrupt()
-                raise TaskTimeoutError(f"任务执行超时（{int(budget)} 秒）") from None
+                elapsed = int((time.monotonic() - started) * 1000)
+                raise TaskTimeoutError(f"任务执行超时（{int(budget)} 秒）", elapsed) from None
             except ToolExecutionError:
                 # S-12: a mid-stream disconnect leaves the session
                 # DISCONNECTED with the server loop frozen; run the ladder
@@ -655,7 +773,7 @@ class AgentSessionTaskHandler:
             return {
                 "session_id": session.session_id,
                 "run_id": session.run_context.run_id,
-                "text": segments.full_text,
+                "text": _strip_think(segments.full_text),
                 "last_text": segments.last_text,
             }
         finally:
@@ -682,6 +800,7 @@ class AgentSessionTaskHandler:
         task: TaskDispatch,
         *,
         request_type: Literal["ask", "plan", "agent"] | None = None,
+        wait_for_recovery: bool = True,
     ) -> JsonValue:
         session = execution.session
         control = _SessionControl(session)
@@ -745,14 +864,37 @@ class AgentSessionTaskHandler:
                         await asyncio.wait({resume_task}, timeout=1.0)
                     stream = None
                 waiting_notified = False
+                if (
+                    session.state is SessionState.DISCONNECTED
+                    and wait_for_recovery
+                    and not control.cancel_requested
+                ):
+                    # D3 (Java fd540d3): a dropped connection is not a task
+                    # failure. Keep the task RUNNING until a reconnect recovery
+                    # round resumes the session, then judge the terminal state.
+                    marker = len(execution.adopted_text)
+                    owner = await self._await_disconnect_recovery(execution, control)
+                    if owner is not None:
+                        # The recovery resume consumes the new queue itself.
+                        await asyncio.wait({owner})
+                        for text in execution.adopted_text[marker:]:
+                            segments.add(text)
+                        stream = None
+                    continue
                 if session.state in {SessionState.CANCELLED, SessionState.INTERRUPTED}:
                     raise TaskCancelledError
                 if session.state is not SessionState.DONE:
-                    raise ToolExecutionError(f"Agent session ended in state {session.state.value}")
+                    detail = (
+                        execution.adopted_error if session.state is SessionState.ERROR else None
+                    )
+                    raise ToolExecutionError(
+                        f"Agent session ended in state {session.state.value}"
+                        + (f": {detail}" if detail else "")
+                    )
                 return {
                     "session_id": session.session_id,
                     "run_id": session.run_context.run_id,
-                    "text": segments.full_text,
+                    "text": _strip_think(segments.full_text),
                     "last_text": segments.last_text,
                 }
         finally:
@@ -763,6 +905,40 @@ class AgentSessionTaskHandler:
                 await stream.aclose()
             if self._on_control is not None:
                 await maybe_await(self._on_control(task, control, False))
+
+    async def _await_disconnect_recovery(
+        self,
+        execution: _SessionExecution,
+        control: _SessionControl,
+    ) -> asyncio.Task[None] | None:
+        """Wait for the session to leave DISCONNECTED (D3).
+
+        Returns the recovery consumer that now owns the session queue, or None
+        when the existing stream can simply be iterated again. Raises once the
+        bounded wait runs out or the control is detached/invalidated.
+        """
+        session = execution.session
+        resume_before = execution.resume_task
+        deadline = time.monotonic() + _DISCONNECT_WAIT_TIMEOUT_SECONDS
+        while session.state is SessionState.DISCONNECTED:
+            if control.detached:
+                raise TaskDetachedError
+            if control.cancel_requested:
+                return None
+            if not control.valid or time.monotonic() >= deadline:
+                raise ToolExecutionError(
+                    "Agent session disconnected; automatic recovery did not complete"
+                )
+            await asyncio.sleep(_DISCONNECT_POLL_SECONDS)
+        # A recovery that is mid-flight may not have published its consumer
+        # yet; give it one poll before reusing the existing stream.
+        await asyncio.sleep(_DISCONNECT_POLL_SECONDS)
+        owner = execution.resume_task
+        # A consumer created since this disconnect owns the resumed queue even
+        # when it has already finished (a short resumed run).
+        if owner is not None and owner is not resume_before:
+            return owner
+        return None
 
     async def _notify_task_waiting(self, task_id: str, waiting_call_ids: list[str]) -> None:
         if self._on_task_waiting is None:
@@ -861,7 +1037,7 @@ class AgentSessionTaskHandler:
                     result: JsonObject = {
                         "session_id": session.session_id,
                         "run_id": session.run_context.run_id,
-                        "text": "".join(execution.adopted_text),
+                        "text": _strip_think("".join(execution.adopted_text)),
                     }
                     if self._on_adopted_success is not None:
                         await maybe_await(self._on_adopted_success(task, result))
@@ -885,6 +1061,8 @@ class AgentSessionTaskHandler:
         *,
         request_type: Literal["ask", "plan", "agent"] | None = None,
     ) -> ChatRequest:
+        if task.task_kind == "todo":
+            return await self._todo_chat_request(task)
         if task.task_type == "schedule":
             # S-8: consume the persisted run policy from the dispatch metadata;
             # what the desktop UI selects at trigger time is irrelevant.
@@ -931,6 +1109,44 @@ class AgentSessionTaskHandler:
             }
         return request
 
+    async def _todo_chat_request(self, task: TaskDispatch) -> ChatRequest:
+        """Todo dispatch (PN-C): prompt, request_mode, attachments and caller identity.
+
+        A missing request_mode keeps the agent-level defaults; an invalid one
+        fails fast before any stream. The dispatching principal is forwarded as
+        actor_principal_id only for the agent source form and only after a
+        read-only same-owner probe; the user form carries a raw userid and is
+        never forwarded. A failed or inconclusive probe never blocks the task.
+        """
+        request = ChatRequest(input_value=task.input_value)
+        if task.files:
+            request.input_files = list(task.files)
+        mode = task.request_mode.strip()
+        if mode:
+            if mode not in {"ask", "plan", "agent"}:
+                raise ConfigurationError(f"Todo task requires a valid request_mode, got: {mode}")
+            request.request_type = cast(Literal["ask", "plan", "agent"], mode)
+        if task.child_run_id.strip():
+            request.run_id = task.child_run_id
+        actor = task.source_principal_id.strip()
+        own = self._session_principal_id() if self._session_principal_id is not None else None
+        if task.source_principal_type == "agent" and actor and actor != (own or ""):
+            same_owner: bool | None = None
+            try:
+                if self._same_owner_probe is not None:
+                    same_owner = await maybe_await(self._same_owner_probe(task))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.debug(
+                    "Same-owner probe failed for todo %s; actor_principal_id not forwarded",
+                    task.task_id,
+                    exc_info=True,
+                )
+            if same_owner is True:
+                request.actor_principal_id = actor
+        return request
+
     async def resume_agent_loop(
         self, request: ResumeRequest, ack: Callable[[str], Awaitable[None]]
     ) -> None:
@@ -948,6 +1164,16 @@ class AgentSessionTaskHandler:
         async with gate:
             existing = self._sessions.get(key)
             if existing is not None and existing.session.state in EXECUTING_STATES:
+                # D-AT-RESUME-RACE (Java 17b8921 parity): the resume notification can
+                # arrive before the frozen origin stream closes. Acking already_running
+                # here consumes it; once the origin stream settles SUSPENDED no further
+                # notification comes and the task strands. Park the resume instead.
+                if (
+                    existing.session.state in _PRE_FREEZE_ACTIVE_STATES
+                    and existing.session.run_context.has_outstanding_suspensions
+                ):
+                    self._defer_resume_until_settled(existing, request, ack)
+                    return
                 await ack("already_running")
                 return
             checkpoints = await agent.execution.list_resumable(request.flow_id, request.session_id)
@@ -975,6 +1201,61 @@ class AgentSessionTaskHandler:
             execution = _new_execution(agent, request.session_id)
             self._sessions[key] = execution
             await self._resume_checkpoint(execution, match, ack)
+
+    def _defer_resume_until_settled(
+        self,
+        execution: _SessionExecution,
+        request: ResumeRequest,
+        ack: Callable[[str], Awaitable[None]],
+    ) -> None:
+        parked = execution.deferred_resume
+        if parked is not None and not parked.done():
+            # Already parked: no second driver and no early ack. The platform
+            # re-delivers until the parked attempt settles the notification.
+            return
+        execution.deferred_resume = asyncio.create_task(
+            self._deferred_resume_waiter(execution, request, ack)
+        )
+
+    async def _deferred_resume_waiter(
+        self,
+        execution: _SessionExecution,
+        request: ResumeRequest,
+        ack: Callable[[str], Awaitable[None]],
+    ) -> None:
+        """Re-enter resume_agent_loop once the origin stream settles; a run that
+        ends without needing the checkpoint settles the notification as stale.
+
+        The wait is bounded: on expiry nothing is acked, so the platform re-delivers.
+        """
+        try:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + _DEFERRED_RESUME_WAIT_SECONDS
+            while (remaining := deadline - loop.time()) > 0:
+                state = execution.session.state
+                if state is SessionState.SUSPENDED or state in _ADOPTABLE_STATES:
+                    await self.resume_agent_loop(request, ack)
+                    return
+                if state in {SessionState.DONE, SessionState.CANCELLED, SessionState.INTERRUPTED}:
+                    await ack("ignored_stale")
+                    return
+                await asyncio.sleep(min(_DEFERRED_RESUME_POLL_SECONDS, remaining))
+            log.warning(
+                "Deferred resume for checkpoint %s timed out; leaving the notification "
+                "unacknowledged for platform redelivery",
+                request.checkpoint_id,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.warning(
+                "Deferred resume for checkpoint %s failed; leaving the notification "
+                "unacknowledged for platform redelivery",
+                request.checkpoint_id,
+                exc_info=True,
+            )
+        finally:
+            execution.deferred_resume = None
 
     async def _resume_checkpoint(
         self,
@@ -1061,6 +1342,9 @@ class AgentSessionTaskHandler:
 
     async def aclose(self) -> None:
         agents = list(self._agents.values())
+        if self._default_flow_agent is not None:
+            agents.append(self._default_flow_agent)
+        self._default_flow_agent = None
         executions = list(self._sessions.values())
         self._agents.clear()
         self._sessions.clear()
@@ -1068,7 +1352,11 @@ class AgentSessionTaskHandler:
         tasks = [
             pending
             for execution in executions
-            for pending in (execution.resume_task, execution.adopted_watch)
+            for pending in (
+                execution.resume_task,
+                execution.adopted_watch,
+                execution.deferred_resume,
+            )
             if pending is not None and not pending.done()
         ]
         for task in tasks:

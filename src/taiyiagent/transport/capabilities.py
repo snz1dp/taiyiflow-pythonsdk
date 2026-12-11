@@ -856,6 +856,227 @@ class IntentionClient:
             raise
 
 
+NOTICE_CHANNELS = ("auto", "desktop_ws", "voice", "inbox")
+NOTICE_INTENTS = ("info", "reminder", "task_result", "ask", "report")
+TODO_DELIVERY_POLICIES = ("queue_until_online", "fail_if_offline")
+# Backend limits (client_task_tools.py MAX_TASK_TIMEOUT_SECONDS, client/notifications.py).
+MAX_TODO_EXPIRES_IN_SECONDS = 86400
+MAX_NOTICE_TTL_SECONDS = 31536000
+MAX_NOTICE_PER_HOUR = 60
+
+
+@dataclass(frozen=True)
+class TodoCreate:
+    """Body of POST /agents/client/principals/todos (backend ClientTodoCreate).
+
+    Unset optional fields stay absent so the backend defaults apply. The
+    source principal is fixed by the platform; it is never sent.
+    """
+
+    target_principal_id: str
+    prompt: str
+    flow_id: str | None = None
+    request_mode: str | None = None
+    expires_in_seconds: int | None = None
+    delivery_policy: str | None = None
+    idempotency_key: str | None = None
+    files: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "target_principal_id", self.target_principal_id.strip())
+        object.__setattr__(self, "prompt", self.prompt.strip())
+        if not self.target_principal_id:
+            raise ConfigurationError("target_principal_id is required")
+        if not self.prompt:
+            raise ConfigurationError("prompt is required")
+        for name in ("flow_id", "request_mode", "delivery_policy", "idempotency_key"):
+            value = getattr(self, name)
+            object.__setattr__(self, name, value.strip() if isinstance(value, str) else value)
+            if getattr(self, name) == "":
+                object.__setattr__(self, name, None)
+        if self.delivery_policy is not None and self.delivery_policy not in TODO_DELIVERY_POLICIES:
+            raise ConfigurationError(
+                "delivery_policy must be queue_until_online or fail_if_offline"
+            )
+        if self.expires_in_seconds is not None and not (
+            1 <= self.expires_in_seconds <= MAX_TODO_EXPIRES_IN_SECONDS
+        ):
+            raise ConfigurationError(
+                f"expires_in_seconds must be within 1..{MAX_TODO_EXPIRES_IN_SECONDS}"
+            )
+
+    def to_payload(self) -> JsonObject:
+        payload: JsonObject = {
+            "target_principal_id": self.target_principal_id,
+            "prompt": self.prompt,
+        }
+        for name in (
+            "flow_id",
+            "request_mode",
+            "expires_in_seconds",
+            "delivery_policy",
+            "idempotency_key",
+        ):
+            value = getattr(self, name)
+            if value is not None:
+                payload[name] = value
+        if self.files:
+            payload["files"] = list(self.files)
+        return payload
+
+
+@dataclass(frozen=True)
+class NoticeCreate:
+    """Body of POST /agents/client/principals/notices (backend ClientNoticeCreate).
+
+    The sender is fixed by the platform from the credential account; there is
+    deliberately no sender field.
+    """
+
+    target_principal_id: str
+    text: str
+    intent: str | None = None
+    channel: str | None = None
+    title: str | None = None
+    ttl_seconds: int | None = None
+    dedup_key: str | None = None
+    correlation_id: str | None = None
+    deliver_when_offline: bool | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "target_principal_id", self.target_principal_id.strip())
+        object.__setattr__(self, "text", self.text.strip())
+        if not self.target_principal_id:
+            raise ConfigurationError("target_principal_id is required")
+        if not self.text:
+            raise ConfigurationError("text is required")
+        for name in ("intent", "channel", "title", "dedup_key", "correlation_id"):
+            value = getattr(self, name)
+            object.__setattr__(self, name, value.strip() if isinstance(value, str) else value)
+            if getattr(self, name) == "":
+                object.__setattr__(self, name, None)
+        if self.intent is not None and self.intent not in NOTICE_INTENTS:
+            raise ConfigurationError(f"intent must be one of {', '.join(NOTICE_INTENTS)}")
+        if self.channel is not None and self.channel not in NOTICE_CHANNELS:
+            raise ConfigurationError(f"channel must be one of {', '.join(NOTICE_CHANNELS)}")
+        if self.ttl_seconds is not None and not (1 <= self.ttl_seconds <= MAX_NOTICE_TTL_SECONDS):
+            raise ConfigurationError(f"ttl_seconds must be within 1..{MAX_NOTICE_TTL_SECONDS}")
+
+    def to_payload(self) -> JsonObject:
+        payload: JsonObject = {
+            "target_principal_id": self.target_principal_id,
+            "text": self.text,
+        }
+        for name in (
+            "intent",
+            "channel",
+            "title",
+            "ttl_seconds",
+            "dedup_key",
+            "correlation_id",
+            "deliver_when_offline",
+        ):
+            value = getattr(self, name)
+            if value is not None:
+                payload[name] = value
+        return payload
+
+
+@dataclass(frozen=True)
+class NotificationPolicy:
+    """Body of PUT /agents/client/principals/{id}/notification-policy.
+
+    Locally validated with the backend rules (agent_principal/service.py
+    validate_reachability) so an invalid policy fails before any HTTP call.
+    """
+
+    channels: tuple[str, ...]
+    preferred_channel: str = "auto"
+    quiet_hours: str | None = None
+    max_notice_per_hour: int = 20
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "channels", tuple(self.channels))
+        if not self.channels or any(channel not in NOTICE_CHANNELS for channel in self.channels):
+            raise ConfigurationError(
+                f"channels must be a non-empty subset of {', '.join(NOTICE_CHANNELS)}"
+            )
+        preferred = self.preferred_channel.strip() or "auto"
+        if preferred != "auto" and preferred not in NOTICE_CHANNELS:
+            raise ConfigurationError(
+                f"preferred_channel must be auto or one of {', '.join(NOTICE_CHANNELS)}"
+            )
+        object.__setattr__(self, "preferred_channel", preferred)
+        quiet = self.quiet_hours.strip() if self.quiet_hours else ""
+        object.__setattr__(self, "quiet_hours", quiet or None)
+        if quiet and not _is_clock_range(quiet):
+            raise ConfigurationError("quiet_hours must use the HH:MM-HH:MM format")
+        if not 1 <= self.max_notice_per_hour <= MAX_NOTICE_PER_HOUR:
+            raise ConfigurationError(f"max_notice_per_hour must be within 1..{MAX_NOTICE_PER_HOUR}")
+
+    def to_payload(self) -> JsonObject:
+        payload: JsonObject = {
+            "channels": list(self.channels),
+            "preferred_channel": self.preferred_channel,
+            "quiet_hours": self.quiet_hours,
+            "max_notice_per_hour": self.max_notice_per_hour,
+        }
+        return payload
+
+
+def _is_clock_range(value: str) -> bool:
+    start, separator, end = value.partition("-")
+    if not separator or len(start) != 5 or len(end) != 5:
+        return False
+    return all(_is_clock(part) for part in (start, end))
+
+
+def _is_clock(value: str) -> bool:
+    if value[2] != ":" or not value[:2].isdigit() or not value[3:].isdigit():
+        return False
+    return int(value[:2]) <= 23 and int(value[3:]) <= 59
+
+
+class PrincipalClient:
+    """Todo dispatch and notification policy against /agents/client/principals (PN-D).
+
+    /agents/client/principals/* is outside the backend tyac- principal-credential
+    REST whitelist: these calls need an account credential (API key, JWT or
+    persistent token). Error details (409 idempotency conflict, 403 admission
+    denied, 400 invalid target, 404 missing principal) pass through as ApiError.
+    """
+
+    _BASE = "/api/v1/agents/client/principals"
+
+    def __init__(self, rest: RestClient) -> None:
+        self._rest = rest
+
+    async def create_todo(self, request: TodoCreate) -> JsonValue:
+        """201 with the collaboration task; ``id`` is the todo task id."""
+        return _json(await self._rest.post(self._BASE + "/todos", request.to_payload()))
+
+    async def create_notice(self, request: NoticeCreate) -> JsonValue:
+        """201 with the notice (notification_id, sender_principal_id, deliveries)."""
+        return _json(await self._rest.post(self._BASE + "/notices", request.to_payload()))
+
+    async def get_notification_policy(self, principal_id: str) -> JsonValue:
+        return _json(await self._rest.get(self._policy_path(principal_id)))
+
+    async def update_notification_policy(
+        self, principal_id: str, policy: NotificationPolicy
+    ) -> JsonValue:
+        return _json(
+            await self._rest.request(
+                "PUT", self._policy_path(principal_id), json=policy.to_payload()
+            )
+        )
+
+    def _policy_path(self, principal_id: str) -> str:
+        if not principal_id.strip():
+            raise ConfigurationError("principal_id is required")
+        return self._BASE + "/" + path_segment(principal_id.strip()) + "/notification-policy"
+
+
 class ClientDirectoryClient:
     """Initiator-side directory for remote subtask dispatch.
 

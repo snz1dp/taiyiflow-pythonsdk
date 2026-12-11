@@ -2,6 +2,7 @@ import asyncio
 import base64
 import hashlib
 import os
+import socket
 from pathlib import Path
 from urllib.parse import parse_qs
 
@@ -11,15 +12,19 @@ import respx
 
 from taiyiagent.errors import ApiError, AuthenticationError, ConfigurationError
 from taiyiagent.models import RecoveryPolicy
+from taiyiagent.transport.rest import LOGIN_PAGE_DETAIL, RestClient
 from taiyiagent.worker import (
     ApprovalChannel,
     AuthType,
+    DigitalWorker,
     EncryptedFileCredentialStore,
     PersistentCredentials,
     WorkerAuth,
     WorkerConfig,
+    WorkerIdentity,
     WorkerRole,
 )
+from taiyiagent.worker.worker import default_device_name
 
 
 class MemoryCredentialStore:
@@ -295,3 +300,135 @@ device-id: device-1
     assert isinstance(auth, WorkerAuth)
     assert auth.device_id == "device-1"
     assert auth.access_token() == ""
+
+
+@pytest.mark.parametrize("value", ["", "   "])
+def test_worker_rejects_a_blank_device_name_at_construction(tmp_path: Path, value: str) -> None:
+    with pytest.raises(ConfigurationError, match="device_name must not be blank"):
+        DigitalWorker(
+            base_url="https://example.test",
+            auth=WorkerAuth.api_key("k"),
+            workspace=tmp_path,
+            identity=WorkerIdentity("worker-1", "Worker"),
+            identity_validator=lambda *args: None,
+            device_name=value,
+        )
+
+
+def test_config_loads_device_name(tmp_path: Path) -> None:
+    config_path = tmp_path / "worker.yml"
+    config_path.write_text(
+        f"""
+base-url: https://example.test
+auth:
+  type: API_KEY
+  token-secret: TAIYIFLOW_API_KEY
+identity:
+  worker-id: worker-1
+  display-name: Worker
+  device-name: backend-worker-1
+workspace: {tmp_path / "workspace"}
+""",
+        encoding="utf-8",
+    )
+    assert WorkerConfig.load(config_path).identity.device_name == "backend-worker-1"
+
+
+def test_device_name_defaults_to_a_truncated_hostname(monkeypatch: pytest.MonkeyPatch) -> None:
+    host = "主机-" + "x" * 80
+    monkeypatch.setattr(socket, "gethostname", lambda: host)
+    assert default_device_name() == host[:64]
+
+    def unavailable() -> str:
+        raise OSError("no hostname")
+
+    monkeypatch.setattr(socket, "gethostname", unavailable)
+    assert default_device_name() == "python-worker"
+    monkeypatch.setattr(socket, "gethostname", lambda: "  ")
+    assert default_device_name() == "python-worker"
+
+
+def _login_page() -> httpx.Response:
+    return httpx.Response(
+        200, text="<html>系统登录 persistent-secret</html>", headers={"Content-Type": "text/html"}
+    )
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_gateway_login_page_refreshes_once_through_the_401_path() -> None:
+    respx.get("https://example.test/xeai/sso/salt").mock(
+        return_value=httpx.Response(
+            200, json={"code": 0, "data": {"ticket": "ticket", "value": "salt"}}
+        )
+    )
+    sso = respx.post("https://example.test/xeai/sso").mock(
+        return_value=httpx.Response(200, json={"code": 0, "data": {"access_token": "access-2"}})
+    )
+    store = MemoryCredentialStore()
+    auth = WorkerAuth.persistent_token("persistent-secret", "device", store)
+    await auth.authenticate("https://example.test")
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return _login_page() if calls["n"] == 1 else httpx.Response(200, json={"ok": True})
+
+    respx.get("https://example.test/api/v1/thing").mock(side_effect=handler)
+    client = RestClient(
+        "https://example.test",
+        access_token=auth.access_token,
+        on_unauthorized=lambda: auth.refresh(),
+    )
+    try:
+        assert await auth.execute_with_retry(lambda: client.get("/api/v1/thing")) == {"ok": True}
+        assert sso.call_count == 2 and calls["n"] == 2
+        assert auth.access_token() == "access-2"
+    finally:
+        await client.aclose()
+        await auth.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_gateway_login_page_is_a_401_for_refreshless_credentials() -> None:
+    route = respx.get("https://example.test/api/v1/thing").mock(return_value=_login_page())
+    auth = WorkerAuth.api_key("token-secret")
+    client = RestClient("https://example.test", access_token=auth.access_token)
+    try:
+        with pytest.raises(ApiError) as excinfo:
+            await auth.execute_with_retry(lambda: client.get("/api/v1/thing"))
+        assert excinfo.value.status_code == 401
+        assert excinfo.value.detail == {"detail": LOGIN_PAGE_DETAIL}
+        assert route.call_count == 1
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize(
+    "abnormal",
+    [
+        pytest.param(_login_page(), id="login-page"),
+        pytest.param(httpx.Response(200, text="not json"), id="non-json-2xx"),
+        pytest.param(
+            httpx.Response(200, text='{"broken"', headers={"Content-Type": "application/json"}),
+            id="broken-json-2xx",
+        ),
+        pytest.param(httpx.Response(302, headers={"Location": "/login"}), id="redirect"),
+    ],
+)
+@pytest.mark.asyncio
+@respx.mock
+async def test_abnormal_exchange_response_is_an_authentication_error(
+    abnormal: httpx.Response,
+) -> None:
+    salt = respx.get("https://example.test/xeai/sso/salt").mock(return_value=abnormal)
+    store = MemoryCredentialStore()
+    auth = WorkerAuth.persistent_token("persistent-secret", "device", store)
+    with pytest.raises(AuthenticationError) as excinfo:
+        await auth.authenticate("https://example.test")
+    assert str(excinfo.value) == LOGIN_PAGE_DETAIL
+    assert "persistent-secret" not in str(excinfo.value)
+    assert salt.call_count == 1
+    assert store.clear_calls == 0
+    await auth.aclose()

@@ -77,3 +77,27 @@ settings = BrowserSettings(
 - `set_browser_type` 是注册的占位工具（必填 `os`/`browser`），固定返回失败：Python SDK 浏览器运行时仅支持 Chromium，不能切换浏览器类型或 UserAgent 预设，不应重试。
 
 完整示例见 `examples/browser.py`。
+
+## 登录页探测
+
+`navigate`、`tabs_create`、`click` 成功后，SDK 对当前页面地址做一次只读判断，命中时在结果末尾追加系统提示，引导模型调用 `request_user_action` 等待用户本人登录。探测不改变页面、不自动挂起，探测自身出错时结果保持原样。
+
+命中时结果由对象变为文本：原结果的 JSON 序列化 + 空行 + 提示，例如 `{"clicked":true}\n\n[系统提示] 当前页面（<地址>）看起来是登录或授权页面…`。按 `result["tab_id"]` 等字段读取这三个工具结果的调用方需要先判断类型。
+
+判定顺序：
+
+1. 非 http/https 地址与 `about:blank` 不判。
+2. 地址带 `ticket` 参数（SSO 登录回跳）不判。
+3. 配置了 `login_path_patterns` 时只按声明匹配（对「路径 + #片段」做包含判断），不再使用后两条规则。
+4. 与 SSO 登录地址同源且归一化路径相同则判定命中。
+5. 路径（不区分大小写）包含 `/login`、`/signin`、`/logout`。
+
+`BrowserSettings` 的三个相关设置：
+
+| 设置 | 默认值 | 说明 |
+|------|--------|------|
+| `login_gate_detection` | `True` | 是否探测 |
+| `login_path_patterns` | 空 | 声明的登录路径片段，例如 `('/auth/oauth',)`；声明后关闭第 4、5 条 |
+| `sso_login_url` | 无 | SSO 登录地址；留空时读取一次平台 `/api/v1/config` 的 `xeai_sso_login_url`（读取失败 30 秒内不重试，只用第 5 条）。以 `/` 开头的值按 `base_url` 解析为绝对地址 |
+
+Worker 对应 `tools.browser.login-gate-detection`、`login-path-patterns`、`sso-login-url`。

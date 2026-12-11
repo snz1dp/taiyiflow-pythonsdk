@@ -37,6 +37,7 @@ from .models import (
 from .plugins import (
     MediaUnderstandingPlugin,
     PluginManager,
+    RequestUserActionPlugin,
     ScheduleRoute,
     ToolDefinition,
     ToolExecutionContext,
@@ -145,6 +146,7 @@ class TaiyiAgent:
         enable_builtin_tools: bool = True,
         enable_media_tools: bool | None = None,
         user_interaction_handler: UserInteractionHandler | None = None,
+        enable_request_user_action: bool = False,
         skill_supplier: SkillSupplier | None = None,
         default_skill_names: list[str] | tuple[str, ...] = (),
         skill_manager: SkillManager | None = None,
@@ -155,6 +157,7 @@ class TaiyiAgent:
         client_type: Literal["web", "device", "cli", "desktop"] = "device",
         request_defaults: RequestDefaults | None = None,
         flow_adapter: Callable[[ChatRequest], ChatRequest | None] | None = None,
+        principal_id_supplier: Callable[[], str | None] | None = None,
         instruction_directories: Sequence[str | Path] = (),
         http_client: httpx.AsyncClient | None = None,
         on_unauthorized: Callable[[], Awaitable[None]] | None = None,
@@ -214,6 +217,9 @@ class TaiyiAgent:
         self.client_type = client_type
         self.max_session_concurrency = max_session_concurrency
         self.request_defaults = request_defaults or RequestDefaults()
+        # Read at request assembly time so a worker picks up the principal the
+        # platform confirms on connection.ready without a startup snapshot.
+        self.principal_id_supplier = principal_id_supplier
         # Java FlowAdapter.customize parity (Phase 19.4): a synchronous in-place
         # customizer applied to every new-start request (chat / retry / repeat /
         # safe restart) after request_defaults and before identity/execution-mode
@@ -308,6 +314,8 @@ class TaiyiAgent:
             )
         elif media_tools_enabled:
             MediaUnderstandingPlugin.register(self.plugins, self.rest)
+        if enable_request_user_action:
+            RequestUserActionPlugin.register(self.plugins, self.support_suspend)
         self.browser_runtime: BrowserRuntime | None = register_browser_tools(
             self.plugins, self.rest, browser_settings or BrowserSettings.disabled()
         )
@@ -444,6 +452,14 @@ class TaiyiAgent:
     async def __aexit__(self, *_: object) -> None:
         await self.aclose()
 
+    def apply_principal_default(self, request: ChatRequest) -> None:
+        """Fill an unset principal_id from the lazy supplier; explicit values win."""
+        if request.principal_id is not None or self.principal_id_supplier is None:
+            return
+        principal_id = self.principal_id_supplier()
+        if principal_id is not None and principal_id.strip():
+            request.principal_id = principal_id
+
     async def resolve_flow_id(self) -> str:
         if self.flow_id is not None:
             return self.flow_id
@@ -474,6 +490,15 @@ class TaiyiAgent:
             self._service_config = config
             self._service_config_failure = None
             return config
+
+    async def support_suspend(self) -> bool:
+        """Whether the platform can resume a suspended run; unresolved config reads as false."""
+        try:
+            return (await self.get_service_config()).support_suspend()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return False
 
     def _check_execution_concurrency(self, starting: AgentSession) -> bool:
         """Sync guard at chat() entry; True means the limit still needs an async re-check."""

@@ -70,6 +70,7 @@ class PluginManager:
         self._tool_timeouts: dict[str, float] = {}
         self._closeables: list[CloseablePlugin] = []
         self._session_cleanups: list[SessionCleanup] = []
+        self._session_finishes: list[SessionCleanup] = []
 
     def register(
         self,
@@ -148,6 +149,19 @@ class PluginManager:
 
     def register_session_cleanup(self, cleanup: SessionCleanup) -> None:
         self._session_cleanups.append(cleanup)
+
+    def register_session_finish(self, finish: SessionCleanup) -> None:
+        self._session_finishes.append(finish)
+
+    async def finish_session(self, session_id: str) -> None:
+        """Notify plugins that a session reached a terminal state; it may still be closed later."""
+        for finish in self._session_finishes:
+            try:
+                result = finish(session_id)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:
+                log.exception("Session plugin finish failed")
 
     async def close_session(self, session_id: str) -> None:
         for cleanup in self._session_cleanups:

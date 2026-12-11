@@ -113,6 +113,15 @@ class ServiceConfig:
     def ontology(self) -> bool:
         return self._raw.get("ontology") is True
 
+    def support_suspend(self) -> bool:
+        """feature_flags.support_suspend; anything but an explicit true reads as false."""
+        flags = self._raw.get("feature_flags")
+        return isinstance(flags, Mapping) and flags.get("support_suspend") is True
+
+    def sso_login_url(self) -> str | None:
+        value = self._text("xeai_sso_login_url")
+        return value.strip() if value is not None and value.strip() else None
+
     def license(self) -> LicenseSummary | None:
         """License summary for caller prechecks; None when the server omits it."""
         value = self._raw.get("license")

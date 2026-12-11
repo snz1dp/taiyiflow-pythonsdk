@@ -153,6 +153,7 @@ MUTATING_TOOLS = {
     "document_unstructured",
     "write_file",
     "run_subtask",
+    "request_user_action",
 }
 
 # Read-only whitelist for the READONLY policy (cross-SDK proposal H1, decision D1-A).

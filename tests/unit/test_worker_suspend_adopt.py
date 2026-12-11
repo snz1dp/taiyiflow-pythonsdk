@@ -29,8 +29,13 @@ from taiyiagent.worker import (
     TaskExecutor,
     WorkerAuth,
     WorkerIdentity,
+    session_tasks,
 )
-from taiyiagent.worker.session_tasks import AgentSessionTaskHandler, _SessionControl
+from taiyiagent.worker.session_tasks import (
+    AgentSessionTaskHandler,
+    _new_execution,
+    _SessionControl,
+)
 
 BASE = "https://example.test"
 WAITING_PATH = f"{BASE}/api/v1/run/tool-calls/waiting"
@@ -82,7 +87,9 @@ class ScriptedSession:
     ) -> None:
         self.session_id = "session-1"
         self.state = SessionState.IDLE
-        self.run_context = SimpleNamespace(run_id="run-1", waiting_call_ids=[])
+        self.run_context = SimpleNamespace(
+            run_id="run-1", waiting_call_ids=[], uncertain_call_ids=[]
+        )
         self._stream = stream
         self._resume_stream = resume_stream
         self.cancel_calls = 0
@@ -216,6 +223,9 @@ class SnapshotCollaboration:
     def on_task_cancel(self, handler: object) -> SnapshotCollaboration:
         return self
 
+    def on_schedule_cancel(self, handler: object) -> SnapshotCollaboration:
+        return self
+
     def on_task_snapshot(self, handler: object) -> SnapshotCollaboration:
         self.snapshot_handler = handler  # type: ignore[assignment]
         return self
@@ -235,6 +245,9 @@ class SnapshotCollaboration:
 
     def on_resume_requested(self, handler: object) -> SnapshotCollaboration:
         self._resume = handler
+        return self
+
+    def on_notification(self, handler: object) -> SnapshotCollaboration:
         return self
 
     async def start(self) -> None:
@@ -654,3 +667,155 @@ async def test_worker_non_running_snapshot_does_not_probe(tmp_path: Path) -> Non
     assert route.call_count == 0
     assert hook.waiting == []
     await worker.aclose()
+
+
+# ---------------------------------------------------------------------------
+# D-AT-RESUME-RACE (Java 17b8921 parity): resume notification before the frozen
+# origin stream closes
+
+
+class HookedSession(ScriptedSession):
+    """ScriptedSession whose streams reach the stream hooks (the resume ack rides them)."""
+
+    hooks: list[object]
+
+    async def _notify(self, source: AsyncIterator[StreamEvent]) -> AsyncIterator[StreamEvent]:
+        async for item in source:
+            for hook in self.hooks:
+                await hook.on_event(self.session_id, item)
+            yield item
+
+    def __aiter__(self) -> AsyncIterator[StreamEvent]:
+        return self._notify(self._stream)
+
+
+def attach(session: HookedSession, hooks: dict[str, object]) -> HookedSession:
+    session.hooks = list(hooks.get("stream_hooks") or [])
+    return session
+
+
+def frozen_before_close() -> tuple[ScriptedSession, SimpleNamespace]:
+    async def origin() -> AsyncIterator[StreamEvent]:
+        yield event("message", chunk="partial ", run_id="run-1")
+        await asyncio.Event().wait()
+
+    async def resumed() -> AsyncIterator[StreamEvent]:
+        yield event("message", chunk="done", run_id="run-1")
+        yield event("close", run_finished=True)
+
+    async def list_resumable(flow_id: str, session_id: str) -> list[ResumableCheckpoint]:
+        return [checkpoint()]
+
+    session = HookedSession(origin(), resumed())
+    session.state = SessionState.STREAMING
+    session.run_context.has_outstanding_suspensions = True
+    agent = SimpleNamespace(
+        session=lambda session_id=None, **hooks: attach(session, hooks),
+        execution=SimpleNamespace(list_resumable=list_resumable),
+    )
+
+    async def aclose() -> None:
+        return None
+
+    agent.aclose = aclose
+    return session, agent
+
+
+class Ack:
+    def __init__(self) -> None:
+        self.results: list[str] = []
+
+    async def __call__(self, status: str) -> None:
+        self.results.append(status)
+
+
+@pytest.mark.asyncio
+async def test_resume_before_the_origin_stream_settles_is_driven_after_suspension() -> None:
+    session, agent = frozen_before_close()
+    handler = AgentSessionTaskHandler(lambda flow: agent)
+    handler._sessions[KEY] = _new_execution(agent)
+    ack = Ack()
+    try:
+        await handler.resume_agent_loop(resume_request(), ack)
+        await handler.resume_agent_loop(resume_request(), ack)
+        assert ack.results == [], "no early ack while the origin stream is active"
+        assert session.resume_calls == 0
+        parked = handler._sessions[KEY].deferred_resume
+        assert parked is not None and not parked.done(), "one waiter absorbs redeliveries"
+
+        session.state = SessionState.SUSPENDED
+        await wait_until(lambda: ack.results == ["accepted"])
+        assert session.resume_calls == 1
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_resume_without_observed_suspensions_still_answers_already_running() -> None:
+    session, agent = frozen_before_close()
+    session.run_context.has_outstanding_suspensions = False
+    handler = AgentSessionTaskHandler(lambda flow: agent)
+    handler._sessions[KEY] = _new_execution(agent)
+    ack = Ack()
+    try:
+        await handler.resume_agent_loop(resume_request(), ack)
+        assert ack.results == ["already_running"]
+        assert handler._sessions[KEY].deferred_resume is None
+        assert session.resume_calls == 0
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_deferred_resume_is_stale_when_the_run_ends_without_it() -> None:
+    session, agent = frozen_before_close()
+    handler = AgentSessionTaskHandler(lambda flow: agent)
+    handler._sessions[KEY] = _new_execution(agent)
+    ack = Ack()
+    try:
+        await handler.resume_agent_loop(resume_request(), ack)
+        session.state = SessionState.DONE
+        await wait_until(lambda: bool(ack.results))
+        assert ack.results == ["ignored_stale"]
+        assert session.resume_calls == 0
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_deferred_resume_times_out_unacked_and_a_redelivery_parks_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session_tasks, "_DEFERRED_RESUME_WAIT_SECONDS", 0.05)
+    session, agent = frozen_before_close()
+    handler = AgentSessionTaskHandler(lambda flow: agent)
+    execution = _new_execution(agent)
+    handler._sessions[KEY] = execution
+    ack = Ack()
+    try:
+        await handler.resume_agent_loop(resume_request(), ack)
+        await wait_until(lambda: execution.deferred_resume is None)
+        assert ack.results == [], "expiry leaves the notification to platform redelivery"
+
+        await handler.resume_agent_loop(resume_request(), ack)
+        assert execution.deferred_resume is not None
+    finally:
+        await handler.aclose()
+    assert execution.deferred_resume is None or execution.deferred_resume.done()
+
+
+@pytest.mark.asyncio
+async def test_handler_close_cancels_a_parked_resume() -> None:
+    session, agent = frozen_before_close()
+    handler = AgentSessionTaskHandler(lambda flow: agent)
+    execution = _new_execution(agent)
+    handler._sessions[KEY] = execution
+    ack = Ack()
+    await handler.resume_agent_loop(resume_request(), ack)
+    parked = execution.deferred_resume
+    assert parked is not None
+
+    await handler.aclose()
+
+    assert parked.done()
+    assert ack.results == []

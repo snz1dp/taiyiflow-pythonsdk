@@ -21,10 +21,11 @@ import respx
 
 from taiyiagent import ChatRequest, SessionState, StreamEvent, TaiyiAgent
 from taiyiagent.collaboration.models import TaskDispatch
-from taiyiagent.errors import ToolExecutionError
+from taiyiagent.errors import ToolExecutionError, TransportError
 from taiyiagent.models import ToolCall, ToolResult
 from taiyiagent.worker import (
     AgentSessionTaskHandler,
+    ScheduleStatusReport,
     TaskExecutionState,
     TaskExecutor,
     TaskTimeoutError,
@@ -59,7 +60,9 @@ class ScriptedSession:
     def __init__(self, events: list[StreamEvent], *, hang: bool = False) -> None:
         self.session_id = "session-1"
         self.state = SessionState.IDLE
-        self.run_context = SimpleNamespace(run_id="run-1", waiting_call_ids=[])
+        self.run_context = SimpleNamespace(
+            run_id="run-1", waiting_call_ids=[], uncertain_call_ids=[]
+        )
         self.requests: list[ChatRequest] = []
         self._events = events
         self._hang = hang
@@ -240,6 +243,7 @@ async def test_schedule_timeout_interrupts_locally_and_reports_timeout() -> None
     class Reporter:
         def __init__(self) -> None:
             self.timeout_calls: list[str] = []
+            self.timeout_duration_ms = 0
 
         async def acknowledged(self, task: TaskDispatch) -> None:
             pass
@@ -253,8 +257,9 @@ async def test_schedule_timeout_interrupts_locally_and_reports_timeout() -> None
         async def failure(self, task: TaskDispatch, error: str) -> None:
             raise AssertionError("must report timeout, not failed")
 
-        async def timeout(self, task: TaskDispatch, error: str) -> None:
+        async def timeout(self, task: TaskDispatch, error: str, duration_ms: int = 0) -> None:
             self.timeout_calls.append(error)
+            self.timeout_duration_ms = duration_ms
 
         async def cancelled(self, task: TaskDispatch, cancel_request_id: str) -> None:
             raise AssertionError("must not report cancelled")
@@ -267,6 +272,7 @@ async def test_schedule_timeout_interrupts_locally_and_reports_timeout() -> None
     assert state is TaskExecutionState.TIMEOUT
     assert session.interrupt_calls == 1
     assert session.cancel_calls == 0
+    assert reporter.timeout_duration_ms > 0
     assert reporter.timeout_calls and "超时" in reporter.timeout_calls[0]
 
 
@@ -276,7 +282,7 @@ async def test_schedule_timeout_report_flush_retries() -> None:
     without re-executing the task."""
     session = ScriptedSession([event("message", chunk="x")], hang=True)
     handler = AgentSessionTaskHandler(lambda flow_id: scripted_agent(session))
-    attempts = {"count": 0}
+    attempts = {"count": 0, "duration_ms": []}
 
     class FlakyReporter:
         async def acknowledged(self, task: TaskDispatch) -> None:
@@ -291,8 +297,9 @@ async def test_schedule_timeout_report_flush_retries() -> None:
         async def failure(self, task: TaskDispatch, error: str) -> None:
             pass
 
-        async def timeout(self, task: TaskDispatch, error: str) -> None:
+        async def timeout(self, task: TaskDispatch, error: str, duration_ms: int = 0) -> None:
             attempts["count"] += 1
+            attempts["duration_ms"].append(duration_ms)
             if attempts["count"] == 1:
                 raise RuntimeError("network down")
 
@@ -307,6 +314,9 @@ async def test_schedule_timeout_report_flush_retries() -> None:
     assert executor.state_of(task) is TaskExecutionState.TIMEOUT
     assert attempts["count"] == 2
     assert len(session.requests) == 1
+    # The compensated report keeps the original run time.
+    assert attempts["duration_ms"][0] == attempts["duration_ms"][1]
+    assert attempts["duration_ms"][0] > 0
 
 
 @pytest.mark.asyncio
@@ -329,9 +339,96 @@ async def test_platform_reporter_sends_timeout_status_for_schedule() -> None:
 
 
 @pytest.mark.asyncio
+@respx.mock
+async def test_platform_reporter_routes_every_schedule_status_over_ws() -> None:
+    """S-7 (Java 94f90f6): with the WS sender wired, all five schedule statuses
+    go over the WS only; REST schedules.report is never called."""
+    rest = respx.post(url__regex=r".*").mock(return_value=httpx.Response(500, json={}))
+    sent: list[dict[str, Any]] = []
+
+    async def sender(report: ScheduleStatusReport) -> None:
+        sent.append(
+            {
+                "status": report.status,
+                "result": report.result,
+                "error": report.error,
+                "duration_ms": report.duration_ms,
+                "cancel_request_id": report.cancel_request_id,
+            }
+        )
+
+    from taiyiagent.transport import RestClient
+    from taiyiagent.worker import WorkerAuth
+
+    async with httpx.AsyncClient() as client:
+        reporter = PlatformTaskReporter(
+            BASE, WorkerAuth.api_key("key"), rest=RestClient(BASE, api_key="key", client=client)
+        ).set_schedule_status_sender(sender)
+        task = schedule_task()
+        await reporter.running(task)
+        await reporter.success(task, {"text": "done"})
+        await reporter.failure(task, "boom")
+        await reporter.timeout(task, "slow", 1234)
+        await reporter.cancelled(task, "cancel-1")
+    assert [item["status"] for item in sent] == [
+        "running",
+        "success",
+        "failed",
+        "timeout",
+        "cancelled",
+    ]
+    assert sent[0]["result"] is None and sent[0]["duration_ms"] is None
+    assert sent[1]["result"] == {"text": "done"}
+    assert sent[2]["error"] == "boom"
+    assert sent[3]["duration_ms"] == 1234 and sent[3]["error"] == "slow"
+    assert sent[4]["cancel_request_id"] == "cancel-1"
+    assert rest.call_count == 0
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_schedule_ws_report_failure_never_falls_back_to_rest_or_reexecutes() -> None:
+    """A failed WS send enters REPORT_UNKNOWN and is compensated after
+    connection.ready; REST is not used as a second channel and the task body
+    runs exactly once."""
+    rest = respx.post(url__regex=r".*").mock(return_value=httpx.Response(200, json={}))
+    session = ScriptedSession([event("message", chunk="x")], hang=True)
+    handler = AgentSessionTaskHandler(lambda flow_id: scripted_agent(session))
+    connected = asyncio.Event()
+    reports: list[ScheduleStatusReport] = []
+
+    async def sender(report: ScheduleStatusReport) -> None:
+        reports.append(report)
+        if report.status == "timeout" and not connected.is_set():
+            raise TransportError("Collaboration WS unavailable; schedule report timeout pending")
+
+    from taiyiagent.transport import RestClient
+    from taiyiagent.worker import WorkerAuth
+
+    async with httpx.AsyncClient() as client:
+        reporter = PlatformTaskReporter(
+            BASE, WorkerAuth.api_key("key"), rest=RestClient(BASE, api_key="key", client=client)
+        ).set_schedule_status_sender(sender)
+        executor = TaskExecutor(handler, reporter)
+        task = schedule_task(timeout_seconds=0.05)
+        assert await executor.execute(executor.prepare(task)) is TaskExecutionState.REPORT_UNKNOWN
+        timeouts = [report for report in reports if report.status == "timeout"]
+        assert len(timeouts) == 1
+        connected.set()
+        await executor.flush_unknown_reports()
+    assert executor.state_of(task) is TaskExecutionState.TIMEOUT
+    timeouts = [report for report in reports if report.status == "timeout"]
+    assert len(timeouts) == 2
+    assert timeouts[1].duration_ms == timeouts[0].duration_ms > 0
+    assert len(session.requests) == 1
+    assert rest.call_count == 0
+
+
+@pytest.mark.asyncio
 async def test_schedule_success_summary_uses_last_visible_segment() -> None:
     """S-11: split_assistant_message commits segments; the summary is the last
-    visible AI message, think-stripped and truncated to 100 chars."""
+    visible AI message, think-stripped and truncated to 100 chars. Phase 25.8
+    (Java stripThinking): the final text drops closed think blocks."""
     long_tail = "b" * 150
     session = ScriptedSession(
         [
@@ -344,7 +441,7 @@ async def test_schedule_success_summary_uses_last_visible_segment() -> None:
     handler = AgentSessionTaskHandler(lambda flow_id: scripted_agent(session))
     result = await handler.execute(schedule_task(), noop_progress)
     assert isinstance(result, dict)
-    assert result["text"] == "first answer<think>reasoning</think>" + long_tail
+    assert result["text"] == "first answer\n\n" + long_tail
     assert result["summary"] == "b" * 100 + "..."
     assert "last_text" not in result
 
@@ -391,6 +488,13 @@ def test_text_segments_and_summary_helpers() -> None:
     assert segments.full_text == "a<think>x</think>"
     assert segments.last_text == "a"
     assert _strip_think("<think>x</think>hello") == "hello"
+    # Phase 25.8 (Java stripThinking): visible segments are trimmed and joined.
+    assert _strip_think("a<think>x</think>b") == "a\n\nb"
+    assert _strip_think("<think>x</think><think>y</think> done ") == "done"
+    assert _strip_think("plain <b>text</b>") == "plain <b>text</b>"
+    assert _strip_think("<think>only") == ""
+    # An unclosed block is an interrupted run: the rest is reasoning, dropped.
+    assert _strip_think("answer<think>unfinished" + "z" * 300) == "answer"
     assert _schedule_summary("c" * 101) == "c" * 100 + "..."
     assert _schedule_summary("short") == "short"
 

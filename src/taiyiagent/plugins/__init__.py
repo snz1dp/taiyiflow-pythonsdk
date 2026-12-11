@@ -4,6 +4,7 @@ from pathlib import Path
 from ..transport.config import FlowMetadata
 from ..transport.rest import RestClient
 from .files import FilePlugin
+from .interaction import RequestUserActionPlugin
 from .manager import PluginManager, ToolDefinition, ToolExecutionContext, ToolHandler
 from .media import ImageUnderstandingService, MediaUnderstandingPlugin
 from .runtime import (
@@ -20,6 +21,7 @@ from .runtime import (
 )
 from .search import SearchPlugin
 from .shell import ShellPlugin
+from .workspace import WorkspaceAudit
 
 
 def register_builtin_plugins(
@@ -34,14 +36,16 @@ def register_builtin_plugins(
     shell_command_timeout: float = 30.0,
     schedule_route: ScheduleRoute | None = None,
 ) -> None:
+    workspace_audit = WorkspaceAudit(sandbox_root)
     ShellPlugin.register(
         manager,
         sandbox_root,
         allowed_shell_commands,
         timeout=shell_command_timeout,
         user_interaction_handler=user_interaction_handler,
+        workspace_audit=workspace_audit,
     )
-    FilePlugin.register(manager, sandbox_root)
+    FilePlugin.register(manager, sandbox_root, workspace_audit=workspace_audit)
     SearchPlugin.register(manager, sandbox_root)
     if rest is not None:
         if enable_media:
@@ -61,6 +65,7 @@ __all__ = [
     "InteractionQuestion",
     "MediaUnderstandingPlugin",
     "PluginManager",
+    "RequestUserActionPlugin",
     "ScheduleRoute",
     "ScheduleTools",
     "SearchPlugin",
@@ -73,5 +78,6 @@ __all__ = [
     "ToolDefinition",
     "ToolExecutionContext",
     "ToolHandler",
+    "WorkspaceAudit",
     "register_builtin_plugins",
 ]

@@ -117,10 +117,37 @@ Shell 不使用系统 shell 字符串解析，白名单按可执行命令收敛�
 | `workingDirectory` / `working_directory` / `cwd` | 工作目录，三种拼写等价（前者优先），仍限制在 workspace 内 |
 | `background` / `taskName` | 转后台任务并返回私有句柄；`taskName` 仅作展示标记 |
 | `expectJson` | 前台输出尝试 JSON 解析，结果附 `json` 字段（解析失败不报错） |
+| `scan_workspace` / `scanWorkspace` | 是否做工作区扫描审计，见下节；缺省时按命令判定 |
+| `fileOperations` / `file_operations` | 命令声明会创建、修改、移动或删除的文件，见下节 |
 
 不提供 `rawCommand`（管道/重定向 shell 模式）：「不使用 `shell=True`」是本 SDK 的安全底线（决策 Q18=B），与 Electron 的刻意差异，需要管道时请在业务代码中自行组合命令或使用结构化参数。
 
-后台进程句柄是 SDK 私有句柄，不是平台 taskId，也不应被当作可长期信任的 PID。停止和清理只针对当前注册表内匹配的进程树；会话取消与 Agent/Worker 关闭会清理所属资源。
+### 工作区扫描审计
+
+命令结束后，结果可带两个附加字段：`file_operations`（文件变更列表）与 `workspace_audit`（本次审计的完整性说明）。它们是尽力而为的产物发现，不是事务记录，也不提供回滚。
+
+是否扫描：显式 `scan_workspace` 优先；缺省时按命令判定——`python`、`python3`、`node`、`deno`、`bun`、`bash`、`sh`、`zsh` 恒扫描，`npm`、`yarn`、`pnpm`、`mvn`、`mvnw`、`gradle`、`gradlew`、`cargo`、`go`、`make` 仅在带 `run`、`build`、`install`、`test`、`generate`、`compile`、`package` 时扫描。不扫描的命令只有声明类变更。
+
+扫描规则：
+
+- 只比对元数据（大小、毫秒修改时间），符号链接、非常规文件、`.taiyiflow-*.tmp` 临时文件（`write_file` 与 `file_edit` 原子写的临时文件也用此命名）与依赖/构建/缓存/状态/凭证目录（`node_modules`、`dist`、`build`、`out`、`target`、`third_party`、`__pycache__`、`.venv`、`.git`、`state`、`credentials`、`secrets` 等）不计入。
+- 扫描有上限（深度 12、条目 20000、耗时 250 毫秒），命中上限、读取失败或扫描期间目录被修改时，本次审计标记为不完整，不输出部分结果。
+- 变更条目为 `{type, path, size, mtime, sha256?, source?}`，`type` 取 `create`/`edit`/`delete`，`path` 为绝对路径；`sha256` 只对不超过 16 MiB 的前 256 个候选计算，删除与超限的条目不带哈希。
+
+`fileOperations` 是对象数组，每项为：
+
+| 字段 | 说明 |
+|------|------|
+| `type` | `create`、`edit`、`rename`、`delete`、`read` 等 |
+| `path` | 相对或绝对路径；以 `/` 结尾或指向已存在目录表示整个目录 |
+| `newPath` | 仅 `rename` 使用 |
+| `is_artifact` | 默认 `true`；`false` 的声明只用于排除扫描上报，不进入变更列表 |
+
+声明路径必须位于 workspace 内且不经过符号链接，否则整条声明丢弃。目录声明（仅 `create`/`edit`）在命令结束后展开为逐个文件，超过 1000 个文件时截断并在 `workspace_audit.degradation_reasons` 中标记 `DIRECTORY_OPS_TRUNCATED`。同一路径不重复上报：扫描结果与声明重叠时以声明为准。
+
+`workspace_audit` 字段：`enabled`、`complete`、`degradation_reasons`、`scanned_entries`、`scan_changes`、`declared_operations`、`note`。前台命令上报扫描发现的全部变更（含其他进程的修改）；后台任务只上报本会话写过或声明过的文件的修改。
+
+后台进程句柄是 SDK 私有句柄，不是平台 taskId，也不应被当作可长期信任的 PID。停止和清理只针对当前注册表内匹配的进程树；会话取消与 Agent/Worker 关闭会清理所属资源。会话关闭（`aclose()`）会停止该会话仍在运行的后台进程；一次运行到达终态（如 DONE）不停止，后续运行仍可读取其输出。
 
 `task_delete` 与 `task_cleanup` 语义分离（决策 Q19=A）：`task_delete` 必须携带 `process_handle`（或 `handle`），只删除单个已结束任务，运行中进程拒绝删除；`task_cleanup`（别名 `process_cleanup`）批量清理当前会话已结束任务。
 
@@ -157,6 +184,22 @@ Shell 不使用系统 shell 字符串解析，白名单按可执行命令收敛�
 
 `state_dir` 用于瞬态结果与 checkpoint 记录，不是长期任务历史或权威业务数据库。
 
+### request_user_action
+
+请用户本人完成一件只有本人能做的事（登录网站、授权、扫码、输入验证码），并挂起会话等待其确认。默认不注册，`TaiyiAgent(enable_request_user_action=True)` 显式开启。
+
+参数：`title`（必填，不超过 40 字）、`reason`（必填）、`url`（可选，完整的 http/https 地址）、`timeout_seconds`（可选，1–86400，默认 1800）。参数不合法时直接返回错误文案，不挂起。
+
+执行时读取平台 `/api/v1/config` 的 `feature_flags.support_suspend`（读取失败按不支持处理，30 秒内不重复请求）。平台不支持挂起恢复时返回降级提示，不产生无法恢复的挂起会话：
+
+> 当前服务未开启挂起等待功能，无法等待用户完成操作。请改为告知用户需要其本人完成登录或授权，待用户回复已完成后再继续。
+
+挂起内容为 `attention: {kind: "login", url?}` 与展示文本 `title\nreason`，deadline 为当前时间加 `timeout_seconds`；在任务中执行时附带 `correlation_id`（任务 ID），不生成 `result_token`。用户在待办中确认后，会话按[挂起与恢复](execution-control.md)的既有链路续跑；用户选择「放弃」时工具返回错误。
+
+该工具属于需要确认的写操作类：`CONFIRM` 策略下转 ASK，`READONLY` 下拒绝，`ask`/`plan` 请求模式下不出现在工具列表。
+
+SDK 不封装 attention 的 REST 接口，也不在会话进入终态时发送 attention 知会（与 Java SDK 一致）。
+
 ## 挂起工具（SUSPEND）
 
 工具可以回报「已受理、未完成」：平台把该调用挂起，等待外部最终结果（审批投票、提供方回填或 deadline 到期），会话进入 `SUSPENDED` 终态而不是 `DONE`。
@@ -190,7 +233,7 @@ agent.register_tool("submit_order", submit_order)
 - `ToolResult.suspended(...)` 不设置 `success`；`result` 内可声明 `correlation_id`（缺省 uuid）、`result_token`、`approvers`（≤64）、`approval`（any/all/quorum）与 `notify`。`result_token` 只出现在回报载荷，统一脱敏链保证不落日志/事件/Outbox 明文。
 - 平台 ack 携带 `suspend:{correlation_id, deadline, notify, todo_url?}`；挂起 ack 不入 Outbox 重放，deadline 到期由后端按失败回填，SDK 不做本地超时重报。
 - 非流式请求的 SUSPEND 被后端一律降级为 error；需要挂起语义时使用流式对话。
-- 会话侧：`tool_suspend` 检查点 → `SUSPENDED`；结果齐备后平台经协同 `resume_requested`（reason=`tool_results_ready`）驱动恢复，SDK 不对 waiting 检查点发起租约恢复。协议细节见[传输协议参考](protocol.md#工具挂起suspend协议)。
+- 会话侧：`tool_suspend` 检查点 → `SUSPENDED`；结果齐备后平台经协同 `resume_requested`（reason=`tool_results_ready`）驱动恢复，同一次运行的流上随后出现 `checkpoint_status=ready` 的检查点时，会话不再视为挂起，流正常结束后落 `DONE`；SDK 不对 waiting 检查点发起租约恢复。协议细节见[传输协议参考](protocol.md#工具挂起suspend协议)。
 
 登录态回填、查询与审批投票使用 `agent.suspended_tools`：
 

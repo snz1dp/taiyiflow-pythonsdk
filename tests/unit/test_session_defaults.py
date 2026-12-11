@@ -208,3 +208,35 @@ async def test_instructions_default_off(tmp_path: Path) -> None:
     await agent._prepare_tool_supply(session, request)
     assert request.client_instructions is None
     await agent.aclose()
+
+
+@pytest.mark.asyncio
+async def test_chat_injects_the_session_principal_lazily(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Phase 25.3 (Java sessionPrincipalId): principal_id is read per request
+    because the collaboration ready frame may arrive after the agent is built."""
+    principal = {"value": None}
+    agent = make_agent(
+        tmp_path,
+        principal_id_supplier=lambda: principal["value"],
+        stream_protocol=StreamProtocol.SSE,
+    )
+    requests: list[ChatRequest] = []
+    patch_stream(monkeypatch, agent, recording_stream(requests))
+    session = agent.session("session-1")
+    await session.chat("hello").wait(1)
+    assert requests[0].principal_id is None
+    assert "principal_id" not in requests[0].to_wire()
+
+    principal["value"] = "principal-1"
+    await session.chat("again").wait(1)
+    assert requests[1].to_wire()["principal_id"] == "principal-1"
+
+    # An explicit request value is never overwritten.
+    await session.chat(ChatRequest(input_value="x", principal_id="explicit")).wait(1)
+    assert requests[2].to_wire()["principal_id"] == "explicit"
+    principal["value"] = " "
+    await session.chat("blank supplier").wait(1)
+    assert requests[3].principal_id is None
+    await agent.aclose()

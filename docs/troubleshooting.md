@@ -25,6 +25,14 @@
 
 **诊断**：`StreamClosedError.close_code`；平台侧网关/服务日志按时间对照。
 
+### 协同连接就绪超时
+
+**症状**：`Collaboration connection was not ready before timeout`，可能带 `(last connection error: <摘要>; check worker credentials)`。
+
+**可能原因**：平台在 `execution.connect-timeout`（默认 15 秒）内不可达；凭证无效被网关拒绝（摘要中的 HTTP 状态码可区分 401 与 5xx）。
+
+**处置**：摘要只有异常类名与状态码，完整原因看同时间段的工作进程日志；401/403 核对凭证，连接类错误核对网络与 `base_url`。
+
 ### REST 401 / 令牌失效
 
 **症状**：`AuthenticationError` 或 `ApiError(status_code=401)`。
@@ -35,6 +43,7 @@
 - 直连：核对密钥来源（环境变量名是否正确、值是否带引号/换行）。
 - 动态令牌：确认 `access_token` 回调返回最新值；SDK 对 401 只触发一次 `on_unauthorized` 换牌重试，回调必须真正刷新令牌。
 - 网关：按 [部署文档的 Dashserv 校验链](deployment.md#dashserv-服务融合网关)逐环检查；注意「网关不可达」表现为服务不可用异常而非 401，两者不要混淆。
+- `ApiError(401)` 且 detail 为「凭证已失效（网关返回登录页）」：网关对失效凭证返回了 200 的登录页（或其他非 JSON 响应体）或 302 重定向，而非 401；SDK 已按 401 处理并触发过一次换牌重试。检查 `persistentToken` 是否已被拒绝、换牌配置是否正确；协议口径见[传输协议参考](protocol.md#rest-与错误)。
 
 ### AUTO 协议下行为与预期不符
 
@@ -142,7 +151,7 @@
 
 **症状**：`task_output`/`task_stop` 找不到句柄。
 
-**原因**：句柄是 SDK 进程内私有句柄，不是平台 taskId 或 OS PID；进程重启后旧句柄不复活。会话取消与 agent/worker 关闭会清理后台进程。
+**原因**：句柄是 SDK 进程内私有句柄，不是平台 taskId 或 OS PID；进程重启后旧句柄不复活。会话取消、会话关闭与 agent/worker 关闭会停止后台进程。
 
 **处置**：重启后重新创建任务；不要用旧 PID 调 `kill` 猜测清理。
 

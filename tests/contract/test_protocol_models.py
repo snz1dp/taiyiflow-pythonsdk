@@ -93,11 +93,14 @@ def test_tool_result_constructors_match_wire_shape() -> None:
 
 
 def test_close_codes_cover_backend_contract() -> None:
-    assert [code.value for code in CloseCode] == [1000, 4000, 4001, 4002, 4003, 4004, 4009]
+    # 1012 is the server-draining restart close: recoverable, not a backend error code.
+    assert [code.value for code in CloseCode] == [1000, 1012, 4000, 4001, 4002, 4003, 4004, 4009]
     assert describe_close(4001) == "Authentication failed"
     assert describe_close(4009, "busy") == "Session execution conflict: busy"
+    assert describe_close(1012) == "Service restart (server draining)"
     assert CloseCode.AUTH_FAILED.is_error
     assert not CloseCode.NORMAL.is_error
+    assert not CloseCode.SERVICE_RESTART.is_error
 
 
 def test_checkpoint_side_effect_classification() -> None:

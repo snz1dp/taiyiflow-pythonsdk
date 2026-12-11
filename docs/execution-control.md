@@ -62,6 +62,16 @@ async for event in await session.resume(checkpoint):
 
 attach 时后端会下发 `run_snapshot` 权威态（`run_status` + 最新 checkpoint）。若快照证明 run 冻结在可自动续跑的 ready 检查点（网络冻结场景），attach 流的 `close {run_finished:true}` 只是订阅结束，模型并未继续执行：MANUAL 下会话落 `DISCONNECTED`（可继续 attach 或 `resume(checkpoint)`），AUTO 直接走检查点恢复；`resume()` 或新 start 开始后快照即被消费，恢复执行自身的终态 close 才判 DONE。快照兜底仅限 attach 模式的流：resume 流的终态 close 一律权威判 DONE（即使平台检查点列表消费滞后仍列出同一 ready 检查点），不会反复重连重跑；后续 attach 收到新 `run_snapshot` 会重置消费标志。`run_status=running` 的快照不触发该分支。协议细节见[传输协议参考](protocol.md#attach-快照恢复语义run_snapshot)。
 
+### 服务端优雅停机的网络冻结（Phase 24.4）
+
+服务端 draining 时会先发 `agent_loop_network_freeze_requested`（可带 `retry_after` 秒数），再落一个 `pause_reason=network` 且 `requires_user_resume=false` 的检查点，随后关闭 WS。该关闭**不是执行完成**：
+
+- 本次执行中收到过冻结请求或网络检查点后，无论关闭是否带 `run_finished:true`，会话都落 `DISCONNECTED` 而不是 `DONE`，截断的输出不会被当作成功结果。
+- 优先级：用户暂停/取消与工具挂起检查点 > attach 冻结快照 > 网络冻结 > 其他终态错误。冻结后的 license 终态错误仍然失败，不被冻结吞掉。
+- MANUAL 下由调用方决定何时 `resume(checkpoint)`/`attach`；AUTO 走检查点恢复，退避时长取「常规退避」与 `retry_after` 的较大者，并以 `recovery_max_backoff` 封顶。503 `server_draining` 响应中的 `retry_after` 同样作为退避下限。
+- 关闭码 `1012`（服务重启）视为可恢复断连：MANUAL 下会话落 `DISCONNECTED`，不再按错误失败。
+- 冻结标记在下一次新执行开始时清除。
+
 ## MANUAL 与 AUTO
 
 默认 `MANUAL`，由调用方决定何时 attach、resume、retry 或 repeat。

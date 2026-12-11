@@ -13,6 +13,9 @@
 | 非流式 FlowRun | `POST /api/v1/run/{flow_id}` |
 | 工具结果 | `POST /api/v1/agents/client/call/result` |
 | 协同 WebSocket | `/api/v1/agents/client/websocket` |
+| 主体待办 | `POST /api/v1/agents/client/principals/todos` |
+| 主体知会 | `POST /api/v1/agents/client/principals/notices` |
+| 通知策略 | `GET`/`PUT /api/v1/agents/client/principals/{principal_id}/notification-policy` |
 | 流事件封套 | `{"event": "...", "data": {...}}` |
 | 消息文本 | 文本型 `data.chunk` |
 | 协同封套 | `{"type": "...", "event": "...", "payload": {...}}` |
@@ -69,6 +72,8 @@
 | `network` | 既有断线恢复路径 | 按恢复策略 attach / checkpoint resume |
 
 close 事件不再无条件判完成；`agent_loop_waiting` 消息表示 resume 后结果未齐、再次挂起等待。`tool_call_status` 事件携带脱敏 `suspend_metadata` 与 `approval_tally`（前向兼容，经 `StreamEvent.tool_call_status` 读取）。
+
+同一次运行的流上，`tool_suspend` 检查点的 `checkpoint_status` 可从 `waiting` 变为 `ready`（挂起的外部结果已齐备）。`ready` 检查点到达后会话不再视为挂起，流随后正常结束时落 `DONE`；没有收到 `ready` 检查点的挂起运行在流结束时仍落 `SUSPENDED`。
 
 ### attach 快照恢复语义（run_snapshot）
 
@@ -134,13 +139,16 @@ SSE 解析支持 `event:`、多行 `data:`、封套 JSON、EOF 和错误响应�
 
 - 使用 `Authorization: Bearer` 和配置的 credential headers。
 - 动态 access token 每次请求读取；401 换牌后每个操作最多重试一次。
+- 网关登录页（Phase 24.5）：凭证失效时部分网关对 JSON 调用直接返回 **200 + `Content-Type: text/html`** 的登录页而非 401。两种响应按凭证失效处理：JSON 调用路径（`RestClient.request()` 及其 `get`/`post`/`patch`/`delete` 等封装）收到 **2xx 但响应体不是 JSON**（不限于 `text/html`，空响应体除外）；任意调用收到 **302**。处理方式相同：先触发一次 `on_unauthorized` 换牌并重试，重试后仍为异常（或未配置换牌回调）则抛 `ApiError(401)`，`detail` 为「凭证已失效（网关返回登录页）…」。`get_bytes`、`stream` 等原始字节与下载路径的 2xx 响应体不做 JSON 判定（非 JSON 可能是合法产物），但 302 同样处理。空响应体返回 `{}`；其他 3xx 与非 2xx 的 HTML 保持原状态码。persistentToken 换牌端点（`/xeai/sso/salt`、`/xeai/sso`）返回登录页、2xx 非 JSON 或 302 时抛明确文案的 `AuthenticationError`，已存储的凭证不被清除。
 - `ApiError` 保留 HTTP 状态码与结构化 `detail/code`。
 - 出站模型使用线上 alias 并排除 `None`，入站模型保留合理前向兼容性。
 - 空响应、上传下载、超时和连接取消按传输语义处理。
 
 ## 协同协议
 
-协同 WS 默认关闭，启用后等待 `connection.ready`，没有 register 首帧。实现心跳、入站静默检测、有界重连、任务版本去重、pending-only 对账、cancel/release、session update 和踢出处理。
+协同 WS 默认关闭，启用后等待 `connection.ready`，没有 register 首帧。握手 query 的 `client-type` 取 `text`/`agentbot`/`assistant`，`capabilities` 为 `notification.v1,task.remote_task.v1,task.dialogue_subtask.v1,task.todo.v1,coordination.v1,agent_loop.resume.v1`；就绪回包可带 `principal_id`。
+
+对话请求（WS 首帧与 FlowRun）可带 `principal_id`（会话归属主体）与 `actor_principal_id`（代办主体），缺省不发送。`/agents/client/principals/*` 不在接入凭证（`X-Taiyi-Principal-Credential`）的 REST 白名单内，SDK 对带该凭证的调用在本地拒绝。实现心跳、入站静默检测、有界重连、任务版本去重、pending-only 对账、cancel/release、session update 和踢出处理。
 
 重连时只有平台明确 pending 且未取消的任务可自动执行；状态未知不得重放副作用。
 

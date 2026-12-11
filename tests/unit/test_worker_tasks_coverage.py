@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 import respx
 
-from taiyiagent.collaboration import TaskCancel, TaskDispatch
+from taiyiagent.collaboration import ScheduleCancel, TaskCancel, TaskDispatch
 from taiyiagent.errors import ApiError, ConfigurationError, ReportConflictError, TransportError
 from taiyiagent.transport import JsonValue
 from taiyiagent.worker import (
@@ -298,7 +299,9 @@ async def test_pause_failure_marks_report_unknown() -> None:
     await runner
 
 
-async def test_cancel_all_skips_schedule_tasks() -> None:
+async def test_cancel_also_cancels_schedule_runs() -> None:
+    """D6: cancel_all used to skip schedule runs, so a worker shutdown left
+    them running on the platform."""
     handler = BlockingHandler()
     handler.control = Control()
     reporter = RecordingReporter()
@@ -313,9 +316,73 @@ async def test_cancel_all_skips_schedule_tasks() -> None:
     await executor.cancel_all("shutdown")
     assert await runner is TaskExecutionState.CANCELLED
     assert handler.control.cancelled == 1
-    assert executor.state_of(dispatch("sched", task_type="schedule", run_record_id="run-1")) is (
-        TaskExecutionState.QUEUED
+    assert executor.state_of(schedule.execution.task) is TaskExecutionState.CANCELLED
+    assert ("cancelled", "shutdown:schedule:run-1") in reporter.events
+
+
+def schedule_cancel(
+    run_record_id: str = "run-1", cancel_request_id: str = "cancel-1"
+) -> ScheduleCancel:
+    return ScheduleCancel(
+        schedule_id="schedule-1",
+        run_record_id=run_record_id,
+        cancel_request_id=cancel_request_id,
+        cancel_requested_at="",
+        payload={},
     )
+
+
+async def test_schedule_cancel_stops_running_run_and_reports_cancel_request_id() -> None:
+    """D6: a platform cancel of a running schedule run stops the local control
+    and the cancelled confirmation carries the cancel_request_id."""
+    handler = BlockingHandler()
+    handler.control = Control()
+    reporter = RecordingReporter()
+    executor = TaskExecutor(handler, reporter)
+    handler.executor = executor
+    task = dispatch("sched", task_type="schedule", run_record_id="run-1")
+    reservation = executor.prepare(task)
+    runner = asyncio.create_task(executor.execute(reservation))
+    await executor.attach(reservation, runner)
+    await handler.started.wait()
+    assert await executor.schedule_cancel(schedule_cancel()) is True
+    assert await asyncio.wait_for(runner, timeout=2) is TaskExecutionState.CANCELLED
+    assert handler.control.cancelled == 1
+    assert reporter.events[-1] == ("cancelled", "cancel-1")
+
+
+async def test_schedule_cancel_before_dispatch_blocks_the_run() -> None:
+    """A cancel that outruns its dispatch is kept and replayed by prepare()."""
+    handler = ImmediateHandler({"ok": True})
+    reporter = RecordingReporter()
+    executor = TaskExecutor(handler, reporter)
+    assert await executor.schedule_cancel(schedule_cancel()) is True
+    result = await executor.execute_detached(
+        dispatch("sched", task_type="schedule", run_record_id="run-1")
+    )
+    assert result["status"] == "cancelled"
+    assert handler.calls == 0
+    # A different run record is unaffected.
+    other = await executor.execute_detached(
+        dispatch("sched", task_type="schedule", run_record_id="run-2")
+    )
+    assert other["status"] == "success"
+
+
+async def test_schedule_cancel_is_idempotent_and_rejects_terminal_runs() -> None:
+    handler = ImmediateHandler({"ok": True})
+    executor = TaskExecutor(handler, RecordingReporter())
+    task = dispatch("sched", task_type="schedule", run_record_id="run-1")
+    await executor.execute_detached(task)
+    assert executor.state_of(task) is TaskExecutionState.SUCCESS
+    assert await executor.schedule_cancel(schedule_cancel()) is False
+    assert await executor.schedule_cancel(schedule_cancel(run_record_id=" ")) is False
+    cancelled = dispatch("sched", task_type="schedule", run_record_id="run-3")
+    await executor.schedule_cancel(schedule_cancel("run-3"))
+    assert (await executor.execute_detached(cancelled))["status"] == "cancelled"
+    # Repeated with the same id: idempotent, never a second report.
+    assert await executor.schedule_cancel(schedule_cancel("run-3")) is True
+    assert executor.state_of(cancelled) is TaskExecutionState.CANCELLED
 
 
 async def test_cancel_report_failure_marks_unknown_then_flush_recovers() -> None:
@@ -675,6 +742,79 @@ async def test_reporter_schedule_routes() -> None:
     assert [body["status"] for body in bodies] == ["running", "success", "failed", "cancelled"]
     assert bodies[1]["result_payload"] == {"ok": True}
     assert bodies[3]["status_payload"] == {"cancel_request_id": "cancel-1"}
+
+
+async def test_worker_default_schedule_sender_maps_statuses_to_ws(
+    tmp_path: Path,  # noqa: ARG001
+) -> None:
+    """S-7: DigitalWorker's default sender maps the five schedule statuses onto
+    the WS task.* events and raises when the send is not possible, so the
+    report reaches REPORT_UNKNOWN compensation instead of being dropped."""
+    from types import SimpleNamespace
+
+    from taiyiagent.worker import ScheduleStatusReport, WorkerAuth, WorkerIdentity
+    from taiyiagent.worker.worker import DigitalWorker
+
+    calls: list[tuple[object, ...]] = []
+    delivered = True
+
+    async def aclose() -> None:
+        return None
+
+    async def status(schedule_id: str, run_record_id: str, value: str, **extra: object) -> bool:
+        calls.append(("status", schedule_id, run_record_id, value, extra))
+        return delivered
+
+    async def result(schedule_id: str, run_record_id: str, value: object) -> bool:
+        calls.append(("result", schedule_id, run_record_id, value))
+        return delivered
+
+    async def error(schedule_id: str, run_record_id: str, value: str) -> bool:
+        calls.append(("error", schedule_id, run_record_id, value))
+        return delivered
+
+    worker = DigitalWorker(
+        base_url=BASE,
+        auth=WorkerAuth.api_key("secret"),
+        workspace=tmp_path / "workspace",
+        identity=WorkerIdentity("worker-1", "Worker"),
+        identity_validator=SimpleNamespace(validate=lambda *args: None),
+    )
+    try:
+        with pytest.raises(TransportError, match="not started"):
+            await worker._send_schedule_status(
+                ScheduleStatusReport("s1", "run-1", "success", {"text": "ok"})
+            )
+        worker._collaboration = SimpleNamespace(  # type: ignore[assignment]
+            send_schedule_status=status,
+            send_schedule_result=result,
+            send_schedule_error=error,
+            aclose=aclose,
+        )
+        report = ScheduleStatusReport
+        await worker._send_schedule_status(report("s1", "run-1", "running"))
+        await worker._send_schedule_status(report("s1", "run-1", "success", {"text": "ok"}))
+        await worker._send_schedule_status(report("s1", "run-1", "failed", None, "boom"))
+        await worker._send_schedule_status(report("s1", "run-1", "timeout", None, "slow", 1500))
+        await worker._send_schedule_status(
+            report("s1", "run-1", "cancelled", None, None, None, "cancel-1")
+        )
+        assert [call[0] for call in calls] == ["status", "result", "error", "status", "status"]
+        assert calls[3][3] == "timeout" and calls[3][4] == {
+            "duration_ms": 1500,
+            "cancel_request_id": None,
+        }
+        assert calls[4][3] == "cancelled" and calls[4][4] == {
+            "duration_ms": None,
+            "cancel_request_id": "cancel-1",
+        }
+        with pytest.raises(ConfigurationError, match="Unsupported schedule report status"):
+            await worker._send_schedule_status(report("s1", "run-1", "paused"))
+        delivered = False
+        with pytest.raises(TransportError, match="unavailable"):
+            await worker._send_schedule_status(report("s1", "run-1", "running"))
+    finally:
+        await worker.aclose()
 
 
 async def test_reporter_requires_identifiers() -> None:

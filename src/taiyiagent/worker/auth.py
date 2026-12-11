@@ -9,9 +9,13 @@ from typing import TypeVar
 import httpx
 
 from ..errors import ApiError, AuthenticationError, ConfigurationError, TransportError
+from ..transport.rest import LOGIN_PAGE_DETAIL, is_login_page
 from .credentials import CredentialStore, PersistentCredentials
 
 T = TypeVar("T")
+
+PRINCIPAL_CREDENTIAL_PREFIX = "tyac-"
+PRINCIPAL_CREDENTIAL_HEADER = "X-Taiyi-Principal-Credential"
 
 
 class WorkerAuth:
@@ -20,6 +24,7 @@ class WorkerAuth:
         self._refresh_lock = asyncio.Lock()
         self._last_source_generation: int | None = None
         self._last_refresh_error: AuthenticationError | None = None
+        self._principal_credential: str | None = None
 
     @staticmethod
     def api_key(api_key: str) -> WorkerAuth:
@@ -51,18 +56,50 @@ class WorkerAuth:
     def supports_refresh(self) -> bool:
         return False
 
+    @property
+    def human_account(self) -> bool:
+        """A human-account credential (persistent token); false for service forms."""
+        return False
+
+    def with_principal_credential(self, credential: str) -> WorkerAuth:
+        """Overlay a ``tyac-`` principal credential (PN-B) on the gateway credential.
+
+        The credential travels only in ``X-Taiyi-Principal-Credential``; the
+        error text never echoes it.
+        """
+        value = credential.strip()
+        if not value.lower().startswith(PRINCIPAL_CREDENTIAL_PREFIX) or len(value) <= len(
+            PRINCIPAL_CREDENTIAL_PREFIX
+        ):
+            raise ConfigurationError(
+                f"Principal credential must start with '{PRINCIPAL_CREDENTIAL_PREFIX}'"
+            )
+        self._principal_credential = value
+        return self
+
+    @property
+    def principal_credential(self) -> str | None:
+        return self._principal_credential
+
+    def principal_credential_headers(self) -> dict[str, str]:
+        credential = self._principal_credential
+        if credential is None:
+            return {}
+        return {PRINCIPAL_CREDENTIAL_HEADER: credential}
+
     def access_token(self) -> str:
         raise NotImplementedError
 
-    async def authenticate(self, base_url: str) -> None:
+    async def authenticate(self, base_url: str, auth_base_url: str | None = None) -> None:
         if not base_url.strip():
             raise ConfigurationError("base_url is required")
+        exchange_base = auth_base_url.strip() if auth_base_url else ""
         if not self.supports_refresh:
-            await self._authenticate(base_url)
+            await self._authenticate(base_url, exchange_base or None)
             return
         async with self._refresh_lock:
             try:
-                await self._authenticate(base_url)
+                await self._authenticate(base_url, exchange_base or None)
             finally:
                 self._generation += 1
                 self._last_source_generation = None
@@ -109,7 +146,7 @@ class WorkerAuth:
     async def aclose(self) -> None:
         return None
 
-    async def _authenticate(self, base_url: str) -> None:
+    async def _authenticate(self, base_url: str, auth_base_url: str | None = None) -> None:
         raise NotImplementedError
 
     async def _refresh(self) -> None:
@@ -126,7 +163,7 @@ class StaticWorkerAuth(WorkerAuth):
     def access_token(self) -> str:
         return self._token
 
-    async def _authenticate(self, base_url: str) -> None:
+    async def _authenticate(self, base_url: str, auth_base_url: str | None = None) -> None:
         return None
 
 
@@ -165,11 +202,18 @@ class PersistentWorkerAuth(WorkerAuth):
     def device_id(self) -> str | None:
         return self._device_id
 
+    @property
+    def human_account(self) -> bool:
+        return True
+
     def access_token(self) -> str:
         return self._access_token or ""
 
-    async def _authenticate(self, base_url: str) -> None:
-        self._base_url = base_url.rstrip("/")
+    async def _authenticate(self, base_url: str, auth_base_url: str | None = None) -> None:
+        # The SSO exchange lives at the gateway root (/xeai routes), not under
+        # the business channel; auth_base_url points both the first exchange
+        # and later refreshes there.
+        self._base_url = (auth_base_url or base_url).rstrip("/")
         await self._exchange()
 
     async def _refresh(self) -> None:
@@ -222,6 +266,8 @@ class PersistentWorkerAuth(WorkerAuth):
         except _RejectedCredentials:
             self._clear_rejected()
             raise AuthenticationError("Persistent credentials were rejected") from None
+        except _LoginPage:
+            raise AuthenticationError(LOGIN_PAGE_DETAIL) from None
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -243,7 +289,13 @@ class _RejectedCredentials(Exception):
     pass
 
 
+class _LoginPage(Exception):
+    pass
+
+
 def _successful_data(response: httpx.Response) -> dict[str, object]:
+    if is_login_page(response):
+        raise _LoginPage
     response.raise_for_status()
     value = response.json()
     if not isinstance(value, dict) or value.get("code") != 0:

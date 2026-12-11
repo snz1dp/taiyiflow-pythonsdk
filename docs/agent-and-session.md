@@ -67,6 +67,7 @@ AUTO 读取服务端 `stream_protocol`。WebSocket 建连失败可以回退 SSE�
 | `shell_command_timeout` | 30 秒 | 前台 Shell 命令超时（`Command timed out after Ns`）；必须为正 |
 | `enable_builtin_tools` | `True` | 注册内置 File/Search/Shell 等工具 |
 | `enable_media_tools` | 跟随内置工具 | 独立控制媒体理解工具 |
+| `enable_request_user_action` | `False` | 注册 `request_user_action`，见[插件](plugins.md#request_user_action) |
 | `tool_hooks` | 空 | 全局工具 Hook 列表 |
 | `skill_supplier` | 无 | 技能供应器 |
 | `default_skill_names` | 空 | 默认发送全文的技能 |

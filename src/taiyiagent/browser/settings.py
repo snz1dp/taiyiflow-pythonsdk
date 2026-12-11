@@ -30,10 +30,23 @@ class BrowserSettings:
     allowed_cidrs: frozenset[str] = field(default_factory=frozenset)
     remote_endpoint: str | None = field(default=None, repr=False)
     remote_headers: Mapping[str, str] = field(default_factory=dict, repr=False)
+    login_gate_detection: bool = True
+    login_path_patterns: tuple[str, ...] = ()
+    sso_login_url: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "mode", BrowserMode(self.mode))
         object.__setattr__(self, "launch_arguments", tuple(self.launch_arguments))
+        object.__setattr__(
+            self, "login_path_patterns", tuple(str(p) for p in self.login_path_patterns)
+        )
+        object.__setattr__(
+            self,
+            "sso_login_url",
+            self.sso_login_url.strip()
+            if self.sso_login_url and self.sso_login_url.strip()
+            else None,
+        )
         object.__setattr__(
             self,
             "allowed_hosts",

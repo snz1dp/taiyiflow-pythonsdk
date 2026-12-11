@@ -9,7 +9,7 @@ import httpx
 import pytest
 import respx
 
-from taiyiagent.errors import ApiError, AuthenticationError, ConfigurationError, TransportError
+from taiyiagent.errors import ApiError, AuthenticationError, ConfigurationError
 from taiyiagent.tools.outbox import (
     InMemoryReportOutbox,
     OutboxEntry,
@@ -24,7 +24,7 @@ from taiyiagent.tools.outbox import (
     safe_error,
 )
 from taiyiagent.transport import RestClient
-from taiyiagent.transport.rest import append_query
+from taiyiagent.transport.rest import LOGIN_PAGE_DETAIL, append_query, is_login_page
 from taiyiagent.worker import EncryptedFileCredentialStore, PersistentCredentials
 
 # ---------------------------------------------------------------------------
@@ -330,13 +330,235 @@ async def test_rest_stream_error_detail_and_unauthorized_retry() -> None:
         await client.aclose()
 
 
+ABNORMAL_2XX = [
+    pytest.param(httpx.Response(200, text="<html></html>"), id="html-without-content-type"),
+    pytest.param(
+        httpx.Response(200, text="<html></html>", headers={"Content-Type": "text/html"}), id="html"
+    ),
+    pytest.param(
+        httpx.Response(200, text="ok", headers={"Content-Type": "text/plain"}), id="plain"
+    ),
+    pytest.param(
+        httpx.Response(200, text='{"broken"', headers={"Content-Type": "application/json"}),
+        id="broken-json",
+    ),
+]
+
+
+@pytest.mark.parametrize("response", ABNORMAL_2XX)
 @respx.mock
-async def test_rest_non_json_response_raises_transport_error() -> None:
-    respx.get("https://api.test/html").mock(return_value=httpx.Response(200, text="<html></html>"))
+async def test_rest_non_json_2xx_is_a_credential_failure(response: httpx.Response) -> None:
+    route = respx.get("https://api.test/thing").mock(return_value=response)
     client = RestClient("https://api.test", api_key="key")
     try:
-        with pytest.raises(TransportError, match="Expected JSON"):
-            await client.get("/html")
+        with pytest.raises(ApiError) as excinfo:
+            await client.get("/thing")
+        assert excinfo.value.status_code == 401
+        assert excinfo.value.detail == {"detail": LOGIN_PAGE_DETAIL}
+        assert route.call_count == 1
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize("response", ABNORMAL_2XX)
+@respx.mock
+async def test_rest_non_json_2xx_refreshes_credentials_once_and_retries(
+    response: httpx.Response,
+) -> None:
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return response if calls["n"] == 1 else httpx.Response(200, json={"ok": True})
+
+    respx.get("https://api.test/thing").mock(side_effect=handler)
+    refreshed = {"n": 0}
+
+    async def refresh() -> None:
+        refreshed["n"] += 1
+
+    client = RestClient("https://api.test", api_key="key", on_unauthorized=refresh)
+    try:
+        assert await client.get("/thing") == {"ok": True}
+        assert refreshed["n"] == 1 and calls["n"] == 2
+    finally:
+        await client.aclose()
+
+
+LOGIN_PAGE = "<html><body>系统登录 token-secret</body></html>"
+
+
+def test_login_page_matrix() -> None:
+    assert is_login_page(
+        httpx.Response(200, text=LOGIN_PAGE, headers={"Content-type": "Text/HTML; charset=UTF-8"})
+    )
+    assert is_login_page(httpx.Response(200, text=LOGIN_PAGE))
+    assert not is_login_page(httpx.Response(200, json={"ok": True}))
+    assert not is_login_page(httpx.Response(200, json=["ok"]))
+    # An empty body is a no-content result, not a login page.
+    assert not is_login_page(httpx.Response(204, headers={"Content-Type": "text/html"}))
+    assert not is_login_page(httpx.Response(200, headers={"Content-Type": "text/html"}))
+    assert is_login_page(
+        httpx.Response(302, text=LOGIN_PAGE, headers={"Content-Type": "text/html"})
+    )
+    assert is_login_page(httpx.Response(302))
+    # Outside JSON calls only the redirect is abnormal: HTML may be the product.
+    assert not is_login_page(
+        httpx.Response(200, text=LOGIN_PAGE, headers={"Content-Type": "text/html"}),
+        json_expected=False,
+    )
+    for status in (301, 303, 307, 308, 401, 503):
+        assert not is_login_page(
+            httpx.Response(status, text=LOGIN_PAGE, headers={"Content-Type": "text/html"})
+        )
+
+
+@respx.mock
+async def test_rest_redirect_refreshes_credentials_once_on_json_raw_and_stream_calls() -> None:
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] % 2 == 1:
+            return httpx.Response(302, headers={"Location": "/taiyi/composer/login"})
+        return httpx.Response(200, json={"ok": True})
+
+    respx.get("https://api.test/thing").mock(side_effect=handler)
+    refreshed = {"n": 0}
+
+    async def refresh() -> None:
+        refreshed["n"] += 1
+
+    client = RestClient("https://api.test", api_key="key", on_unauthorized=refresh)
+    try:
+        assert await client.get("/thing") == {"ok": True}
+        assert await client.get_bytes("/thing") == b'{"ok":true}'
+        async with client.stream("GET", "/thing") as response:
+            assert response.status_code == 200
+        assert refreshed["n"] == 3 and calls["n"] == 6
+    finally:
+        await client.aclose()
+
+
+@respx.mock
+async def test_rest_redirect_without_refresh_is_a_sanitized_401() -> None:
+    route = respx.get("https://api.test/thing").mock(
+        return_value=httpx.Response(302, headers={"Location": "/taiyi/composer/login?token-secret"})
+    )
+    client = RestClient("https://api.test", api_key="key")
+    try:
+        with pytest.raises(ApiError) as excinfo:
+            await client.get_bytes("/thing")
+        assert excinfo.value.status_code == 401
+        assert excinfo.value.detail == {"detail": LOGIN_PAGE_DETAIL}
+        assert "token-secret" not in str(excinfo.value)
+        assert route.call_count == 1
+    finally:
+        await client.aclose()
+
+
+@respx.mock
+async def test_rest_login_page_refreshes_credentials_once_and_retries() -> None:
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(
+                200, text=LOGIN_PAGE, headers={"Content-Type": "text/html;charset=UTF-8"}
+            )
+        return httpx.Response(200, json={"ok": True})
+
+    route = respx.post("https://api.test/api/v1/thing").mock(side_effect=handler)
+    refreshed = {"n": 0}
+
+    async def refresh() -> None:
+        refreshed["n"] += 1
+
+    client = RestClient("https://api.test", api_key="key", on_unauthorized=refresh)
+    try:
+        assert await client.post("/api/v1/thing", {"a": 1}) == {"ok": True}
+        assert refreshed["n"] == 1 and calls["n"] == 2 and route.calls[0].request.content
+    finally:
+        await client.aclose()
+
+
+@respx.mock
+async def test_rest_login_page_without_refresh_is_a_sanitized_401() -> None:
+    route = respx.get("https://api.test/api/v1/thing").mock(
+        return_value=httpx.Response(200, text=LOGIN_PAGE, headers={"Content-Type": "text/html"})
+    )
+    client = RestClient("https://api.test", api_key="key")
+    try:
+        with pytest.raises(ApiError) as excinfo:
+            await client.get("/api/v1/thing")
+        assert excinfo.value.status_code == 401
+        assert excinfo.value.detail == {"detail": LOGIN_PAGE_DETAIL}
+        assert excinfo.value.path == "/api/v1/thing"
+        # The page content and the bearer token never leak into the error.
+        assert "token-secret" not in str(excinfo.value) and "key" not in str(excinfo.value)
+        assert route.call_count == 1
+    finally:
+        await client.aclose()
+
+
+@respx.mock
+async def test_rest_login_page_persisting_after_refresh_is_a_401() -> None:
+    route = respx.get("https://api.test/api/v1/thing").mock(
+        return_value=httpx.Response(200, text=LOGIN_PAGE, headers={"Content-Type": "text/html"})
+    )
+    refreshed = {"n": 0}
+
+    async def refresh() -> None:
+        refreshed["n"] += 1
+
+    client = RestClient("https://api.test", api_key="key", on_unauthorized=refresh)
+    try:
+        with pytest.raises(ApiError) as excinfo:
+            await client.get("/api/v1/thing")
+        assert excinfo.value.status_code == 401
+        assert refreshed["n"] == 1 and route.call_count == 2
+    finally:
+        await client.aclose()
+
+
+@respx.mock
+async def test_rest_anonymous_probe_login_page_is_401_without_refresh() -> None:
+    route = respx.get("https://api.test/api/v1/public").mock(
+        return_value=httpx.Response(200, text=LOGIN_PAGE, headers={"Content-Type": "text/html"})
+    )
+    refreshed = {"n": 0}
+
+    async def refresh() -> None:
+        refreshed["n"] += 1
+
+    client = RestClient("https://api.test", api_key="key", on_unauthorized=refresh)
+    try:
+        with pytest.raises(ApiError) as excinfo:
+            await client.get_anonymous("/api/v1/public")
+        assert excinfo.value.status_code == 401
+        assert refreshed["n"] == 0 and route.call_count == 1
+        assert "Authorization" not in route.calls[0].request.headers
+    finally:
+        await client.aclose()
+
+
+@respx.mock
+async def test_rest_html_error_status_and_raw_downloads_are_unchanged() -> None:
+    respx.get("https://api.test/maintenance").mock(
+        return_value=httpx.Response(503, text=LOGIN_PAGE, headers={"Content-Type": "text/html"})
+    )
+    respx.get("https://api.test/report.html").mock(
+        return_value=httpx.Response(200, text=LOGIN_PAGE, headers={"Content-Type": "text/html"})
+    )
+    client = RestClient("https://api.test", api_key="key")
+    try:
+        with pytest.raises(ApiError) as excinfo:
+            await client.get("/maintenance")
+        assert excinfo.value.status_code == 503
+        assert await client.get_bytes("/report.html") == LOGIN_PAGE.encode()
+        async with client.stream("GET", "/report.html") as response:
+            assert response.status_code == 200
     finally:
         await client.aclose()
 

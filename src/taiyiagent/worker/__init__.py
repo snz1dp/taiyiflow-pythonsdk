@@ -1,3 +1,4 @@
+from ..transport import NoticeCreate, NotificationPolicy, PrincipalClient, TodoCreate
 from .approvals import ApprovalAudit, WorkerApprovalHook
 from .auth import WorkerAuth
 from .config import (
@@ -34,6 +35,8 @@ from .subtasks import (
 from .tasks import (
     CancelledStatusSender,
     PlatformTaskReporter,
+    ScheduleStatusReport,
+    ScheduleStatusSender,
     TaskCancelledError,
     TaskDetachedError,
     TaskExecutionState,
@@ -53,8 +56,13 @@ __all__ = [
     "CancelledStatusSender",
     "DigitalWorker",
     "EncryptedFileCredentialStore",
+    "NoticeCreate",
+    "NotificationPolicy",
+    "PrincipalClient",
     "PersistentCredentials",
     "PlatformTaskReporter",
+    "ScheduleStatusReport",
+    "ScheduleStatusSender",
     "SubtaskCapabilitySnapshot",
     "SubtaskMcpResolver",
     "SubtaskOrchestrator",
@@ -65,6 +73,7 @@ __all__ = [
     "TaskTimeoutError",
     "TaskExecutor",
     "TaskReporter",
+    "TodoCreate",
     "WorkerApprovalConfig",
     "WorkerApprovalHook",
     "WorkerAuth",

@@ -158,6 +158,13 @@ class BackgroundProcessRegistry:
         entry = self._processes.get(handle)
         return entry if entry and entry.session_id == session_id else None
 
+    def stop_session(self, session_id: str) -> int:
+        """Stop every still-running process of one session; the caller owns the wait."""
+        entries = self.list(session_id)
+        for entry in entries:
+            entry.stop()
+        return len(entries)
+
     def cleanup_finished(self, session_id: str | None = None) -> int:
         removable = [
             handle

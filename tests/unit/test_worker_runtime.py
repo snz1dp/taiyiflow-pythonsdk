@@ -96,12 +96,17 @@ class FakeCollaboration:
         self.is_connected = False
         self.dispatch_handler: object = None
         self.cancel_handler: object = None
+        self.schedule_cancel_handler: object = None
         self.snapshot_handler: object = None
         self.ready_handler: object = None
         self.kicked_handler: object = None
         self.resume_handler: object = None
         self.lost_handler: object = None
         self.refused_handler: object = None
+        self.notification_handler: object = None
+        self.fetched_notifications: list[int] = []
+        self.principal_id: str | None = None
+        self.last_connection_error: str | None = None
         self.closed = False
 
     def on_task_dispatch(self, handler: object) -> FakeCollaboration:
@@ -110,6 +115,10 @@ class FakeCollaboration:
 
     def on_task_cancel(self, handler: object) -> FakeCollaboration:
         self.cancel_handler = handler
+        return self
+
+    def on_schedule_cancel(self, handler: object) -> FakeCollaboration:
+        self.schedule_cancel_handler = handler
         return self
 
     def on_task_snapshot(self, handler: object) -> FakeCollaboration:
@@ -135,6 +144,14 @@ class FakeCollaboration:
     def on_resume_requested(self, handler: object) -> FakeCollaboration:
         self.resume_handler = handler
         return self
+
+    def on_notification(self, handler: object) -> FakeCollaboration:
+        self.notification_handler = handler
+        return self
+
+    async def fetch_recent_notifications(self, limit: int, cursor: str | None = None) -> bool:
+        self.fetched_notifications.append(limit)
+        return True
 
     async def start(self) -> None:
         self.is_connected = True

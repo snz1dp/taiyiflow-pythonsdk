@@ -118,7 +118,9 @@ class RecoverySession:
     def __init__(self, resume_events: list[StreamEvent], *, resume_disconnect: bool = False):
         self.session_id = "session-1"
         self.state = SessionState.IDLE
-        self.run_context = SimpleNamespace(run_id="run-record-1", waiting_call_ids=[])
+        self.run_context = SimpleNamespace(
+            run_id="run-record-1", waiting_call_ids=[], uncertain_call_ids=[]
+        )
         self.resume_calls: list[ResumableCheckpoint] = []
         self.interrupt_calls = 0
         self.cancel_calls = 0

@@ -27,11 +27,15 @@ sequenceDiagram
 ```
 
 - 自定义 task handler 优先；默认任务路由到 Flow 会话，同 flow + session 串行。
+- 派单 payload 缺 `flow_id` 时的回填（Phase 24.7，对齐 Java `AgentSessionTaskHandler.defaultFlowId`）由 `request.default-flow-id` 决定，三种取值：留空时缺 `flow_id` 的派单快速失败，不发起任何执行；显式 flow 时以它回填；配置哨兵 `SERVER_DEFAULT` 时解析平台 `/config` 的 `default_flow_id`。回填的 flow 同时作为 todo 的跨 flow 绑定 flow。payload 自带 `flow_id` 时永远以 payload 为准，不会被改写。`SERVER_DEFAULT` 按需解析（与 Java 在启动时解析不同）；解析失败时缺 `flow_id` 的派单失败、不猜测，自带 `flow_id` 的 todo 照常执行。
+- 执行中断连（Phase 24.3，对齐 Java `fd540d3`）：默认任务路由的会话在执行中进入断连后，任务保持 RUNNING 等待重连恢复续跑，不再立即回报 failed。等待上限 300 秒（每 0.2 秒轮询一次会话状态；Java 不设上限），超时、任务被取消或本地脱离时才按失败/取消收尾。
+- todo 派发（Phase 25.3，对齐 Java `AgentSessionTaskHandler` PN-C）：`task_kind=todo` 与 remote_task 走同一条 Flow 会话链路。有 `child_session_id` 时以它作为会话、`child_run_id` 作为运行标识；`files` 原样进入 `input_files`（不下载、不做本地校验）；`request_mode` 为空沿用 Agent 默认值，非空必须是 `ask`/`plan`/`agent`。payload 的 `flow_id` 与 Worker 绑定 flow（`request.default-flow-id`）不一致时拒绝执行；未配置或为哨兵 `SERVER_DEFAULT` 且尚未解析出平台默认 flow 时不做该检查。
+- 结果文本剥离 think（Phase 25.8，对齐 Java `stripThinking`）：任务终态的 `text` 去除全部 `<think>…</think>` 块，各可见段去除首尾空白后以空行拼接；未闭合的 `<think>`（执行被中断）之后的内容视为推理全部丢弃。
 - `concurrency` 限制同时执行的操作数，超出并发的已接任务进入有界队列。
 - `execution.stream-idle-timeout`（默认 1200 秒，0 关闭空闲检查）与 `execution.tool-execution-timeout`（可选，仅大于推导值时生效）透传给每个 Flow 会话的流空闲看门狗；工具执行期按 `max(31 分钟, 注册工具最大时长 + 60 秒)` 推导，见 [Agent 与 Session](agent-and-session.md)。
 - 任务必须先成功回报 running 才执行。平台任务状态机为 `dispatched → acknowledged → running → success`（带 `expected_version` 时严格校验流转）：派单受理后协同连接自动发送 WS `task.ack`，平台据此置 `acknowledged`；执行器随后只回报 `running`（`acknowledged → running`），不再 REST 回报 `acknowledged`，也不从 `dispatched` 直跳 `running`（两者均 409）。运行中进度回报只更新 `status_payload`、不带 `status` 字段（平台不允许 `running → running` 流转）；`CollaborationTaskClient` 提供 `acknowledged()`/`progress()` 薄封装，`TaskReporter.acknowledged()` 默认回退 `running` 以兼容自定义 reporter。定时任务无 acknowledged 生命周期，沿用 running 语义。
 - 取消契约：取消先于派单到达时进入有界 pending-cancel 登记（超容量驱逐最旧并告警），派单登记时应用；启动入口、running 回报成功后开流前、success 回报前三处复查取消标记；控制注册时同步重放已登记的取消/暂停，注册失效或终态时使控制失效。重复 cancel_request_id 幂等，版本回退拒绝，终态不再取消。
-- 平台驱动恢复：`agent_loop.resume_requested` 经 per-session 闸门串行处理；执行中回 `already_running`，无匹配检查点或 run 不符回 `ignored_stale`，Worker PAUSED/OFFLINE 回 `ignored_stopped`；`accepted` 仅在首个流事件后回执。恢复流由会话执行持有的后台任务消费，关闭时统一取消。SUSPENDED（工具挂起冻结）会话不视为执行中：平台 `tool_results_ready` 的 resume 通知即唤醒源，走 checkpoint 恢复而非 `already_running`。
+- 平台驱动恢复：`agent_loop.resume_requested` 经 per-session 闸门串行处理；执行中回 `already_running`，无匹配检查点或 run 不符回 `ignored_stale`，Worker PAUSED/OFFLINE 回 `ignored_stopped`；`accepted` 仅在首个流事件后回执。恢复流由会话执行持有的后台任务消费，关闭时统一取消。SUSPENDED（工具挂起冻结）会话不视为执行中：平台 `tool_results_ready` 的 resume 通知即唤醒源，走 checkpoint 恢复而非 `already_running`。恢复通知可能早于被冻结的源流关闭到达：此时本地会话仍显示 CONNECTING/STREAMING/TOOL_CALLING，Worker 不立即回 `already_running`，而是等会话落定（最长 120 秒，每 0.2 秒检查一次）后再重新校验并恢复；运行已直接结束时回 `ignored_stale`；120 秒内未落定则不回执并告警，由平台重投通知。
 - 挂起任务冻结与收养（对齐 Java `bc2baa8` TS-D）：默认任务路由的会话进入 SUSPENDED/PAUSED 时任务保持 RUNNING 等待唤醒，冻结期不回报终态、零平台进度；`WorkerHook.on_task_waiting(task_id, waiting_call_ids)` 本地单次通知（防重，观察者异常隔离）。重启对账对 running 的 agent-session 任务只读探查 `tool-calls/waiting`，命中则被动收养（`AgentSession.attach_waiting`，零重放零回报），探查失败 fail-closed 留待下轮；收养会话被平台 resume 驱动到终态后单次回报（`complete_adopted`，绝不重执行）。冻结任务的 cancel 仍发起远端取消；`interrupt()` 对冻结态为 no-op，保持服务端冻结。
 - stop() 本地脱离（对齐 Java `568225e` TS-7）：`DigitalWorker.aclose()` 先 `detach_all()` 本地脱离在途任务（不回报终态，平台任务保持 RUNNING，由平台恢复机制接管），再有界 drain；冻结任务不自行结束，用户取消仍走 task.cancel 通道。`TaskControl.detach()` 默认回退 cancel，自定义 handler 可覆写。
 - 连接 ready 后先补传 Outbox 与死信对账，再执行单飞并行恢复轮（每会话独立任务，单会话失败计入 pending 不中断整轮，MANUAL 策略下同样生效），最后上线接任务。恢复受 checkpoint 租约保护，见 [执行控制与恢复](execution-control.md)。
@@ -79,6 +83,8 @@ auth:
 identity:
   worker-id: worker-1
   display-name: Python Worker
+  # 可省略：协同握手 device-name，留空取主机名（截断到 64 字符）
+  # device-name: backend-worker-1
   role: collaboration_worker
   abilities: [files, search]
 execution:
@@ -110,6 +116,7 @@ request:
   # relation-sessions: [session-a]
   # instruction-directories: [./project]
   # client-type: device
+  # default-flow-id: my-default-flow  # 或 SERVER_DEFAULT，取平台 /config 的默认 flow；留空则拒绝缺 flow_id 的派单
 tools:
   builtin-tools: false
   allowed-shell-commands: []
@@ -162,7 +169,7 @@ outbox:
 | `identity-validator` | `validate(identity, role, abilities)` | 使用方身份治理，必须提供 |
 | `worker-registrar` | `register(request)` | 未固定 worker-id 时登记身份 |
 | `task-handler` | `execute(task, progress)` | 自定义任务处理，优先于默认 Flow 路由 |
-| `task-reporter` | running/success/failure/cancelled | 自定义平台回报适配 |
+| `task-reporter` | running/success/failure/cancelled/timeout | 自定义平台回报适配；`timeout(task, error, duration_ms=0)` |
 | `approval-handler` | `on_permission(session_id, tool_call)` | 平台或本地审批裁决 |
 | `approval-audit` | `record(session_id, tool_call, decision)` | 本地审批的平台审计 |
 | `subtask-mcp-resolver` | `resolve(flow_id, server_names)` | 受控子任务 MCP 解析 |
@@ -183,7 +190,8 @@ Worker 将审批接入 Agent 的策略级 `permission_hook`，因此不会在平
 - `image-generation` 取 `auto`/`on`/`off`；`on`、`off` 必须加引号（`"on"`），否则 YAML 会解析为布尔值导致配置报错。
 - `relation-sessions` 空白条目或去重后超过 5 个在加载配置时直接报错。
 - `instruction-directories` 默认关闭；启用后从显式目录加载项目指令文件，规则与构造层一致。
-- `client-type` 留空时使用 Agent 默认值 `device`；协同 WS 的 `client-type=text` 有意不变。
+- `client-type` 留空时使用 Agent 默认值 `device`；它只影响对话请求，协同 WS 握手的 `client-type` 见[协同主体与待办](#协同主体与待办)。
+- `default-flow-id` 只在派单 payload 缺 `flow_id` 时使用，不进入对话请求默认值：留空时这类派单直接失败；填 flow 时用它回填；填 `SERVER_DEFAULT` 时解析平台 `/config` 的 `default_flow_id`。
 
 ## 工具、技能与浏览器
 
@@ -198,6 +206,8 @@ Worker 的内置工具、媒体、SKILL 和浏览器默认全部关闭：
 - 浏览器使用 `tools.browser.mode: HEADLESS` 或 `REMOTE_CDP`。
 - 远程浏览器通过 `remote-endpoint-secret` 和可选 `remote-authorization-secret` 指定环境变量名称。
 - 浏览器网络策略使用 `allowed-hosts` 与 `allowed-cidrs`。
+- 浏览器登录页探测默认开启，`tools.browser.login-gate-detection`、`login-path-patterns`、`sso-login-url` 可调，规则见[登录页探测](browser.md#登录页探测)。
+- `tools.request-user-action.enabled=true` 注册 `request_user_action`（默认关闭，任何角色均可启用）。执行时仍以平台 `feature_flags.support_suspend` 为准，平台不支持时返回降级提示。参数与行为见[插件](plugins.md#request_user_action)。
 - 浏览器权限模式使用 `tools.browser.permission-mode`（`ask`/`follow_a_plan`/`skip_all_permission_checks`），缺省 `ask`。
 
 ## API Key、JWT 与 persistentToken
@@ -218,7 +228,71 @@ auth:
 - 初始令牌仍由环境变量提供；已有有效加密凭证时可为空。
 - URL query 的 `__TOKEN__`、Authorization、credential headers 与敏感 env 必须脱敏。
 
+persistentToken 使用 `auth-base-url`（未配置时沿用 `base-url`）作为换牌基址：首次换牌与之后的 401 刷新都请求该基址下的 `/xeai/sso/salt` 与 `/xeai/sso`。网关的 SSO 路由与业务通道不在同一根路径时必须配置。
+
 persistentToken 使用 `/xeai/sso` 外部身份服务，该服务不在 `taiyiflow-dev` 后端仓库内，必须单独验收。
+
+## 协同主体与待办
+
+### 握手类型与接入凭证
+
+协同 WS 握手的 `client-type` 按 Worker 的认证形态推导（对齐 Java `DigitalWorkerMain`）：
+
+| 认证形态 | 缺省 `client-type` |
+| --- | --- |
+| API Key 或 JWT | `agentbot` |
+| persistentToken（人账号） | `text` |
+| 叠加 `tyac-` 接入凭证 | `assistant` |
+
+顶层 `collaboration-client-type` 可显式指定 `text`/`agentbot`/`assistant`。persistentToken 是人账号，自报 `assistant` 或 `agentbot` 会在认证和连接之前报 `ConfigurationError`。
+
+```yaml
+auth-base-url: https://gateway.example.com        # 换牌基址，可省略
+collaboration-client-type: agentbot               # 可省略，按认证形态推导
+auth:
+  type: api_key
+  token-secret: TAIYIFLOW_API_KEY
+  # 只存环境变量名；值必须以 tyac- 开头（大小写不敏感）
+  principal-credential-secret: TAIYIFLOW_PRINCIPAL_CREDENTIAL
+identity:
+  worker-id: worker-1
+  # 可省略：会话归属主体
+  principal-id: assistant-principal-1
+```
+
+- **行为变更（2026-12-11）**：API Key/JWT 形态的 Worker 此前握手固定自报 `text`，现在缺省为 `agentbot`。需要保持 `text` 时显式配置 `collaboration-client-type: text`。
+- 接入凭证只经 `X-Taiyi-Principal-Credential` 头发送，叠加在账号凭证之上；值不进入 URL、日志与异常文本。配置的 secret 环境变量缺失或为空时加载配置报错。
+- `tyac-` 凭证不在后端 REST 白名单内：带接入凭证的 Worker 调用待办、知会、通知策略接口会在本地被拒绝（`ConfigurationError`），不发起 HTTP。这些调用请使用账号凭证的 Worker。
+- 被踢出且原因包含「凭证」、同时带有接入凭证时，错误以 `on_error("credential", ...)` 通知；接入凭证是静态配置，需要更换 secret 后重启，SDK 不会自动重连重试。
+
+### 会话归属主体
+
+`ChatRequest` 新增可空的 `principal_id` 与 `actor_principal_id`，未设置时不序列化。Worker 在每次发起对话时填充 `principal_id`：显式 `identity.principal-id` 优先；否则带接入凭证或使用 API Key/JWT 的 Worker 取协同连接 `connection.ready` 回包的 `principal_id`；persistentToken 人账号不注入。因为就绪回包可能晚于 Agent 创建，该值在每次请求时读取。
+
+`actor_principal_id` 只在 todo 的来源主体为 `agent` 类型、且不是本 Worker 时可能设置，并且需要两步只读确认：任务记录的 `owner_user_id` 非空且 `source_principal_*` 与派单一致；同账号任务列表中存在 `principal_id` 等于来源主体的任务。任一步不满足或平台不可达都不转发，todo 照常执行。
+
+### 设备名
+
+`identity.device-name` 进入协同握手 query 的 `device-name`。留空时取主机名并截断到 64 字符，取不到主机名或主机名为空白时为 `python-worker`；YAML 中的空白值按留空处理。通过 `DigitalWorker(device_name=...)` 传入空白值会在构造时报 `ConfigurationError`。
+
+### 通知回调与结果对账
+
+- `WorkerHook.on_notification(delivery)` 接收每一条入站通知投递；回调异常被隔离，并作为 `on_error("notification", ...)` 通知其他 hook。
+- 协同连接就绪后请求最近 50 条通知（`fetch_recent_notifications(50)`），离线期间错过的投递由此补回；失败只记日志。
+- 收到 `intent=task_result` 的通知后做只读对账：本地有该任务的执行记录时查询平台任务记录，平台终态与本地终态不一致只告警并回调 `on_error("task-result-reconcile", ...)`，不取消、不重放、不改写本地状态。同一 `任务:状态` 只对账一次（有界 1000 条）；查询失败的任务冷却 60 秒；本 Worker 没有执行记录的任务不查询平台。对账查询在后台任务中执行，不占用协同连接的读循环。
+
+### 派发待办与发送知会
+
+```python
+task = await worker.dispatch_todo(TodoCreate("principal-b", "整理日报", flow_id="flow-1"))
+await worker.send_notice(NoticeCreate("principal-b", "日报已生成", intent="task_result"))
+policy = await worker.notification_policy("principal-b")
+await worker.update_notification_policy("principal-b", NotificationPolicy(("desktop_ws",)))
+```
+
+- 端点为 `POST /api/v1/agents/client/principals/todos`、`POST .../notices`、`GET|PUT .../{principal_id}/notification-policy`。未设置的可选参数不发送，由后端取默认值。
+- `dispatch_todo` 返回的待办 id 进入有界内存注册表（1000 条，重启后丢失）；之后该待办的 `task_result` 通知只更新 `worker.dispatched_todo_status(task_id)`，不触发对账查询。
+- 知会没有任务生命周期，不登记任何本地状态。
 
 ## 受控子任务
 

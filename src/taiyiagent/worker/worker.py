@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import socket
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from enum import StrEnum
@@ -10,10 +11,22 @@ from typing import Literal
 
 from ..agent import TaiyiAgent
 from ..browser import BrowserSettings
-from ..collaboration import CollaborationPlugin, ResumeRequest, TaskCancel, TaskDispatch
+from ..collaboration import (
+    CollaborationPlugin,
+    ResumeRequest,
+    ScheduleCancel,
+    TaskCancel,
+    TaskDispatch,
+)
 from ..collaboration.client import ROLE_PRIMARY_CLI
 from ..defaults import RequestDefaults
-from ..errors import ConfigurationError, LicenseExpiredError, TransportError, redact
+from ..errors import (
+    AuthenticationError,
+    ConfigurationError,
+    LicenseExpiredError,
+    TransportError,
+    redact,
+)
 from ..hooks import PermissionHook, PermissionPolicy, maybe_await
 from ..models import RecoveryPolicy
 from ..security import PermissionGate, PermissionSettings
@@ -38,15 +51,20 @@ from ..tools import (
 )
 from ..transport import (
     ClientDirectoryClient,
+    CollaborationTaskClient,
     ConfigClient,
     FileClient,
     JsonObject,
     JsonValue,
     MemoryClient,
+    NoticeCreate,
+    NotificationPolicy,
     PlatformProbeClient,
+    PrincipalClient,
     QuotaCreditClient,
     RestClient,
     SuspendedToolCallClient,
+    TodoCreate,
     ToolCallRecordClient,
     UploadedFile,
 )
@@ -62,10 +80,12 @@ from .identity import (
     WorkerRegistrationRequest,
     WorkerRole,
 )
+from .reconcile import TaskResultReconciler, TodoDispatchRegistry
 from .session_tasks import AgentSessionTaskHandler
 from .subtasks import SubtaskMcpResolver, SubtaskOrchestrator, SubtaskTask
 from .tasks import (
     PlatformTaskReporter,
+    ScheduleStatusReport,
     TaskExecutionState,
     TaskExecutor,
     TaskReporter,
@@ -106,6 +126,14 @@ class WorkerHook:
         The task stays RUNNING on the platform; final results must arrive via
         the suspended-tool clients to keep the platform audit. No platform
         progress is reported for this notification.
+        """
+
+    async def on_notification(self, delivery: JsonObject) -> None:
+        """Observe every notification.v1 delivery, payload verbatim (PN-A).
+
+        Observation only: the delivery is acknowledged by the connection before
+        this runs, and an exception here never affects other hooks or the
+        task_result reconciliation.
         """
 
     async def on_error(self, stage: str, error: BaseException) -> None:
@@ -239,6 +267,7 @@ class DigitalWorker:
         identity_validator: WorkerIdentityValidator,
         client_id: str | None = None,
         device_id: str | None = None,
+        device_name: str | None = None,
         state_dir: str | Path | None = None,
         outbox_limits: OutboxLimits | None = None,
         concurrency: int = 3,
@@ -263,6 +292,7 @@ class DigitalWorker:
         allowed_shell_commands: tuple[str, ...] = (),
         shell_command_timeout: float = 30.0,
         enable_media_tools: bool = False,
+        enable_request_user_action: bool = False,
         subtask_max_tasks: int = 16,
         subtask_max_parallelism: int = 4,
         subtask_timeout: float = 3600.0,
@@ -271,6 +301,10 @@ class DigitalWorker:
         request_defaults: RequestDefaults | None = None,
         instruction_directories: Sequence[str | Path] = (),
         client_type: Literal["web", "device", "cli", "desktop"] = "device",
+        default_flow_id: str = "",
+        auth_base_url: str = "",
+        collaboration_client_type: str = "",
+        principal_id: str = "",
     ) -> None:
         if identity is None and worker_registrar is None:
             raise ConfigurationError("identity or worker_registrar is required")
@@ -288,6 +322,7 @@ class DigitalWorker:
         self.allowed_shell_commands = tuple(allowed_shell_commands)
         self.shell_command_timeout = shell_command_timeout
         self.enable_media_tools = enable_media_tools
+        self.enable_request_user_action = enable_request_user_action
         self.subtask_max_tasks = subtask_max_tasks
         self.subtask_max_parallelism = subtask_max_parallelism
         self.subtask_timeout = subtask_timeout
@@ -320,6 +355,9 @@ class DigitalWorker:
         self.approval_channel = approval_channel
         self.client_id = client_id
         self.device_id = device_id
+        if device_name is not None and not device_name.strip():
+            raise ConfigurationError("device_name must not be blank when provided")
+        self.device_name = device_name
         self.instance_id: str | None = None
         self.connect_timeout = connect_timeout
         self.drain_timeout = drain_timeout
@@ -332,7 +370,16 @@ class DigitalWorker:
             raise ConfigurationError("tool_execution_timeout must be positive")
         self._worker_registrar = worker_registrar
         self._identity_validator = identity_validator
-        self._credential_headers = dict(credential_headers or {})
+        self._auth_base_url = auth_base_url.strip()
+        self._collaboration_client_type = collaboration_client_type.strip()
+        self._configured_principal_id = principal_id.strip()
+        # PN-B: the tyac- principal credential rides its own header next to the
+        # gateway credential on every worker-owned REST, chat and collaboration
+        # WS handshake; an explicit caller header with the same name wins.
+        self._credential_headers = {
+            **auth.principal_credential_headers(),
+            **dict(credential_headers or {}),
+        }
         self._approval_hook = WorkerApprovalHook(
             self.permission_gate,
             approval_channel,
@@ -347,11 +394,12 @@ class DigitalWorker:
             self.base_url,
             access_token=self._access_token,
             timeout=request_timeout,
-            credential_headers=credential_headers,
+            credential_headers=self._credential_headers,
             on_unauthorized=(
                 self._refresh_after_unauthorized if self.auth.supports_refresh else None
             ),
         )
+        self.principals = PrincipalClient(self._rest)
         self.memories = MemoryClient(self._rest)
         self.files = FileClient(self._rest)
         self.client_directory = ClientDirectoryClient(self._rest)
@@ -361,6 +409,7 @@ class DigitalWorker:
             self.base_url,
             auth,
             timeout=request_timeout,
+            credential_headers=auth.principal_credential_headers(),
         )
         if isinstance(self._reporter, PlatformTaskReporter):
             # D-AI4-CANCEL (Java 0a75f3a): cancelled terminal confirmation goes
@@ -370,6 +419,10 @@ class DigitalWorker:
             # picked up, and raises before start()/after close so the report
             # enters REPORT_UNKNOWN compensation instead of being dropped.
             self._reporter.set_cancelled_status_sender(self._send_cancelled_status)
+            # S-7 (Java 94f90f6): schedule run reports travel over the same WS
+            # when the collaboration plugin is up; REST schedules.report is
+            # only the fallback for workers that never start the plugin.
+            self._reporter.set_schedule_status_sender(self._send_schedule_status)
         self._session_handler = AgentSessionTaskHandler(
             self._new_agent,
             on_control=self._control_changed,
@@ -377,10 +430,23 @@ class DigitalWorker:
             on_task_waiting=self._task_waiting,
             on_adopted_success=self._adopted_success,
             on_adopted_failure=self._adopted_failure,
+            default_flow_id=default_flow_id,
+            bound_flow_id=default_flow_id,
+            session_principal_id=self._session_principal_id,
+            same_owner_probe=self._same_owner_probe,
         )
         self._adopt_tasks: set[asyncio.Task[None]] = set()
         self._custom_handler = task_handler
         self._executor = TaskExecutor(self, self._reporter)
+        # PN-D / PN-A: dispatched todos and read-only task_result reconciliation.
+        self._todo_registry = TodoDispatchRegistry()
+        self._reconciler = TaskResultReconciler(
+            CollaborationTaskClient(self._rest).get,
+            self._executor.state_of_task_id,
+            self._reconcile_mismatch,
+            self._todo_registry,
+        )
+        self._reconcile_tasks: set[asyncio.Task[None]] = set()
         self._collaboration = collaboration
         self._ready: asyncio.Event | None = None
         self._started = False
@@ -398,6 +464,12 @@ class DigitalWorker:
     def is_connected(self) -> bool:
         return self._collaboration is not None and self._collaboration.is_connected
 
+    @property
+    def principal_id(self) -> str | None:
+        """Principal confirmed by the platform in connection.ready; None before."""
+        collaboration = self._collaboration
+        return collaboration.principal_id if collaboration is not None else None
+
     async def execute(
         self,
         task: TaskDispatch,
@@ -405,7 +477,7 @@ class DigitalWorker:
     ) -> JsonValue:
         if self._custom_handler is not None:
             return await self._custom_handler.execute(task, progress)
-        if task.task_kind in {"remote_task", "dialogue_subtask"} or task.task_type == "schedule":
+        if _is_agent_session_task(task):
             return await self._session_handler.execute(task, progress)
         raise ConfigurationError(f"No worker task handler is configured for {task.task_kind}")
 
@@ -414,7 +486,10 @@ class DigitalWorker:
             raise ConfigurationError("Digital worker can only be started once")
         self._started = True
         try:
-            await self.auth.authenticate(self.base_url)
+            # D4: reject a human account self-reporting assistant/agentbot before
+            # any authentication or connection attempt (credential_required).
+            client_type = self._resolve_collaboration_client_type()
+            await self.auth.authenticate(self.base_url, self._auth_base_url or None)
             if self.identity is None:
                 assert self._worker_registrar is not None
                 registration = await maybe_await(
@@ -442,20 +517,34 @@ class DigitalWorker:
                     client_id=self.client_id,
                     device_id=self.device_id or "",
                     instance_id=self.instance_id or "",
+                    device_name=self._resolve_device_name(),
                     credential_headers=self._credential_headers,
                     connect_timeout=self.connect_timeout,
+                    client_type=client_type,
                 )
             self._collaboration.on_task_dispatch(self._dispatch)
             self._collaboration.on_task_snapshot(self._task_snapshot)
             self._collaboration.on_task_cancel(self._cancel)
+            self._collaboration.on_schedule_cancel(self._schedule_cancel)
             self._collaboration.on_resume_requested(self._resume_agent_loop)
             self._collaboration.on_connection_ready(self._connection_ready)
             self._collaboration.on_connection_lost(self._connection_lost)
             self._collaboration.on_connection_error(self._connection_refused)
             self._collaboration.on_kicked(self._kicked)
+            self._collaboration.on_notification(self._on_notification)
             await self._collaboration.start()
-            async with asyncio.timeout(self.connect_timeout):
-                await self._ready.wait()
+            try:
+                async with asyncio.timeout(self.connect_timeout):
+                    await self._ready.wait()
+            except TimeoutError:
+                # OBS-XD-2: name the last connection failure without echoing its message.
+                summary = self._collaboration.last_connection_error
+                if summary is None:
+                    raise TimeoutError(_READY_TIMEOUT_MESSAGE) from None
+                raise TimeoutError(
+                    f"{_READY_TIMEOUT_MESSAGE} (last connection error: {summary}; "
+                    "check worker credentials)"
+                ) from None
             await self._notify("on_ready", self)
         except Exception as exc:
             await self._notify_error("start", exc)
@@ -520,6 +609,10 @@ class DigitalWorker:
                 pending.cancel()
             if adopt_tasks:
                 await asyncio.gather(*adopt_tasks, return_exceptions=True)
+            for pending in list(self._reconcile_tasks):
+                pending.cancel()
+            if self._reconcile_tasks:
+                await asyncio.gather(*self._reconcile_tasks, return_exceptions=True)
             await self._runtime.aclose()
             await self._session_handler.aclose()
             closer = getattr(self._reporter, "aclose", None)
@@ -538,6 +631,53 @@ class DigitalWorker:
 
     def task_state(self, task: TaskDispatch) -> TaskExecutionState | None:
         return self._executor.state_of(task)
+
+    async def dispatch_todo(self, request: TodoCreate) -> JsonValue:
+        """Dispatch a todo to another principal (PN-D); the platform executes it.
+
+        The returned task id enters a bounded in-memory registry so a later
+        task_result notification updates :meth:`dispatched_todo_status`. Error
+        semantics are the backend's (409 idempotency conflict, 403 admission
+        denied, 400 invalid or offline target).
+        """
+        self._require_account_credential_for_principals()
+        task = await self.principals.create_todo(request)
+        task_id = task.get("id") if isinstance(task, dict) else None
+        if isinstance(task_id, str):
+            self._todo_registry.register(task_id)
+        return task
+
+    def dispatched_todo_status(self, task_id: str) -> str | None:
+        """Last observed platform terminal status of a todo dispatched here."""
+        return self._todo_registry.status(task_id)
+
+    async def send_notice(self, request: NoticeCreate) -> JsonValue:
+        """Send a notice to another principal (PN-D2).
+
+        A notice has no task lifecycle: nothing is registered locally. The
+        sender is fixed by the platform from the credential account.
+        """
+        self._require_account_credential_for_principals()
+        return await self.principals.create_notice(request)
+
+    async def notification_policy(self, principal_id: str) -> JsonValue:
+        self._require_account_credential_for_principals()
+        return await self.principals.get_notification_policy(principal_id)
+
+    async def update_notification_policy(
+        self, principal_id: str, policy: NotificationPolicy
+    ) -> JsonValue:
+        self._require_account_credential_for_principals()
+        return await self.principals.update_notification_policy(principal_id, policy)
+
+    def _require_account_credential_for_principals(self) -> None:
+        if self.auth.principal_credential is not None:
+            raise ConfigurationError(
+                "Principal-credential (tyac-) auth cannot call /agents/client/principals/*: "
+                "the path is outside the backend principal-credential REST whitelist. "
+                "Use an account credential (api_key/jwt/persistent_token) for todo dispatch, "
+                "notice sending and notification-policy."
+            )
 
     async def upload_artifact(
         self,
@@ -599,6 +739,9 @@ class DigitalWorker:
     async def _cancel(self, cancel: TaskCancel) -> None:
         await self._executor.cancel(cancel)
 
+    async def _schedule_cancel(self, cancel: ScheduleCancel) -> None:
+        await self._executor.schedule_cancel(cancel)
+
     async def _send_cancelled_status(
         self, task_id: str, cancel_request_id: str, expected_version: int | None
     ) -> None:
@@ -610,6 +753,34 @@ class DigitalWorker:
         if cancel_request_id:
             payload["cancel_request_id"] = cancel_request_id
         await plugin.send_task_status(task_id, "cancelled", expected_version, payload)
+
+    async def _send_schedule_status(self, report: ScheduleStatusReport) -> None:
+        """Default ScheduleStatusSender: schedule run reports over the WS (S-7)."""
+        plugin = self._collaboration
+        if plugin is None:
+            raise TransportError("Collaboration plugin not started; schedule report pending")
+        if report.status == "success":
+            sent = await plugin.send_schedule_result(
+                report.schedule_id, report.run_record_id, report.result
+            )
+        elif report.status == "failed":
+            sent = await plugin.send_schedule_error(
+                report.schedule_id, report.run_record_id, report.error or "Task execution failed"
+            )
+        else:
+            if report.status not in {"running", "timeout", "cancelled"}:
+                raise ConfigurationError(f"Unsupported schedule report status {report.status}")
+            sent = await plugin.send_schedule_status(
+                report.schedule_id,
+                report.run_record_id,
+                report.status,
+                duration_ms=report.duration_ms,
+                cancel_request_id=report.cancel_request_id,
+            )
+        if not sent:
+            raise TransportError(
+                f"Collaboration WS unavailable; schedule report {report.status} pending"
+            )
 
     async def _resume_agent_loop(self, request: ResumeRequest) -> None:
         collaboration = self._collaboration
@@ -672,6 +843,10 @@ class DigitalWorker:
         else:
             self._executor.unregister_control(task, control)  # type: ignore[arg-type]
 
+    def _resolve_device_name(self) -> str:
+        """N-3: identity.device-name, else the hostname cut to 64 characters."""
+        return self.device_name or default_device_name()
+
     async def _connection_ready(self, payload: JsonObject) -> None:
         try:
             if self._outbox is not None:
@@ -715,6 +890,17 @@ class DigitalWorker:
         await self._emit_event(WorkerEventKind.CONNECTION, "connected")
         if self._ready is not None:
             self._ready.set()
+        # PN-A: restart re-delivery — deliveries missed while offline reach
+        # on_notification and the task_result reconciliation. The connection
+        # dedups by delivery_id; a failure only warns (best effort).
+        collaboration = self._collaboration
+        if collaboration is not None:
+            try:
+                await collaboration.fetch_recent_notifications(50)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("Failed to request recent notifications after ready: %s", redact(exc))
 
     async def _connection_lost(self) -> None:
         await self._emit_event(WorkerEventKind.CONNECTION, "disconnected")
@@ -728,7 +914,118 @@ class DigitalWorker:
 
     async def _kicked(self, reason: str) -> None:
         await self._emit_event(WorkerEventKind.CONNECTION, "kicked", {"reason": redact(reason)})
+        if self.auth.principal_credential is not None and "凭证" in reason:
+            # A tyac- credential is static: a credential-invalidating kick needs
+            # an operator to replace the secret and restart (no reconnect storm).
+            await self._notify_error(
+                "credential",
+                AuthenticationError(
+                    "Principal credential is no longer valid; replace the credential "
+                    "secret and restart the worker"
+                ),
+            )
         await self._runtime.aclose()
+
+    async def _on_notification(self, delivery: JsonObject) -> None:
+        for hook in self._hooks:
+            try:
+                await hook.on_notification(delivery)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("WorkerHook.on_notification failed", exc_info=True)
+                await self._notify_error("notification", exc, exclude=hook)
+        if delivery.get("intent") != "task_result":
+            return
+        # The lookup is a REST call: keep it off the collaboration read loop,
+        # owned by this worker and cancelled on close.
+        pending = asyncio.create_task(self._reconciler.on_delivery(delivery))
+        self._reconcile_tasks.add(pending)
+        pending.add_done_callback(self._reconcile_tasks.discard)
+
+    async def _reconcile_mismatch(
+        self, task_id: str, platform_status: str, local_state: TaskExecutionState
+    ) -> None:
+        await self._notify_error(
+            "task-result-reconcile",
+            RuntimeError(
+                f"Platform terminal status {platform_status} differs from local "
+                f"{local_state.value} for task {task_id} (read-only, no action)"
+            ),
+        )
+
+    def _resolve_collaboration_client_type(self) -> str:
+        """Collaboration handshake client-type by auth form (PN-B, D4)."""
+        has_principal_credential = self.auth.principal_credential is not None
+        human_account = self.auth.human_account and not has_principal_credential
+        if has_principal_credential:
+            default_type = "assistant"
+        elif human_account:
+            default_type = "text"
+        else:
+            default_type = "agentbot"
+        configured = self._collaboration_client_type
+        if not configured:
+            return default_type
+        if human_account and configured in {"assistant", "agentbot"}:
+            raise ConfigurationError(
+                "persistent_token auth is a human account and cannot self-report "
+                f"{configured}; use a tyac- principal credential for "
+                "assistant/agentbot principals"
+            )
+        return configured
+
+    def _session_principal_id(self) -> str | None:
+        """Session-ownership principal, read per request (ready is async).
+
+        An explicit identity.principal_id wins; the persistentToken human form
+        keeps the platform's human-default-principal semantics (no injection).
+        """
+        if self._configured_principal_id:
+            return self._configured_principal_id
+        if self.auth.principal_credential is None and self.auth.human_account:
+            return None
+        return self.principal_id
+
+    async def _same_owner_probe(self, task: TaskDispatch) -> bool | None:
+        """Read-only proof that a todo's source principal belongs to this account.
+
+        Anchored on this task's record (owner_user_id is the worker account by
+        backend admission) and on an executor assignment the platform makes.
+        Any failure or missing proof answers None: no forwarding, no blocking.
+        """
+        actor = task.source_principal_id.strip()
+        try:
+            client = CollaborationTaskClient(self._rest)
+            record = await client.get(task.task_id)
+            if not isinstance(record, Mapping):
+                return None
+            owner = record.get("owner_user_id")
+            if (
+                not isinstance(owner, str)
+                or not owner.strip()
+                or record.get("source_principal_id") != actor
+                or record.get("source_principal_type") != "agent"
+            ):
+                return None
+            tasks = await client.list(filters={"limit": 100})
+            items = tasks.get("data") if isinstance(tasks, Mapping) else None
+            for other in items if isinstance(items, list) else []:
+                if (
+                    isinstance(other, Mapping)
+                    and other.get("principal_id") == actor
+                    and other.get("owner_user_id") == owner
+                ):
+                    return True
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.debug(
+                "Same-owner probe failed for task %s; actor_principal_id not forwarded",
+                task.task_id,
+                exc_info=True,
+            )
+        return None
 
     async def _load_subtask_quota(self) -> None:
         try:
@@ -777,10 +1074,12 @@ class DigitalWorker:
             allowed_shell_commands=self.allowed_shell_commands,
             shell_command_timeout=self.shell_command_timeout,
             enable_media_tools=self.enable_media_tools,
+            enable_request_user_action=self.enable_request_user_action,
             browser_settings=self.browser_settings,
             request_defaults=self.request_defaults,
             instruction_directories=self.instruction_directories,
             client_type=self.client_type,
+            principal_id_supplier=self._session_principal_id,
         )
         if self.skills_config is not None and self.skills_config.enabled:
             config = self.skills_config
@@ -867,8 +1166,12 @@ class DigitalWorker:
                 if method != "on_error":
                     await self._notify_error("hook", exc)
 
-    async def _notify_error(self, stage: str, error: BaseException) -> None:
+    async def _notify_error(
+        self, stage: str, error: BaseException, *, exclude: WorkerHook | None = None
+    ) -> None:
         for hook in self._hooks:
+            if hook is exclude:
+                continue
             try:
                 await hook.on_error(stage, error)
             except Exception:
@@ -900,7 +1203,25 @@ async def _ignore_progress(progress: JsonValue) -> None:
 
 def _is_agent_session_task(task: TaskDispatch) -> bool:
     """Default routing predicate (Java DigitalWorker.isAgentSessionTask parity)."""
-    return task.task_kind in {"remote_task", "dialogue_subtask"} or task.task_type == "schedule"
+    return (
+        task.task_kind in {"remote_task", "dialogue_subtask", "todo"}
+        or task.task_type == "schedule"
+    )
+
+
+_READY_TIMEOUT_MESSAGE = "Collaboration connection was not ready before timeout"
+_DEFAULT_DEVICE_NAME = "python-worker"
+_MAX_DEVICE_NAME_CHARS = 64
+
+
+def default_device_name() -> str:
+    try:
+        host = socket.gethostname()
+    except OSError:
+        return _DEFAULT_DEVICE_NAME
+    if not host.strip():
+        return _DEFAULT_DEVICE_NAME
+    return host[:_MAX_DEVICE_NAME_CHARS]
 
 
 def _load_or_create_instance_id(workspace: Path) -> str:

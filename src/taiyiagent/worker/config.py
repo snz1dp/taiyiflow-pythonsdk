@@ -44,6 +44,9 @@ class WorkerAuthConfig:
     device_id: str = ""
     credential_file: Path | None = None
     key_file: Path | None = None
+    # Name of the environment variable holding the optional tyac- principal
+    # credential; never the credential itself.
+    principal_credential_secret: str = ""
 
 
 @dataclass(frozen=True)
@@ -52,6 +55,11 @@ class WorkerIdentityConfig:
     display_name: str = ""
     role: WorkerRole = WorkerRole.COLLABORATION_WORKER
     abilities: tuple[str, ...] = ()
+    # Explicit session-ownership principal; empty follows the auth form
+    # (tyac-/service account: connection.ready principal_id; persistent token: none).
+    principal_id: str = ""
+    # Handshake device-name; empty uses the hostname cut to 64 characters.
+    device_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -128,6 +136,9 @@ class WorkerRequestConfig:
     cross_session_memory_enabled: bool | None = None
     instruction_directories: tuple[Path, ...] = ()
     client_type: str = ""
+    # Fallback for dispatches whose payload carries no flow_id; empty keeps the
+    # fail-fast behavior unless the platform advertises a default flow.
+    default_flow_id: str = ""
 
     def __post_init__(self) -> None:
         if self.request_type and self.request_type not in {"ask", "agent", "plan"}:
@@ -270,6 +281,9 @@ class WorkerBrowserConfig:
     remote_endpoint_secret: str = ""
     remote_authorization_secret: str = ""
     permission_mode: str = ""
+    login_gate_detection: bool = True
+    login_path_patterns: tuple[str, ...] = ()
+    sso_login_url: str | None = None
 
     def create_settings(self, secrets: Mapping[str, str]) -> BrowserSettings:
         endpoint = secrets.get(self.remote_endpoint_secret) if self.remote_endpoint_secret else None
@@ -295,6 +309,9 @@ class WorkerBrowserConfig:
             allowed_cidrs=self.allowed_cidrs,
             remote_endpoint=endpoint,
             remote_headers=headers,
+            login_gate_detection=self.login_gate_detection,
+            login_path_patterns=self.login_path_patterns,
+            sso_login_url=self.sso_login_url,
         )
 
 
@@ -319,6 +336,13 @@ class WorkerSubtaskConfig:
 
 
 @dataclass(frozen=True)
+class WorkerRequestUserActionConfig:
+    """request_user_action opt-in; execution is still gated on feature_flags.support_suspend."""
+
+    enabled: bool = False
+
+
+@dataclass(frozen=True)
 class WorkerToolsConfig:
     builtin_tools: bool = False
     allowed_shell_commands: tuple[str, ...] = ()
@@ -327,6 +351,9 @@ class WorkerToolsConfig:
     browser: WorkerBrowserConfig = field(default_factory=WorkerBrowserConfig)
     shell: WorkerShellConfig = field(default_factory=WorkerShellConfig)
     subtask: WorkerSubtaskConfig = field(default_factory=WorkerSubtaskConfig)
+    request_user_action: WorkerRequestUserActionConfig = field(
+        default_factory=WorkerRequestUserActionConfig
+    )
 
 
 @dataclass(frozen=True)
@@ -340,6 +367,12 @@ class WorkerConfig:
     # when unset, derived from base_url (trailing /taiyi/composer ->
     # /taiyi/backend); see taiyiagent.transport.resolve_service_base_url.
     service_base_url: str = ""
+    # Credential-exchange base URL (worker.yml auth-base-url) for persistent
+    # tokens; empty keeps base_url.
+    auth_base_url: str = ""
+    # Collaboration handshake client-type override (text/agentbot/assistant);
+    # empty derives it from the auth form.
+    collaboration_client_type: str = ""
     client_id: str = ""
     device_id: str = ""
     recovery_policy: RecoveryPolicy = RecoveryPolicy.AUTO
@@ -357,6 +390,12 @@ class WorkerConfig:
     def __post_init__(self) -> None:
         if not self.base_url.strip():
             raise ConfigurationError("base_url is required")
+        if self.collaboration_client_type and self.collaboration_client_type not in {
+            "text",
+            "agentbot",
+            "assistant",
+        }:
+            raise ConfigurationError("Unsupported collaboration-client-type")
 
     @classmethod
     def load(cls, path: str | Path) -> WorkerConfig:
@@ -385,6 +424,7 @@ class WorkerConfig:
                     device_id=_text(auth_values, "device_id"),
                     credential_file=_path(auth_values.get("credential_file")),
                     key_file=_path(auth_values.get("key_file")),
+                    principal_credential_secret=_text(auth_values, "principal_credential_secret"),
                 ),
                 identity=WorkerIdentityConfig(
                     worker_id=_text(identity_values, "worker_id"),
@@ -395,9 +435,13 @@ class WorkerConfig:
                         "identity.role",
                     ),
                     abilities=_strings(identity_values.get("abilities")),
+                    principal_id=_text(identity_values, "principal_id"),
+                    device_name=_text(identity_values, "device_name"),
                 ),
                 workspace=_required_path(values, "workspace"),
                 service_base_url=_text(values, "service_base_url"),
+                auth_base_url=_text(values, "auth_base_url"),
+                collaboration_client_type=_text(values, "collaboration_client_type"),
                 client_id=_text(values, "client_id"),
                 device_id=_text(values, "device_id"),
                 recovery_policy=_enum(
@@ -446,18 +490,33 @@ class WorkerConfig:
                 self.auth.key_file,
                 workspace=self.workspace,
             )
-            return WorkerAuth.persistent_token(
+            auth = WorkerAuth.persistent_token(
                 token,
                 self.auth.device_id or self.device_id,
                 store,
             )
-        if not token.strip():
-            raise ConfigurationError(
-                f"Secret is missing or blank: {self.auth.token_secret or '<unset>'}"
+        else:
+            if not token.strip():
+                raise ConfigurationError(
+                    f"Secret is missing or blank: {self.auth.token_secret or '<unset>'}"
+                )
+            auth = (
+                WorkerAuth.api_key(token)
+                if self.auth.type is AuthType.API_KEY
+                else WorkerAuth.jwt(token)
             )
-        if self.auth.type is AuthType.API_KEY:
-            return WorkerAuth.api_key(token)
-        return WorkerAuth.jwt(token)
+        return self._with_principal_credential(auth, secrets)
+
+    def _with_principal_credential(
+        self, auth: WorkerAuth, secrets: Mapping[str, str]
+    ) -> WorkerAuth:
+        name = self.auth.principal_credential_secret
+        if not name:
+            return auth
+        credential = secrets.get(name, "")
+        if not credential.strip():
+            raise ConfigurationError(f"Secret is missing or blank: {name}")
+        return auth.with_principal_credential(credential)
 
 
 E = TypeVar("E", bound=StrEnum)
@@ -576,6 +635,7 @@ def _request(values: dict[str, object]) -> WorkerRequestConfig:
             Path(item) for item in _strings(section.get("instruction_directories"))
         ),
         client_type=_text(section, "client_type"),
+        default_flow_id=_text(section, "default_flow_id"),
     )
 
 
@@ -664,6 +724,7 @@ def _tools(values: dict[str, object]) -> WorkerToolsConfig:
     browser = _section(section, "browser")
     shell = _section(section, "shell")
     subtask = _section(section, "subtask")
+    request_user_action = _section(section, "request_user_action")
     return WorkerToolsConfig(
         builtin_tools=_boolean_value(section.get("builtin_tools"), False),
         allowed_shell_commands=_strings(section.get("allowed_shell_commands")),
@@ -673,6 +734,9 @@ def _tools(values: dict[str, object]) -> WorkerToolsConfig:
             max_tasks=_integer(subtask.get("max_tasks"), 16),
             max_parallelism=_integer(subtask.get("max_parallelism"), 4),
             timeout=_number(subtask, "timeout", 3600.0),
+        ),
+        request_user_action=WorkerRequestUserActionConfig(
+            enabled=_boolean_value(request_user_action.get("enabled"), False)
         ),
         skills=WorkerSkillsConfig(
             enabled=_boolean_value(skills.get("enabled"), False),
@@ -708,8 +772,19 @@ def _tools(values: dict[str, object]) -> WorkerToolsConfig:
             remote_endpoint_secret=_text(browser, "remote_endpoint_secret"),
             remote_authorization_secret=_text(browser, "remote_authorization_secret"),
             permission_mode=_text(browser, "permission_mode"),
+            login_gate_detection=_boolean_value(browser.get("login_gate_detection"), True),
+            login_path_patterns=_strings(browser.get("login_path_patterns")),
+            sso_login_url=_optional_text(browser.get("sso_login_url")),
         ),
     )
+
+
+def _optional_text(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ConfigurationError("Expected a string")
+    return value.strip() or None
 
 
 def _boolean_value(value: object, default: bool) -> bool:

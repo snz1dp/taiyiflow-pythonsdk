@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import random
+import re
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
@@ -15,19 +16,27 @@ from websockets.asyncio.client import ClientConnection, connect
 from ..errors import ConfigurationError, LicenseTerminalLimitError, TransportError, redact
 from ..hooks import maybe_await
 from ..transport.capabilities import JsonObject, JsonValue
-from .models import ReleasePush, ResumeRequest, TaskCancel, TaskDispatch
+from .models import ReleasePush, ResumeRequest, ScheduleCancel, TaskCancel, TaskDispatch
 
 log = logging.getLogger(__name__)
+
+_RECENT_PAGE_SIZE = 20
+# Upper bound on offset pagination rounds per reconnect (Java paginates
+# without a cap; a backend that keeps returning full pages must not spin here).
+_RECENT_PAGE_ROUNDS = 50
 
 ROLE_COLLABORATION_WORKER = "collaboration_worker"
 ROLE_PRIMARY_CLI = "primary_cli"
 WORKER_CAPABILITIES = (
-    "notification.v1,task.remote_task.v1,task.dialogue_subtask.v1,agent_loop.resume.v1"
+    "notification.v1,task.remote_task.v1,task.dialogue_subtask.v1,task.todo.v1,"
+    "coordination.v1,agent_loop.resume.v1"
 )
+CLIENT_TYPES = frozenset({"text", "agentbot", "assistant"})
 
 TaskHandler: TypeAlias = Callable[[TaskDispatch], Awaitable[None] | None]
 TaskDispatchHandler: TypeAlias = Callable[[TaskDispatch], Awaitable[bool] | bool]
 TaskCancelHandler: TypeAlias = Callable[[TaskCancel], Awaitable[None] | None]
+ScheduleCancelHandler: TypeAlias = Callable[[ScheduleCancel], Awaitable[None] | None]
 TaskSnapshotHandler: TypeAlias = Callable[[JsonObject], Awaitable[None] | None]
 ReleaseHandler: TypeAlias = Callable[[ReleasePush], Awaitable[None] | None]
 NotificationHandler: TypeAlias = Callable[[JsonObject], Awaitable[None] | None]
@@ -38,6 +47,33 @@ ConnectionReadyHandler: TypeAlias = Callable[[JsonObject], Awaitable[None] | Non
 KickedHandler: TypeAlias = Callable[[str], Awaitable[None] | None]
 ConnectionErrorHandler: TypeAlias = Callable[[TransportError], Awaitable[None] | None]
 ConnectionLostHandler: TypeAlias = Callable[[], Awaitable[None] | None]
+
+
+_STATUS_PATTERN = re.compile(r"(?:status code|response code|HTTP/)\s*(\d{3})")
+_MAX_CAUSE_DEPTH = 10
+
+
+def connection_error_summary(error: BaseException) -> str:
+    """OBS-XD-2: a credential-safe summary of a connection failure.
+
+    Only the outermost exception class name and an HTTP status code are
+    reported; messages, URLs and headers never enter the summary.
+    """
+    name = type(error).__name__
+    cause: BaseException | None = error
+    for _ in range(_MAX_CAUSE_DEPTH):
+        if cause is None:
+            break
+        match = _STATUS_PATTERN.search(str(cause))
+        status = (
+            int(match.group(1))
+            if match
+            else getattr(getattr(cause, "response", None), "status_code", None)
+        )
+        if isinstance(status, int):
+            return f"{name} (HTTP {status})"
+        cause = cause.__cause__ or cause.__context__
+    return name
 
 
 class CollaborationPlugin:
@@ -58,7 +94,13 @@ class CollaborationPlugin:
         max_reconnect_delay: float = 60.0,
         connect_timeout: float = 10.0,
         max_dispatch_versions: int = 4096,
+        client_type: str = "text",
+        device_name: str = "",
     ) -> None:
+        if device_name and not device_name.strip():
+            raise ConfigurationError("device_name must not be blank when provided")
+        if client_type not in CLIENT_TYPES:
+            raise ConfigurationError("Unsupported collaboration client_type")
         if access_token is None and api_key is None:
             raise ConfigurationError("api_key or access_token is required")
         if role not in {ROLE_COLLABORATION_WORKER, ROLE_PRIMARY_CLI}:
@@ -81,6 +123,11 @@ class CollaborationPlugin:
         self._client_id = client_id
         self._device_id = device_id
         self._instance_id = instance_id
+        self._client_type = client_type
+        self._device_name = device_name
+        self._principal_id: str | None = None
+        self._last_connection_error: str | None = None
+        self._read_sync_seen = False
         self._credential_headers = dict(credential_headers or {})
         self._heartbeat_interval = heartbeat_interval
         self._inbound_silence_timeout = inbound_silence_timeout
@@ -99,6 +146,8 @@ class CollaborationPlugin:
         self._dispatch_versions: OrderedDict[str, int] = OrderedDict()
         self._seen_notifications: OrderedDict[str, None] = OrderedDict()
         self._seen_resume_notifications: OrderedDict[str, None] = OrderedDict()
+        self._seen_schedule_cancel_requests: OrderedDict[str, None] = OrderedDict()
+        self._recent_pages: dict[str, int] = {}
         self._checkpoint_versions: dict[str, int] = {}
         self._session_id = ""
         self._last_inbound = 0.0
@@ -107,6 +156,7 @@ class CollaborationPlugin:
         self._task_handler: TaskHandler | None = None
         self._task_dispatch_handler: TaskDispatchHandler | None = None
         self._task_cancel_handler: TaskCancelHandler | None = None
+        self._schedule_cancel_handler: ScheduleCancelHandler | None = None
         self._task_snapshot_handler: TaskSnapshotHandler | None = None
         self._release_handler: ReleaseHandler | None = None
         self._notification_handler: NotificationHandler | None = None
@@ -125,6 +175,16 @@ class CollaborationPlugin:
     @property
     def is_running(self) -> bool:
         return self._running
+
+    @property
+    def principal_id(self) -> str | None:
+        """Principal confirmed by the platform in connection.ready (PN-B)."""
+        return self._principal_id
+
+    @property
+    def last_connection_error(self) -> str | None:
+        """Summary of the most recent connect/handshake failure (OBS-XD-2), or None."""
+        return self._last_connection_error
 
     @property
     def last_heartbeat_at(self) -> str | None:
@@ -155,6 +215,10 @@ class CollaborationPlugin:
 
     def on_task_cancel(self, handler: TaskCancelHandler) -> CollaborationPlugin:
         self._task_cancel_handler = handler
+        return self
+
+    def on_schedule_cancel(self, handler: ScheduleCancelHandler) -> CollaborationPlugin:
+        self._schedule_cancel_handler = handler
         return self
 
     def on_task_snapshot(self, handler: TaskSnapshotHandler) -> CollaborationPlugin:
@@ -327,9 +391,22 @@ class CollaborationPlugin:
     async def send_schedule_ack(self, schedule_id: str, run_record_id: str) -> bool:
         return await self._send_schedule_envelope("task.ack", schedule_id, run_record_id)
 
-    async def send_schedule_status(self, schedule_id: str, run_record_id: str, status: str) -> bool:
+    async def send_schedule_status(
+        self,
+        schedule_id: str,
+        run_record_id: str,
+        status: str,
+        *,
+        duration_ms: int | None = None,
+        cancel_request_id: str | None = None,
+    ) -> bool:
+        values: dict[str, JsonValue] = {"status": status}
+        if duration_ms is not None and duration_ms > 0:
+            values["duration_ms"] = duration_ms
+        if cancel_request_id:
+            values["cancel_request_id"] = cancel_request_id
         return await self._send_schedule_envelope(
-            "task.status", schedule_id, run_record_id, status=status
+            "task.status", schedule_id, run_record_id, **values
         )
 
     async def send_schedule_result(
@@ -363,12 +440,15 @@ class CollaborationPlugin:
         run_record_id: str,
         **values: JsonValue,
     ) -> bool:
+        # The backend validate_client_event requires task_id on every task.* event;
+        # a schedule run has no task id of its own, so run_record_id stands in.
         return await self._send_envelope(
             event,
             {
                 "schedule_id": schedule_id,
                 "run_record_id": run_record_id,
                 "task_type": "schedule",
+                "task_id": run_record_id,
                 **values,
             },
         )
@@ -401,8 +481,9 @@ class CollaborationPlugin:
             "device-id": self._device_id,
             "connection-role": self._role,
             "device-type": "python",
-            "client-type": "text",
+            "client-type": self._client_type,
             "instance-id": self._instance_id,
+            "device-name": self._device_name,
         }
         if self._role == ROLE_COLLABORATION_WORKER:
             query["capabilities"] = WORKER_CAPABILITIES
@@ -443,6 +524,7 @@ class CollaborationPlugin:
             except Exception as exc:
                 if self._running:
                     log.warning("Collaboration connection failed: %s", redact(exc))
+                    self._last_connection_error = connection_error_summary(exc)
             finally:
                 was_connected = self._connected
                 self._connected = False
@@ -516,6 +598,11 @@ class CollaborationPlugin:
                 await self._schedule_dispatch(body)
             elif event == "tasks.recent":
                 await self._recent_tasks(body)
+            elif event == "schedule_task.cancel":
+                if self._schedule_cancel_handler is not None:
+                    await self._schedule_task_cancel(body, self._schedule_cancel_handler)
+            elif event == "schedule_runs.recent":
+                await self._recent_schedule_runs(body)
             elif event == "connection.kicked":
                 reason = body.get("reason", "Kicked by platform")
                 self._closed = True
@@ -546,6 +633,8 @@ class CollaborationPlugin:
                 "agent_loop.event",
             }:
                 log.debug("Ignoring CLI-tunnel agent_loop event: %s", event)
+            elif event == "notification.read_sync":
+                self._observe_read_sync()
             elif event == "connection.ping":
                 await self._send_envelope("connection.pong", {})
             else:
@@ -554,6 +643,25 @@ class CollaborationPlugin:
             log.warning("Invalid collaboration message: %s", redact(exc))
         except Exception:
             log.warning("Failed to handle collaboration event", exc_info=True)
+
+    def _observe_read_sync(self) -> None:
+        """N-4: Python workers do not consume multi-terminal read-sync events."""
+        if self._read_sync_seen:
+            log.debug(
+                "Ignoring notification.read_sync (role=%s, clientId=%s, deviceId=%s)",
+                self._role,
+                self._client_id,
+                self._device_id,
+            )
+            return
+        self._read_sync_seen = True
+        log.info(
+            "Ignoring notification.read_sync for role=%s, clientId=%s, deviceId=%s; "
+            "Python workers do not implement multi-terminal read-sync consumption",
+            self._role,
+            self._client_id,
+            self._device_id,
+        )
 
     async def _connection_error(self, payload: JsonObject) -> None:
         code = payload.get("error_code")
@@ -580,10 +688,16 @@ class CollaborationPlugin:
         self._connected = True
         self._reconnect_attempts = 0
         self._touch_inbound()
+        # The platform confirms the resolved principal here; an absent field
+        # keeps the previous value (older backends).
+        principal_id = payload.get("principal_id")
+        if isinstance(principal_id, str) and principal_id.strip():
+            self._principal_id = principal_id
         if self._session_id:
             await self.send_session_update(self._session_id)
         if self._role == ROLE_COLLABORATION_WORKER:
-            await self._send_envelope("tasks.fetch_recent", {"limit": 20})
+            await self._fetch_recent("tasks.fetch_recent")
+            await self._fetch_recent("schedule_runs.fetch_recent")
         if self._connection_ready_handler is not None:
             await maybe_await(self._connection_ready_handler(payload))
 
@@ -643,9 +757,61 @@ class CollaborationPlugin:
                     await maybe_await(self._task_snapshot_handler(task))
                 if task.get("status") == "pending" and task.get("cancel_requested_at") is None:
                     await self._task_dispatch(task)
-        cursor = payload.get("next_cursor")
-        if isinstance(cursor, dict):
-            await self._send_envelope("tasks.fetch_recent", {"limit": 20, "cursor": cursor})
+        await self._fetch_next_page("tasks.fetch_recent", payload, "tasks")
+
+    async def _schedule_task_cancel(
+        self, payload: JsonObject, handler: ScheduleCancelHandler
+    ) -> None:
+        if not _text(payload, "run_record_id"):
+            log.warning("Ignoring schedule_task.cancel without run_record_id")
+            return
+        try:
+            await maybe_await(handler(ScheduleCancel.from_payload(payload)))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.warning("Schedule cancel handler failed", exc_info=True)
+
+    async def _recent_schedule_runs(self, payload: JsonObject) -> None:
+        handler = self._schedule_cancel_handler
+        runs = payload.get("runs")
+        if handler is None or not isinstance(runs, list):
+            return
+        for item in runs:
+            if not isinstance(item, dict):
+                continue
+            run_record_id = _text(item, "run_record_id")
+            cancel_request_id = _text(item, "cancel_request_id")
+            if not run_record_id or not cancel_request_id:
+                continue
+            if not self._claim_lru(self._seen_schedule_cancel_requests, cancel_request_id):
+                continue
+            await self._schedule_task_cancel(item, handler)
+        await self._fetch_next_page("schedule_runs.fetch_recent", payload, "runs")
+
+    async def _fetch_recent(self, event: str, offset: int = 0) -> None:
+        if offset == 0:
+            self._recent_pages[event] = 0
+        await self._send_envelope(event, {"limit": _RECENT_PAGE_SIZE, "offset": max(offset, 0)})
+
+    async def _fetch_next_page(self, event: str, payload: JsonObject, items_field: str) -> None:
+        """Offset pagination: the backend no longer returns next_cursor. Stop on
+        an empty page, once offset+size reaches total (when supplied), or after
+        _RECENT_PAGE_ROUNDS pages per connection."""
+        items = payload.get(items_field)
+        size = len(items) if isinstance(items, list) else 0
+        if size == 0:
+            return
+        rounds = self._recent_pages[event] = self._recent_pages.get(event, 0) + 1
+        offset = _count(payload.get("offset"), 0)
+        next_offset = offset + size
+        total = _count(payload.get("total"), -1)
+        if total >= 0:
+            more = next_offset < total
+        else:
+            more = size == _count(payload.get("limit"), _RECENT_PAGE_SIZE)
+        if more and rounds < _RECENT_PAGE_ROUNDS:
+            await self._fetch_recent(event, next_offset)
 
     async def _notification_deliver(self, payload: JsonObject) -> None:
         delivery_id = _text(payload, "delivery_id")
@@ -798,6 +964,12 @@ class CollaborationPlugin:
 def _text(payload: JsonObject, field: str) -> str:
     value = payload.get(field)
     return value if isinstance(value, str) else ""
+
+
+def _count(value: JsonValue, default: int) -> int:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return default
 
 
 def _is_expired(expires_at: str) -> bool:

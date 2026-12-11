@@ -490,3 +490,88 @@ def test_result_token_is_redacted_in_diagnostics() -> None:
     redacted = redact(text)
     assert "super-secret-token" not in redacted
     assert "corr-1" in redacted
+
+
+# ---------------------------------------------------------------------------
+# D-AT-RESUME-RACE-2 (Java 17b8921 parity): the tool_suspend checkpoint is the
+# authoritative suspension set of the run
+
+
+def tool_suspend_checkpoint(status: str, **extra: object) -> StreamEvent:
+    return event(
+        "message",
+        name="agent_loop_checkpoint_created",
+        run_id="run-1",
+        checkpoint_id="checkpoint-1",
+        checkpoint_status=status,
+        pause_reason="tool_suspend",
+        requires_user_resume=False,
+        **extra,
+    )
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_waiting_checkpoint_without_a_resolving_status_ends_suspended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = make_agent(tmp_path)
+
+    async def suspended_run(request: ChatRequest) -> AsyncIterator[StreamEvent]:
+        yield tool_suspend_checkpoint("waiting")
+        yield event("close", run_finished=True)
+
+    patch_stream(monkeypatch, agent, suspended_run, [])
+    session = agent.session("session-1")
+    _ = [item async for item in session.chat("hello")]
+    assert session.state is SessionState.SUSPENDED
+    await agent.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_ready_checkpoint_on_the_same_stream_ends_done(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = make_agent(tmp_path)
+
+    async def finished_run(request: ChatRequest) -> AsyncIterator[StreamEvent]:
+        yield tool_suspend_checkpoint("waiting")
+        yield tool_suspend_checkpoint("ready")
+        yield event("close", run_finished=True)
+
+    patch_stream(monkeypatch, agent, finished_run, [])
+    session = agent.session("session-1")
+    _ = [item async for item in session.chat("hello")]
+    assert session.state is SessionState.DONE, "a ready checkpoint supersedes the waiting one"
+    await agent.aclose()
+
+
+def test_run_context_takes_the_suspension_set_from_the_checkpoint() -> None:
+    from taiyiagent.models import RunContext
+
+    context = RunContext()
+    context.update(tool_suspend_checkpoint("waiting", waiting_call_ids=["call-1"]))
+    assert context.has_outstanding_suspensions, "a waiting checkpoint seeds the ids"
+
+    context.update(
+        event(
+            "message",
+            name="tool_call_status",
+            run_id="run-1",
+            tool_call={"call_id": "call-9", "status": "waiting"},
+        )
+    )
+    context.update(tool_suspend_checkpoint("ready", waiting_call_ids=[], uncertain_call_ids=[]))
+    assert not context.has_outstanding_suspensions, "a ready checkpoint clears stale ids"
+
+    context.update(
+        event(
+            "message",
+            name="tool_call_status",
+            run_id="run-1",
+            tool_call={"call_id": "call-2", "status": "waiting"},
+        )
+    )
+    context.update(tool_suspend_checkpoint("waiting"))
+    assert context.waiting_call_ids == ["call-2"], "missing arrays keep the observed set"

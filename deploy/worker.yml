@@ -2,6 +2,13 @@ base-url: http://taiyiflow-platform:8080
 # Service-channel base URL for external tool-result backfill (gateway jwt: route).
 # Optional: derived from base-url when unset (trailing /taiyi/composer -> /taiyi/backend).
 # service-base-url: https://gateway.example.com/taiyi/backend
+# SSO exchange base for persistent tokens (salt + exchange + 401 refresh). Leave unset to
+# use base-url; set it when the gateway exposes /xeai/sso at a different root.
+# auth-base-url: https://gateway.example.com
+# Collaboration handshake client-type: text | agentbot | assistant. Unset derives it from the
+# auth form (principal credential -> assistant, api_key/jwt -> agentbot, persistent_token -> text).
+# A persistent_token worker (human account) cannot self-report assistant or agentbot.
+# collaboration-client-type: agentbot
 workspace: /var/lib/taiyiflow/worker
 state-dir: /var/lib/taiyiflow/state
 client-id: python-worker-1
@@ -9,12 +16,21 @@ auth:
   type: api_key
   # Name of the environment variable that holds the key, never the key itself.
   token-secret: TAIYIFLOW_API_KEY
+  # Name of the environment variable holding a tyac- principal credential (overlay, optional).
+  # It only ever travels in the X-Taiyi-Principal-Credential header and cannot call
+  # /agents/client/principals/* (todo dispatch, notices, notification policy).
+  # principal-credential-secret: TAIYIFLOW_PRINCIPAL_CREDENTIAL
 identity:
   worker-id: python-worker-1
   display-name: Python Digital Worker
+  # Collaboration handshake device-name. Unset: the hostname truncated to 64 characters.
+  # device-name: python-worker-1
   role: collaboration_worker
   # Declare only abilities implemented by the configured task handler or extensions.
   abilities: []
+  # Session-ownership principal for chat requests. Unset: a principal-credential or api_key/jwt
+  # worker uses the principal_id announced by connection.ready; persistent_token injects none.
+  # principal-id: assistant-principal-1
 recovery-policy: auto
 permission-policy: confirm
 approval:
@@ -36,6 +52,9 @@ request:
   output-type: chat
   auto-loop-enabled: false
   image-generation: auto
+  # 派单 payload 缺 flow_id 时的兜底 flow，也是 todo 的跨 flow 绑定 flow
+  # 留空则缺 flow_id 的派单直接失败；SERVER_DEFAULT 表示取平台 /config 的 default_flow_id
+  # default-flow-id: my-default-flow
 tools:
   builtin-tools: false
   allowed-shell-commands: []
@@ -47,6 +66,17 @@ tools:
     sync-mode: DISABLED
   browser:
     mode: DISABLED
+    # Read-only login-page probe after navigate/tabs_create/click; a hit appends a hint that
+    # points the model at request_user_action.
+    login-gate-detection: true
+    # Declared login path fragments; declaring any disables the /login, /signin, /logout fallback.
+    login-path-patterns: []
+    # SSO login URL. Unset: read once from /config xeai_sso_login_url. A leading / resolves against base-url.
+    # sso-login-url: https://sso.example.com/login
+  # Opt in to request_user_action (suspends the run until the user confirms). Execution is still
+  # gated on the platform's feature_flags.support_suspend; unsupported platforms degrade.
+  request-user-action:
+    enabled: false
 health_check:
   # Port 0 disables the endpoint. Inside a container the default 127.0.0.1 is not
   # reachable through a published port, so bind all interfaces and restrict exposure

@@ -69,6 +69,7 @@ def build_worker(config: WorkerConfig, secrets: Mapping[str, str]) -> DigitalWor
         identity_validator=identity_validator,
         client_id=config.client_id or None,
         device_id=config.device_id or None,
+        device_name=config.identity.device_name or None,
         state_dir=config.state_dir,
         outbox_limits=OutboxLimits(
             max_entries=config.outbox.max_entries,
@@ -98,6 +99,7 @@ def build_worker(config: WorkerConfig, secrets: Mapping[str, str]) -> DigitalWor
         allowed_shell_commands=config.tools.allowed_shell_commands,
         shell_command_timeout=config.tools.shell.command_timeout,
         enable_media_tools=config.tools.media,
+        enable_request_user_action=config.tools.request_user_action.enabled,
         subtask_max_tasks=config.tools.subtask.max_tasks,
         subtask_max_parallelism=config.tools.subtask.max_parallelism,
         subtask_timeout=config.tools.subtask.timeout,
@@ -108,6 +110,10 @@ def build_worker(config: WorkerConfig, secrets: Mapping[str, str]) -> DigitalWor
         client_type=cast(
             Literal["web", "device", "cli", "desktop"], config.request.client_type or "device"
         ),
+        default_flow_id=config.request.default_flow_id,
+        auth_base_url=config.auth_base_url,
+        collaboration_client_type=config.collaboration_client_type,
+        principal_id=config.identity.principal_id,
     )
 
 

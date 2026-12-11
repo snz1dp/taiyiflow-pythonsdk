@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -12,9 +13,15 @@ import pytest
 from taiyiagent.collaboration import (
     CollaborationPlugin,
     ResumeRequest,
+    ScheduleCancel,
     SchedulePlugin,
     TaskDispatch,
 )
+from taiyiagent.collaboration.client import (
+    _RECENT_PAGE_ROUNDS,
+    connection_error_summary,
+)
+from taiyiagent.errors import ConfigurationError
 
 
 class FakeWebSocket:
@@ -106,10 +113,11 @@ async def test_ready_session_recent_and_no_register_frame(
     assert not websocket.sent
     websocket.feed("connection.ready", {"client_id": "client-1"})
     await asyncio.wait_for(ready.wait(), timeout=1)
-    await wait_until(lambda: len(websocket.sent) == 2)
+    await wait_until(lambda: len(websocket.sent) == 3)
     assert [item["event"] for item in websocket.sent] == [
         "session.update",
         "tasks.fetch_recent",
+        "schedule_runs.fetch_recent",
     ]
     query = parse_qs(urlsplit(captured[0][0]).query)
     assert "__TOKEN__" not in query  # 令牌只走 Bearer 头（与 Java SDK 对齐）
@@ -187,9 +195,20 @@ async def test_recent_tasks_only_execute_pending_and_page(
     plugin.on_task_snapshot(lambda task: snapshots.append(str(task["task_id"])))
     await plugin.start()
     await wait_until(lambda: plugin._websocket is websocket)
+    websocket.feed("connection.ready", {"client_id": "client-1"})
+    await wait_until(lambda: len(websocket.sent) == 2)
+    # Reconnect backlog: the worker role pulls pending tasks and the schedule
+    # cancel backlog side by side, both with offset pagination (D2 / D6).
+    assert [(item["event"], item["payload"]) for item in websocket.sent] == [
+        ("tasks.fetch_recent", {"limit": 20, "offset": 0}),
+        ("schedule_runs.fetch_recent", {"limit": 20, "offset": 0}),
+    ]
     websocket.feed(
         "tasks.recent",
         {
+            "offset": 0,
+            "limit": 20,
+            "total": 3,
             "tasks": [
                 {"task_id": "pending", "status": "pending", "version": 1},
                 {"task_id": "running", "status": "running", "version": 1},
@@ -199,15 +218,192 @@ async def test_recent_tasks_only_execute_pending_and_page(
                     "cancel_requested_at": "2026-11-14T00:00:00Z",
                 },
             ],
-            "next_cursor": {"offset": 20},
         },
     )
-    await wait_until(lambda: len(websocket.sent) == 2)
-    assert accepted == ["pending"]
+    await wait_until(lambda: accepted == ["pending"] and len(snapshots) == 3)
     assert snapshots == ["pending", "running", "cancelled"]
-    assert websocket.sent[0]["event"] == "task.ack"
-    assert websocket.sent[1]["event"] == "tasks.fetch_recent"
-    assert websocket.sent[1]["payload"]["cursor"] == {"offset": 20}
+    # offset + size reached total: only the dispatch ack follows, no further page.
+    await asyncio.sleep(0.02)
+    assert [item["event"] for item in websocket.sent] == [
+        "tasks.fetch_recent",
+        "schedule_runs.fetch_recent",
+        "task.ack",
+    ]
+    await plugin.aclose()
+
+
+@pytest.mark.asyncio
+async def test_recent_tasks_offset_paging_cases(monkeypatch: pytest.MonkeyPatch) -> None:
+    """D2: the backend returns offset/limit/total instead of next_cursor."""
+    websocket = FakeWebSocket()
+
+    async def connect(url: str, **kwargs: Any) -> FakeWebSocket:
+        return websocket
+
+    monkeypatch.setattr("taiyiagent.collaboration.client.connect", connect)
+    plugin = _plugin()
+    await plugin.start()
+    websocket.feed("connection.ready", {"client_id": "client-1"})
+    await wait_until(lambda: len(websocket.sent) == 2)
+    sent = websocket.sent
+
+    def fetches() -> list[dict[str, Any]]:
+        return [item["payload"] for item in sent if item["event"] == "tasks.fetch_recent"]
+
+    def page(offset: int, size: int, **extra: Any) -> None:
+        websocket.feed(
+            "tasks.recent",
+            {
+                "offset": offset,
+                "limit": 20,
+                "tasks": [{"task_id": f"t{offset}-{n}"} for n in range(size)],
+                **extra,
+            },
+        )
+
+    # Three pages with total: stops once offset + size reaches total.
+    page(0, 20, total=50)
+    await wait_until(lambda: len(fetches()) == 2)
+    assert fetches()[1] == {"limit": 20, "offset": 20}
+    page(20, 20, total=50)
+    await wait_until(lambda: len(fetches()) == 3)
+    page(40, 10, total=50)
+    await asyncio.sleep(0.02)
+    assert len(fetches()) == 3
+
+    # Without total: a full page means more, a short page means the end.
+    websocket.feed("tasks.recent", {"offset": 0, "limit": 20, "tasks": [{"task_id": "a"}] * 20})
+    await wait_until(lambda: len(fetches()) == 4)
+    websocket.feed("tasks.recent", {"offset": 20, "limit": 20, "tasks": [{"task_id": "b"}] * 5})
+    await asyncio.sleep(0.02)
+    assert len(fetches()) == 4
+
+    # An empty page stops even when total claims there is more.
+    websocket.feed("tasks.recent", {"offset": 0, "limit": 20, "total": 99, "tasks": []})
+    await asyncio.sleep(0.02)
+    assert len(fetches()) == 4
+
+    # A backend that always reports more is cut off after the page-round cap.
+    for _ in range(70):
+        websocket.feed(
+            "tasks.recent",
+            {"offset": 0, "limit": 20, "total": 10**9, "tasks": [{"task_id": "c"}] * 20},
+        )
+        await asyncio.sleep(0.001)
+    await asyncio.sleep(0.05)
+    # Six pages were already handled on this connection before the loop.
+    assert len(fetches()) == 4 + (_RECENT_PAGE_ROUNDS - 6)
+    await plugin.aclose()
+
+
+@pytest.mark.asyncio
+async def test_schedule_cancel_push_and_redelivery_dedupe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """D6/G2: schedule_task.cancel reaches the handler anchored on
+    run_record_id; schedule_runs.recent replays only persisted cancels and
+    drops duplicates by cancel_request_id."""
+    websocket = FakeWebSocket()
+    cancels: list[ScheduleCancel] = []
+
+    async def connect(url: str, **kwargs: Any) -> FakeWebSocket:
+        return websocket
+
+    monkeypatch.setattr("taiyiagent.collaboration.client.connect", connect)
+    plugin = _plugin().on_schedule_cancel(lambda cancel: cancels.append(cancel))
+    await plugin.start()
+    websocket.feed("connection.ready", {"client_id": "client-1"})
+    await wait_until(lambda: len(websocket.sent) == 2)
+
+    cancel = {
+        "schedule_id": "schedule-1",
+        "run_record_id": "run-1",
+        "cancel_request_id": "cancel-1",
+        "cancel_requested_at": "2026-12-11T00:00:00Z",
+    }
+    websocket.feed("schedule_task.cancel", cancel)
+    websocket.feed("schedule_task.cancel", {"schedule_id": "schedule-2"})
+    await wait_until(lambda: len(cancels) == 1)
+    assert cancels[0].run_record_id == "run-1"
+    assert cancels[0].cancel_request_id == "cancel-1"
+
+    runs = [
+        dict(cancel),
+        # A run without a cancel is not part of the cancel backlog (Q3=A).
+        {"schedule_id": "schedule-3", "run_record_id": "run-3"},
+        {"schedule_id": "schedule-4", "run_record_id": "run-4", "cancel_request_id": "cancel-2"},
+    ]
+    websocket.feed("schedule_runs.recent", {"offset": 0, "limit": 20, "total": 4, "runs": runs})
+    # A live push is not claimed by the redelivery set (Java parity); the
+    # executor treats a repeated cancel_request_id as idempotent.
+    await wait_until(lambda: len(cancels) == 3)
+    await wait_until(lambda: len(websocket.sent) == 3)
+    assert websocket.sent[2]["event"] == "schedule_runs.fetch_recent"
+    assert websocket.sent[2]["payload"] == {"limit": 20, "offset": 3}
+    # The next page repeats cancel-1: dropped by cancel_request_id.
+    websocket.feed(
+        "schedule_runs.recent", {"offset": 3, "limit": 20, "total": 4, "runs": [dict(cancel)]}
+    )
+    await asyncio.sleep(0.02)
+    assert [item.cancel_request_id for item in cancels] == ["cancel-1", "cancel-1", "cancel-2"]
+    assert len(websocket.sent) == 3
+    await plugin.aclose()
+
+
+@pytest.mark.asyncio
+async def test_schedule_envelopes_carry_task_id_and_optional_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Phase 24.1 (D1): the backend validate_client_event requires task_id on
+    every task.* event, so a schedule envelope repeats run_record_id there."""
+    websocket = FakeWebSocket()
+
+    async def connect(url: str, **kwargs: Any) -> FakeWebSocket:
+        return websocket
+
+    monkeypatch.setattr("taiyiagent.collaboration.client.connect", connect)
+    plugin = _plugin()
+    await plugin.start()
+    await wait_until(lambda: plugin._websocket is websocket)
+    envelope = {
+        "schedule_id": "schedule-1",
+        "run_record_id": "run-1",
+        "task_type": "schedule",
+        "task_id": "run-1",
+    }
+    assert await plugin.send_schedule_ack("schedule-1", "run-1")
+    assert await plugin.send_schedule_status("schedule-1", "run-1", "running")
+    assert await plugin.send_schedule_status("schedule-1", "run-1", "timeout", duration_ms=1500)
+    # Non-positive duration and empty cancel id are omitted from the wire.
+    assert await plugin.send_schedule_status("schedule-1", "run-1", "running", duration_ms=0)
+    assert await plugin.send_schedule_result("schedule-1", "run-1", {"text": "done"})
+    assert await plugin.send_schedule_error("schedule-1", "run-1", "boom __TOKEN__=leaked")
+    assert await plugin.send_schedule_status(
+        "schedule-1", "run-1", "cancelled", cancel_request_id="cancel-1"
+    )
+    sent = [
+        (item["event"], item["payload"])
+        for item in websocket.sent
+        if item["event"].startswith("task.")
+    ]
+    assert [item[0] for item in sent] == [
+        "task.ack",
+        "task.status",
+        "task.status",
+        "task.status",
+        "task.result",
+        "task.error",
+        "task.status",
+    ]
+    for _, payload in sent:
+        assert {key: payload[key] for key in envelope} == envelope
+    assert sent[1][1] == {**envelope, "status": "running"}
+    assert sent[2][1] == {**envelope, "status": "timeout", "duration_ms": 1500}
+    assert sent[3][1] == {**envelope, "status": "running"}
+    assert sent[4][1] == {**envelope, "result": {"text": "done"}}
+    assert sent[5][1] == {
+        **envelope,
+        "error": "boom __TOKEN__=<redacted>",
+    } or "leaked" not in json.dumps(sent[5][1])
+    assert sent[6][1] == {**envelope, "status": "cancelled", "cancel_request_id": "cancel-1"}
     await plugin.aclose()
 
 
@@ -245,6 +441,7 @@ async def test_schedule_dispatch_release_cancel_ping_and_kicked(
     assert websocket.sent[0]["payload"] == {
         **schedule,
         "task_type": "schedule",
+        "task_id": "run-1",
     }
     assert websocket.sent[1]["event"] == "connection.pong"
     assert releases == ["v2"]
@@ -865,4 +1062,84 @@ async def test_resume_ack_requires_ids_and_omits_blank_result(
     }
     assert await plugin.send_resume_notification_ack("n-1", "c-1", 2, "  ")
     assert "result" not in websocket.sent[-1]["payload"]
+    await plugin.aclose()
+
+
+def test_device_name_rides_the_handshake_only_when_configured() -> None:
+    plain = _plugin()._build_websocket_url()
+    assert "device-name=" not in plain
+    named = _plugin(device_name="my worker")._build_websocket_url()
+    assert parse_qs(urlsplit(named).query)["device-name"] == ["my worker"]
+    tunnel = _plugin(device_name="my worker", instance_id="inst-1")._build_websocket_url()
+    query = urlsplit(tunnel).query
+    assert (
+        query.index("instance-id=")
+        < query.index("device-name=my+worker")
+        < query.index("capabilities=")
+    )
+    with pytest.raises(ConfigurationError, match="device_name must not be blank"):
+        _plugin(device_name=" ")
+
+
+@pytest.mark.asyncio
+async def test_read_sync_is_logged_once_then_debug_and_never_answered(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    websocket = FakeWebSocket()
+    plugin = await _started_plugin(monkeypatch, websocket)
+    received: list[dict[str, Any]] = []
+    plugin.on_notification(received.append)
+    caplog.set_level(logging.DEBUG, logger="taiyiagent.collaboration.client")
+    for _ in range(2):
+        websocket.feed("notification.read_sync", {"notification_id": "n-1"})
+    await asyncio.sleep(0.02)
+    assert not websocket.sent and not received
+    records = [r for r in caplog.records if "notification.read_sync" in r.getMessage()]
+    assert [r.levelname for r in records] == ["INFO", "DEBUG"]
+    assert (
+        "Python workers do not implement multi-terminal read-sync consumption"
+        in records[0].getMessage()
+    )
+    assert "role=collaboration_worker, clientId=client-1" in records[1].getMessage()
+    await plugin.aclose()
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (Exception("Unexpected HTTP response status code 401"), "Exception (HTTP 401)"),
+        (OSError("connection reset"), "OSError"),
+        (Exception("handshake failed: timeout"), "Exception"),
+        (Exception("HTTP/ 503"), "Exception (HTTP 503)"),
+        (
+            RuntimeError(
+                "wrapper", ValueError("InvalidStatus: server rejected WebSocket connection")
+            ),
+            "RuntimeError",
+        ),
+    ],
+)
+def test_connection_error_summary_carries_only_class_name_and_status(
+    error: Exception, expected: str
+) -> None:
+    assert connection_error_summary(error) == expected
+
+
+def test_connection_error_summary_reads_the_status_attribute_without_a_message() -> None:
+    error = Exception("secret-key must not appear")
+    error.response = SimpleNamespace(status_code=403)  # type: ignore[attr-defined]
+    assert connection_error_summary(error) == "Exception (HTTP 403)"
+
+
+@pytest.mark.asyncio
+async def test_connect_failure_records_a_sanitized_summary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def connect(url: str, **kwargs: Any) -> FakeWebSocket:
+        raise OSError("Unexpected HTTP response status code 401 for token-1")
+
+    monkeypatch.setattr("taiyiagent.collaboration.client.connect", connect)
+    plugin = _plugin()
+    await plugin.start()
+    await wait_until(lambda: plugin.last_connection_error == "OSError (HTTP 401)")
     await plugin.aclose()

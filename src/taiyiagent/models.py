@@ -38,6 +38,8 @@ class EventType(StrEnum):
 
 class CloseCode(IntEnum):
     NORMAL = 1000
+    # Server draining for a restart: a recoverable disconnect, not an error.
+    SERVICE_RESTART = 1012
     INVALID_PATH = 4000
     AUTH_FAILED = 4001
     INVALID_FIRST_FRAME = 4002
@@ -56,6 +58,7 @@ class CloseCode(IntEnum):
 
 CLOSE_DESCRIPTIONS = {
     1000: "Normal closure",
+    1012: "Service restart (server draining)",
     4000: "Invalid WebSocket endpoint path",
     4001: "Authentication failed",
     4002: "First frame timeout or invalid request",
@@ -203,6 +206,50 @@ class StreamEvent(WireModel):
         return self.is_checkpoint_created and self.checkpoint_pause_reason == "tool_suspend"
 
     @property
+    def checkpoint_status(self) -> str | None:
+        if not self.is_checkpoint_created or not isinstance(self.data, dict):
+            return None
+        value = self.data.get("checkpoint_status")
+        return value if isinstance(value, str) else None
+
+    @property
+    def is_network_freeze_requested(self) -> bool:
+        """Server-initiated network freeze (graceful shutdown): a named
+        ``agent_loop_network_freeze_requested`` message, or the
+        ``network_freezing`` status form. A user pause is never a freeze."""
+        if self.is_message and self.message_name == "agent_loop_network_freeze_requested":
+            return True
+        if not self.is_message or not isinstance(self.data, dict):
+            return False
+        if self.data.get("pause_reason") == "user":
+            return False
+        return any(
+            self.data.get(key) == "network_freezing"
+            for key in ("run_status", "status", "type", "code")
+        )
+
+    @property
+    def is_network_resumable_checkpoint(self) -> bool:
+        """Checkpoint of a network-frozen run that stays auto-resumable
+        (``pause_reason=network`` with explicit ``requires_user_resume=false``).
+        A missing flag stays conservative: older backends never trigger it."""
+        if not self.is_checkpoint_created or self.checkpoint_pause_reason != "network":
+            return False
+        assert isinstance(self.data, dict)
+        return self.data.get("requires_user_resume") is False
+
+    @property
+    def retry_after_seconds(self) -> int | None:
+        """``retry_after`` seconds hint of a freeze/checkpoint event; only a
+        lower bound for the client's own bounded backoff."""
+        if not isinstance(self.data, dict):
+            return None
+        value = self.data.get("retry_after")
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        return value
+
+    @property
     def is_agent_loop_waiting(self) -> bool:
         """Resume reached a checkpoint whose tool results are not all in yet;
         the server follows this message with a ``close``."""
@@ -291,6 +338,10 @@ class ChatRequest(WireModel):
     agent_continue_windows: int | None = Field(default=None, ge=0)
     agent_app_id: str | None = None
     agent_app_owner_id: str | None = None
+    # Session-ownership and acting principal (backend run.py); the agent fills
+    # principal_id lazily from its principal_id_supplier when left unset.
+    principal_id: str | None = None
+    actor_principal_id: str | None = None
     agent_inputs: dict[str, Any] | None = None
     group_id: str | None = None
     master_flow_id: str | None = None
@@ -650,6 +701,11 @@ class RunContext(WireModel):
     # begins it is stale: the resumed run's own terminal close must finalize
     # DONE, not re-trigger the attach-snapshot DISCONNECTED fallback.
     snapshot_consumed: bool = False
+    # Server-initiated network freeze observed on this run and not yet settled.
+    # It outranks a run_finished=true close: the run is frozen at a resumable
+    # checkpoint, not completed.
+    network_freeze_seen: bool = False
+    retry_after_hint_seconds: int | None = None
 
     def begin(self, request: ChatRequest) -> None:
         self.run_id = request.run_id
@@ -677,6 +733,8 @@ class RunContext(WireModel):
         self.snapshot_run_status = None
         self.snapshot_checkpoint_resumable = False
         self.snapshot_consumed = False
+        self.network_freeze_seen = False
+        self.retry_after_hint_seconds = None
 
     def next_recovery_generation(self) -> int:
         self.recovery_generation += 1
@@ -736,6 +794,14 @@ class RunContext(WireModel):
         version = event.data.get("checkpoint_version")
         if isinstance(version, int) and not isinstance(version, bool):
             self.checkpoint_version = version
+        # The freeze fact is recorded whatever the event order (freeze before or
+        # after the checkpoint, or the checkpoint alone when the freeze event was
+        # lost). A user pause checkpoint never matches either predicate.
+        if event.is_network_freeze_requested or event.is_network_resumable_checkpoint:
+            self.network_freeze_seen = True
+            hint = event.retry_after_seconds
+            if hint is not None:
+                self.retry_after_hint_seconds = hint
         status = event.tool_call_status
         if status is not None:
             call_id = _nonblank(status.get("call_id"))
@@ -756,6 +822,19 @@ class RunContext(WireModel):
         elif event.is_agent_loop_waiting:
             self._replace_ids(self.waiting_call_ids, event.data.get("waiting_call_ids"))
             self._replace_ids(self.uncertain_call_ids, event.data.get("uncertain_call_ids"))
+        elif event.is_tool_suspend_checkpoint:
+            # The checkpoint-created event is this run's authoritative suspension
+            # set (Java D-AT-RESUME-RACE-2). A ready checkpoint means the backfill
+            # landed: ids observed waiting earlier on the stream are stale. A
+            # waiting checkpoint seeds the ids so a missed tool_call_status still
+            # leaves a non-empty set. Backends that send no arrays leave the
+            # observed set untouched.
+            if event.checkpoint_status == "ready":
+                self.waiting_call_ids.clear()
+                self.uncertain_call_ids.clear()
+            else:
+                self._replace_ids(self.waiting_call_ids, event.data.get("waiting_call_ids"))
+                self._replace_ids(self.uncertain_call_ids, event.data.get("uncertain_call_ids"))
         elif event.is_run_snapshot:
             # A fresh snapshot is a new observation and supersedes any consumed
             # one; otherwise a stale snapshot_consumed=True (set when an earlier
@@ -780,6 +859,11 @@ class RunContext(WireModel):
                     self.checkpoint_version = snapshot_version
 
     @property
+    def has_outstanding_suspensions(self) -> bool:
+        """Tool calls observed waiting or with an uncertain outcome on this run."""
+        return bool(self.waiting_call_ids or self.uncertain_call_ids)
+
+    @property
     def is_snapshot_resumable(self) -> bool:
         """True when the attach run_snapshot proved the run is frozen at a ready,
         auto-resumable checkpoint (run_status=ready). The attach stream's
@@ -790,6 +874,15 @@ class RunContext(WireModel):
             and self.snapshot_run_status == "ready"
             and not self.snapshot_consumed
         )
+
+    def consume_network_freeze(self) -> None:
+        """Consume the freeze fact: it drove one DISCONNECTED settlement; a
+        later freeze on the resumed run re-arms it via ``update``."""
+        self.network_freeze_seen = False
+
+    def note_retry_after_hint(self, seconds: int) -> None:
+        if seconds >= 0:
+            self.retry_after_hint_seconds = seconds
 
     def consume_snapshot(self) -> None:
         """Mark the attach snapshot consumed: a resume/restart has begun, so its

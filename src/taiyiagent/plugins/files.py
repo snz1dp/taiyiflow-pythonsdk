@@ -13,24 +13,42 @@ from ..errors import redact
 from ..models import ToolCall, ToolResult
 from .definitions import tool_definition
 from .manager import PluginManager
+from .workspace import TEMPORARY_PREFIX, TEMPORARY_SUFFIX, WorkspaceAudit
 
 
 class FilePlugin:
-    def __init__(self, sandbox_root: str | Path, *, max_file_bytes: int = 1_000_000) -> None:
+    def __init__(
+        self,
+        sandbox_root: str | Path,
+        *,
+        max_file_bytes: int = 1_000_000,
+        workspace_audit: WorkspaceAudit | None = None,
+    ) -> None:
         if max_file_bytes <= 0:
             raise ValueError("max_file_bytes must be positive")
         self.root = Path(sandbox_root).expanduser().resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.max_file_bytes = max_file_bytes
+        self.workspace_audit = workspace_audit
 
     async def read_file(self, call: ToolCall, *, root: Path | None = None) -> ToolResult:
         return await asyncio.to_thread(self._read_file, call, self._workspace(root))
 
-    async def write_file(self, call: ToolCall, *, root: Path | None = None) -> ToolResult:
-        return await asyncio.to_thread(self._write_file, call, self._workspace(root))
+    async def write_file(
+        self, call: ToolCall, *, root: Path | None = None, session_id: str = ""
+    ) -> ToolResult:
+        return await asyncio.to_thread(self._write_file, call, self._workspace(root), session_id)
 
-    async def edit_file(self, call: ToolCall, *, root: Path | None = None) -> ToolResult:
-        return await asyncio.to_thread(self._edit_file, call, self._workspace(root))
+    async def edit_file(
+        self, call: ToolCall, *, root: Path | None = None, session_id: str = ""
+    ) -> ToolResult:
+        return await asyncio.to_thread(self._edit_file, call, self._workspace(root), session_id)
+
+    def _mark_snapshot(self, session_id: str, path: Path) -> None:
+        # A write snapshot lets the shell workspace scan attribute later edits of this
+        # file to the session (background tasks report only attributed edits).
+        if self.workspace_audit is not None:
+            self.workspace_audit.mark_snapshot(session_id, path)
 
     async def list_files(self, call: ToolCall, *, root: Path | None = None) -> ToolResult:
         return await asyncio.to_thread(self._list_files, call, self._workspace(root))
@@ -101,7 +119,7 @@ class FilePlugin:
         except Exception as exc:
             return ToolResult.fail(call.id, f"Read failed: {redact(exc)}")
 
-    def _write_file(self, call: ToolCall, root: Path) -> ToolResult:
+    def _write_file(self, call: ToolCall, root: Path, session_id: str = "") -> ToolResult:
         temporary: Path | None = None
         try:
             args = call.arguments_dict
@@ -118,6 +136,7 @@ class FilePlugin:
             if len(content) > self.max_file_bytes:
                 raise ValueError("File exceeds the configured size limit")
             temporary = self._atomic_write(target, content)
+            self._mark_snapshot(session_id, target)
             return ToolResult.ok(
                 call.id,
                 {
@@ -134,7 +153,7 @@ class FilePlugin:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
-    def _edit_file(self, call: ToolCall, root: Path) -> ToolResult:
+    def _edit_file(self, call: ToolCall, root: Path, session_id: str = "") -> ToolResult:
         temporary: Path | None = None
         try:
             args = call.arguments_dict
@@ -193,6 +212,7 @@ class FilePlugin:
                 raise ValueError("File exceeds the configured size limit")
             if not dry_run and after != before:
                 temporary = self._atomic_write(target, after_bytes, before_hash)
+                self._mark_snapshot(session_id, target)
             result: dict[str, Any] = {
                 "status": "applied",
                 "path": str(target),
@@ -278,7 +298,9 @@ class FilePlugin:
     def _atomic_write(
         self, target: Path, content: bytes, expected_before_hash: str | None = None
     ) -> Path:
-        descriptor, temporary_name = tempfile.mkstemp(prefix=".taiyiagent-", dir=target.parent)
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=TEMPORARY_PREFIX, suffix=TEMPORARY_SUFFIX, dir=target.parent
+        )
         temporary = Path(temporary_name)
         try:
             with os.fdopen(descriptor, "wb") as output:
@@ -308,8 +330,13 @@ class FilePlugin:
         return value
 
     @staticmethod
-    def register(manager: PluginManager, sandbox_root: str | Path) -> FilePlugin:
-        plugin = FilePlugin(sandbox_root)
+    def register(
+        manager: PluginManager,
+        sandbox_root: str | Path,
+        *,
+        workspace_audit: WorkspaceAudit | None = None,
+    ) -> FilePlugin:
+        plugin = FilePlugin(sandbox_root, workspace_audit=workspace_audit)
         path_schema = {"path": {"type": "string"}}
         entries = (
             (
@@ -335,7 +362,9 @@ class FilePlugin:
                     "mode": {"type": "string", "enum": ["create", "overwrite", "append"]},
                 },
                 ("path", "content"),
-                lambda context, call: plugin.write_file(call, root=context.workspace),
+                lambda context, call: plugin.write_file(
+                    call, root=context.workspace, session_id=context.session_id
+                ),
             ),
             (
                 "file_edit",
@@ -349,7 +378,9 @@ class FilePlugin:
                     "replace_all": {"type": "boolean"},
                 },
                 ("path", "old_string", "new_string"),
-                lambda context, call: plugin.edit_file(call, root=context.workspace),
+                lambda context, call: plugin.edit_file(
+                    call, root=context.workspace, session_id=context.session_id
+                ),
             ),
             (
                 "list_files",

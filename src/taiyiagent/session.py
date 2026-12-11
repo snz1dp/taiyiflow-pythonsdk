@@ -27,6 +27,7 @@ from .hooks import PermissionHook, SessionHook, StreamHook, ToolExecutionHook, m
 from .models import (
     AgentLoopControlResult,
     ChatRequest,
+    CloseCode,
     EventType,
     RecoveryPolicy,
     ResumableCheckpoint,
@@ -288,6 +289,7 @@ class AgentSession:
             request.input_files = input_files
         request.session_id = self._session_id
         self._agent.request_defaults.apply_to(request)
+        self._agent.apply_principal_default(request)
         request = self._apply_flow_adapter(request)
         request.relation_sessions = normalize_relation_sessions(request.relation_sessions)
         self._apply_identity(request)
@@ -565,6 +567,7 @@ class AgentSession:
         if self._context.options_snapshot is not None:
             request.copy_options_from(self._context.options_snapshot)
         self._agent.request_defaults.apply_to(request)
+        self._agent.apply_principal_default(request)
         request = self._apply_flow_adapter(request)
         self._apply_identity(request)
         return request
@@ -758,10 +761,15 @@ class AgentSession:
                                             SessionState.PAUSED, "Execution requires user resume"
                                         )
                                         return
-                                if event.is_tool_suspend_checkpoint or event.is_agent_loop_waiting:
+                                if event.is_tool_suspend_checkpoint:
                                     # Waiting checkpoint: results arrive externally and
                                     # the platform drives resume (resume_requested). The
                                     # trailing close must not terminate the run as DONE.
+                                    # A ready checkpoint on the same stream supersedes the
+                                    # waiting one (the backfill landed): a run that then
+                                    # closes really finished and settles DONE.
+                                    self._suspension_observed = event.checkpoint_status != "ready"
+                                elif event.is_agent_loop_waiting:
                                     self._suspension_observed = True
                                 server_closed = server_closed or event.is_close
                                 if event.is_error:
@@ -810,7 +818,15 @@ class AgentSession:
                                 await self._events.put_event(event)
                     if self._stream is not stream or self._terminal_notified:
                         return
-                    if self._terminal_stream_error is not None:
+                    # A server-initiated network freeze outranks run_finished=true
+                    # on the close: the run is frozen at a resumable checkpoint, not
+                    # completed. User pause / cancel / tool suspend keep precedence;
+                    # a license terminal error still fails (renewal is required).
+                    freeze_outranks_close = server_closed and self._context.network_freeze_seen
+                    if self._terminal_stream_error is not None and not (
+                        freeze_outranks_close
+                        and not isinstance(self._terminal_stream_error, LicenseError)
+                    ):
                         await self._fail(self._terminal_stream_error)
                         return
                     if server_closed:
@@ -854,6 +870,14 @@ class AgentSession:
                             except _RecoveryFinished:
                                 return
                             continue
+                        elif freeze_outranks_close:
+                            # AUTO recovery / the worker recovery round resumes from
+                            # the checkpoint without replaying the start.
+                            try:
+                                request = await self._disconnected(stream, "network-freeze")
+                            except _RecoveryFinished:
+                                return
+                            continue
                         else:
                             await self._finish(SessionState.DONE, "Execution completed")
                         return
@@ -881,6 +905,15 @@ class AgentSession:
                             f"{self._agent.resume_establish_timeout:g}s"
                         )
                     self._fail_resume_submission(error)
+                    if (
+                        isinstance(error, StreamClosedError)
+                        and error.close_code == CloseCode.SERVICE_RESTART
+                        and self._agent.recovery_policy is RecoveryPolicy.MANUAL
+                    ):
+                        # Server draining for a restart: a recoverable disconnect. Under
+                        # MANUAL the caller attaches/resumes; never a terminal failure.
+                        await self._disconnected(stream, str(error))
+                        return
                     if (
                         self._nonrecoverable(error)
                         or self._agent.recovery_policy is RecoveryPolicy.MANUAL
@@ -927,6 +960,8 @@ class AgentSession:
                 RecoveryError("resume-stream-ended-before-acknowledgement")
             )
         self._state = SessionState.DISCONNECTED
+        # One freeze fact drives exactly one disconnect settlement.
+        self._context.consume_network_freeze()
         self._release_resume_lease()
         await self._notify_stream_close(reason)
         if self._agent.recovery_policy is RecoveryPolicy.MANUAL:
@@ -941,6 +976,8 @@ class AgentSession:
         self, stream: SessionStream, disconnect_cause: Exception | None
     ) -> ChatRequest:
         self._state = SessionState.DISCONNECTED
+        self._context.consume_network_freeze()
+        self._note_draining_retry_after(disconnect_cause)
         self._release_resume_lease()
         last_error = disconnect_cause
         for attempt in range(1, self._agent.recovery_max_attempts + 1):
@@ -951,6 +988,11 @@ class AgentSession:
                 self._agent.recovery_max_backoff,
                 self._agent.recovery_min_backoff * (2 ** (attempt - 1)),
             )
+            # retry_after from a freeze event / 503 server_draining only floors the
+            # bounded backoff; it never shortens it and stays capped by the maximum.
+            hint = self._context.retry_after_hint_seconds
+            if hint is not None:
+                delay = max(delay, min(self._agent.recovery_max_backoff, hint * 1000))
             if delay:
                 await asyncio.sleep(delay)
             if self._stream is not stream or self._terminal_notified:
@@ -1032,6 +1074,7 @@ class AgentSession:
                     await self._fail(exc)
                     raise _RecoveryFinished from exc
                 last_error = exc
+                self._note_draining_retry_after(exc)
         error = RecoveryError("Recovery attempts exhausted")
         if last_error is not None:
             error.__cause__ = last_error
@@ -1234,6 +1277,16 @@ class AgentSession:
             return True
         return isinstance(error, ApiError) and error.status_code in {400, 401, 402, 403, 404, 422}
 
+    def _note_draining_retry_after(self, error: Exception | None) -> None:
+        if (
+            isinstance(error, ApiError)
+            and error.status_code == 503
+            and isinstance(error.detail, dict)
+        ):
+            value = error.detail.get("retry_after")
+            if isinstance(value, int) and not isinstance(value, bool):
+                self._context.note_retry_after_hint(value)
+
     @staticmethod
     def _text(value: dict[str, Any] | None, key: str) -> str | None:
         if value is None:
@@ -1331,6 +1384,7 @@ class AgentSession:
                 log.exception("Session start hook failed")
 
     async def _notify_finish(self) -> None:
+        await self._agent.plugins.finish_session(self.session_id)
         for hook in self._all_session_hooks():
             try:
                 await maybe_await(hook.on_finish(self.session_id))

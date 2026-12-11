@@ -24,6 +24,14 @@ class TaskDispatch:
     request_mode: str
     instance_id: str
     payload: JsonObject
+    # Caller identity (backend _build_dispatch_payload). source_principal_id is a
+    # principal id only for source_principal_type=agent; the user form carries a
+    # raw userid and must never be used as a principal id.
+    target_principal_id: str = ""
+    source_principal_type: str = ""
+    source_principal_id: str = ""
+    # Dispatch attachments (command_payload.files), passed through to input_files.
+    files: tuple[str, ...] | None = None
 
     @classmethod
     def from_payload(cls, payload: JsonObject, task_type: str) -> TaskDispatch:
@@ -54,6 +62,10 @@ class TaskDispatch:
             request_mode=_first_text(command, payload, "request_mode"),
             instance_id=_text(payload, "instance_id"),
             payload=payload,
+            target_principal_id=_first_text(command, payload, "target_principal_id"),
+            source_principal_type=_text(payload, "source_principal_type"),
+            source_principal_id=_text(payload, "source_principal_id"),
+            files=_files(command.get("files")),
         )
 
 
@@ -76,6 +88,28 @@ class TaskCancel:
             version=_integer(payload.get("version")),
             source_principal_type=_text(payload, "source_principal_type"),
             correlation_id=_text(payload, "correlation_id"),
+            cancel_request_id=_text(payload, "cancel_request_id"),
+            cancel_requested_at=_text(payload, "cancel_requested_at"),
+            payload=payload,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduleCancel:
+    """schedule_task.cancel payload (and a schedule_runs.recent entry); the
+    run record id is the cancel anchor because a schedule run has no task id."""
+
+    schedule_id: str
+    run_record_id: str
+    cancel_request_id: str
+    cancel_requested_at: str
+    payload: JsonObject
+
+    @classmethod
+    def from_payload(cls, payload: JsonObject) -> ScheduleCancel:
+        return cls(
+            schedule_id=_text(payload, "schedule_id"),
+            run_record_id=_text(payload, "run_record_id"),
             cancel_request_id=_text(payload, "cancel_request_id"),
             cancel_requested_at=_text(payload, "cancel_requested_at"),
             payload=payload,
@@ -118,6 +152,13 @@ class ResumeRequest:
             expires_at=expires_at or None,
             payload=payload,
         )
+
+
+def _files(value: object) -> tuple[str, ...] | None:
+    if not isinstance(value, list):
+        return None
+    files = tuple(item.strip() for item in value if isinstance(item, str) and item.strip())
+    return files or None
 
 
 def _text(payload: JsonObject, field: str) -> str:

@@ -11,15 +11,26 @@ from dataclasses import dataclass, field
 from importlib import import_module
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import urljoin, urlsplit
 
 from ..errors import redact
 from ..models import ToolCall, ToolResult
 from ..plugins.definitions import tool_definition
 from ..plugins.manager import PluginManager, ToolExecutionContext
 from ..plugins.media import ImageUnderstandingService
-from ..transport import RestClient
+from ..transport import ConfigClient, RestClient
+from .login_gate import is_login_gate
 from .network import BrowserNetworkPolicy
 from .settings import BrowserMode, BrowserSettings
+
+LOGIN_GATE_HINT = (
+    "[系统提示] 当前页面（{url}）看起来是登录或授权页面，"
+    "需要用户本人完成登录、授权或扫码。"
+    "请不要填写或猜测账号、密码、验证码；"
+    "如果后续操作依赖登录状态，请调用 request_user_action 工具，"
+    "说明原因并附上该页面地址，等用户完成后再继续。"
+)
+SSO_LOGIN_URL_RETRY_SECONDS = 30.0
 
 PREFIX = "taiyiflow-in-chrome__"
 DOM_GENERATION_SCRIPT = """(()=>{if(!window.__taiyiflowDomGeneration){
@@ -68,6 +79,12 @@ class BrowserRuntime:
         if settings.mode is BrowserMode.DISABLED:
             raise ValueError("Disabled browser settings cannot create a runtime")
         self.settings = settings
+        self._rest = rest_client
+        self._config_sso_login_url: str | None = None
+        self._config_sso_login_url_resolved = False
+        self._config_sso_login_url_retry_at = 0.0
+        # Dedicated lock: the probe runs inside actions that already hold _lock.
+        self._sso_lock = asyncio.Lock()
         self.network_policy = BrowserNetworkPolicy(settings)
         self.image_understanding = ImageUnderstandingService(rest_client)
         self._sessions: dict[str, _SessionPages] = {}
@@ -347,7 +364,7 @@ class BrowserRuntime:
 
     async def _tabs_create(
         self, context: ToolExecutionContext, arguments: Mapping[str, Any]
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | str:
         session = await self._session(context, create=True)
         assert session is not None
         if len(session.tabs) >= self.settings.max_pages_per_session:
@@ -356,14 +373,16 @@ class BrowserRuntime:
         await self._navigate_tab(tab, _text(arguments, "url", "about:blank"))
         if _boolean_value(arguments, "activate", True):
             session.active_tab = tab.id
-        return await self._tab_json(tab, session.active_tab)
+        return await self._with_login_gate_hint(tab, await self._tab_json(tab, session.active_tab))
 
     async def _navigate(
         self, context: ToolExecutionContext, arguments: Mapping[str, Any]
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | str:
         tab = await self._tab(context, arguments, create=True)
         await self._navigate_tab(tab, _text(arguments, "url", ""))
-        return await self._tab_json(tab, tab.session.active_tab)
+        return await self._with_login_gate_hint(
+            tab, await self._tab_json(tab, tab.session.active_tab)
+        )
 
     async def _set_view_size(
         self, context: ToolExecutionContext, arguments: Mapping[str, Any]
@@ -410,11 +429,65 @@ class BrowserRuntime:
 
     async def _click(
         self, context: ToolExecutionContext, arguments: Mapping[str, Any]
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | str:
         tab = await self._tab(context, arguments, create=False)
         locator = await self._locator(tab, arguments)
         await locator.click(timeout=self._timeout_ms())
-        return {"clicked": True}
+        return await self._with_login_gate_hint(tab, {"clicked": True})
+
+    async def _with_login_gate_hint(
+        self, tab: _Tab, result: dict[str, Any]
+    ) -> dict[str, Any] | str:
+        """Read-only login-page probe: append a hint to the result; never fail the action."""
+        if not self.settings.login_gate_detection:
+            return result
+        try:
+            url = tab.page.url
+            if not is_login_gate(
+                url, self.settings.login_path_patterns, await self._resolved_sso_login_url()
+            ):
+                return result
+            serialized = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+            return serialized + "\n\n" + LOGIN_GATE_HINT.format(url=url)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return result
+
+    async def _resolved_sso_login_url(self) -> str | None:
+        """Explicit setting wins; otherwise read /config xeai_sso_login_url once.
+
+        A failed lookup is not retried for 30 seconds.
+        """
+        if self.settings.sso_login_url is not None:
+            return self._absolutize(self.settings.sso_login_url)
+        if self._config_sso_login_url_resolved:
+            return self._config_sso_login_url
+        async with self._sso_lock:
+            if self._config_sso_login_url_resolved:
+                return self._config_sso_login_url
+            if time.monotonic() < self._config_sso_login_url_retry_at:
+                return None
+            try:
+                config = await ConfigClient(self._rest).get_service_config()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._config_sso_login_url_retry_at = time.monotonic() + SSO_LOGIN_URL_RETRY_SECONDS
+                return None
+            self._config_sso_login_url = self._absolutize(config.sso_login_url())
+            self._config_sso_login_url_resolved = True
+            return self._config_sso_login_url
+
+    def _absolutize(self, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            if urlsplit(value).scheme:
+                return value
+            return urljoin(self._rest.base_url.rstrip("/") + "/", value)
+        except ValueError:
+            return None
 
     async def _type(
         self, context: ToolExecutionContext, arguments: Mapping[str, Any]

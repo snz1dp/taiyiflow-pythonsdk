@@ -4,12 +4,12 @@ import asyncio
 import logging
 import time
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Protocol
 
-from ..collaboration import TaskCancel, TaskDispatch
+from ..collaboration import ScheduleCancel, TaskCancel, TaskDispatch
 from ..errors import ConfigurationError, ReportConflictError, TransportError, redact
 from ..transport import CollaborationTaskClient, JsonObject, JsonValue, RestClient, ScheduleClient
 from .auth import WorkerAuth
@@ -41,8 +41,13 @@ class TaskTimeoutError(Exception):
     The backend asyncio.wait_for only covers server-routed schedules; WS
     dispatched tasks rely on the client's own budget. The handler interrupts
     local execution and raises this so TaskExecutor reports the ``timeout``
-    terminal status instead of ``failed``.
+    terminal status instead of ``failed``. ``duration_ms`` is the measured
+    run time reported alongside the terminal status.
     """
+
+    def __init__(self, message: str = "", duration_ms: int = 0) -> None:
+        super().__init__(message)
+        self.duration_ms = duration_ms
 
 
 class TaskDetachedError(Exception):
@@ -83,6 +88,25 @@ surface as REPORT_UNKNOWN for flush_unknown_reports() compensation, never a
 silent drop (Java 0a75f3a CancelledStatusSender parity).
 """
 
+ScheduleStatusSender = Callable[["ScheduleStatusReport"], Awaitable[None]]
+"""Sends a schedule run report over the collaboration WS (Java S-7).
+
+Must raise when undeliverable (no plugin / disconnected socket): the report
+then surfaces as REPORT_UNKNOWN for flush_unknown_reports() compensation after
+connection.ready, never as a silent drop.
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduleStatusReport:
+    schedule_id: str
+    run_record_id: str
+    status: str
+    result: JsonObject | None = None
+    error: str | None = None
+    duration_ms: int | None = None
+    cancel_request_id: str | None = None
+
 
 class WorkerTaskHandler(Protocol):
     def execute(
@@ -110,7 +134,7 @@ class TaskReporter(Protocol):
 
     async def failure(self, task: TaskDispatch, error: str) -> None: ...
 
-    async def timeout(self, task: TaskDispatch, error: str) -> None:
+    async def timeout(self, task: TaskDispatch, error: str, duration_ms: int = 0) -> None:
         """Client-side budget exhaustion (Phase 20.4, S-10). Only schedule run
         records accept the ``timeout`` terminal status; other tasks fall back
         to failure so custom reporters keep working unchanged."""
@@ -131,6 +155,7 @@ class _Execution:
     pause_requested: bool = False
     cancel_request_id: str = ""
     pending_status: str | None = None
+    pending_duration_ms: int = 0
     pending_result: JsonValue = None
     pending_error: str | None = None
     result: JsonValue = None
@@ -290,7 +315,7 @@ class TaskExecutor:
         except TaskTimeoutError as exc:
             if execution.cancel_requested:
                 return await self._complete_cancellation(execution)
-            return await self._complete_timeout(execution, str(exc))
+            return await self._complete_timeout(execution, str(exc), exc.duration_ms)
         except TaskDetachedError:
             # Local shutdown detach: never report a terminal status; the
             # platform run stays RUNNING for restart re-adoption.
@@ -328,6 +353,13 @@ class TaskExecutor:
         execution = self._executions.get(_task_key(task))
         return execution.state if execution is not None else None
 
+    def state_of_task_id(self, task_id: str) -> TaskExecutionState | None:
+        """Local state of a collaboration task id; None when this worker has no record."""
+        if not task_id.strip():
+            return None
+        execution = self._executions.get(f"task:{task_id}")
+        return execution.state if execution is not None else None
+
     async def register_control(self, task: TaskDispatch, control: TaskControl) -> None:
         execution = self._executions.get(_task_key(task))
         if execution is None or execution.task is not task:
@@ -362,31 +394,54 @@ class TaskExecutor:
     async def cancel(self, cancel: TaskCancel) -> bool:
         if not cancel.task_id.strip():
             return False
-        key = f"task:{cancel.task_id}"
+        return await self._cancel_key(
+            f"task:{cancel.task_id}", cancel.version, cancel.cancel_request_id
+        )
+
+    async def schedule_cancel(self, cancel: ScheduleCancel) -> bool:
+        """Platform cancel of a schedule run, anchored on run_record_id (D6).
+
+        A cancel that arrives before the dispatch is remembered and replayed by
+        prepare(), so the run is refused instead of started."""
+        if not cancel.run_record_id.strip():
+            return False
+        return await self._cancel_key(
+            f"schedule:{cancel.run_record_id}", 0, cancel.cancel_request_id
+        )
+
+    async def _cancel_key(self, key: str, version: int, cancel_request_id: str) -> bool:
         execution = self._executions.get(key)
         if execution is None:
-            self._put_pending_cancel(key, cancel)
+            self._put_pending_cancel(
+                key,
+                TaskCancel(
+                    task_id="",
+                    task_kind="",
+                    version=version,
+                    source_principal_type="",
+                    correlation_id="",
+                    cancel_request_id=cancel_request_id,
+                    cancel_requested_at="",
+                    payload={},
+                ),
+            )
             execution = self._executions.get(key)
             if execution is None:
                 return True
         self._pending_cancels.pop(key, None)
         async with execution.lock:
-            if (
-                cancel.version > 0
-                and execution.task.version > 0
-                and cancel.version < execution.task.version
-            ):
+            if version > 0 and execution.task.version > 0 and version < execution.task.version:
                 return False
-            if cancel.cancel_request_id and cancel.cancel_request_id == execution.cancel_request_id:
+            if cancel_request_id and cancel_request_id == execution.cancel_request_id:
                 return True
             if execution.state is TaskExecutionState.CANCELLED:
                 return True
-            if cancel.version > execution.task.version:
-                execution.task = replace(execution.task, version=cancel.version)
+            if version > execution.task.version:
+                execution.task = replace(execution.task, version=version)
             if execution.terminal:
                 return False
             execution.cancel_requested = True
-            execution.cancel_request_id = cancel.cancel_request_id
+            execution.cancel_request_id = cancel_request_id
         if not execution.handler_started:
             if execution.runner is not None:
                 execution.runner.cancel()
@@ -434,7 +489,18 @@ class TaskExecutor:
 
     async def cancel_all(self, request_prefix: str) -> None:
         for execution in list(self._executions.values()):
-            if execution.terminal or execution.task.task_type == "schedule":
+            if execution.terminal:
+                continue
+            if execution.task.task_type == "schedule":
+                await self.schedule_cancel(
+                    ScheduleCancel(
+                        schedule_id=execution.task.schedule_id,
+                        run_record_id=execution.task.run_record_id,
+                        cancel_request_id=f"{request_prefix}:{execution.key}",
+                        cancel_requested_at="",
+                        payload={},
+                    )
+                )
                 continue
             cancel = TaskCancel(
                 task_id=execution.task.task_id,
@@ -504,7 +570,9 @@ class TaskExecutor:
             elif execution.pending_status == "failed":
                 await self._complete_failure(execution, execution.pending_error or "")
             elif execution.pending_status == "timeout":
-                await self._complete_timeout(execution, execution.pending_error or "")
+                await self._complete_timeout(
+                    execution, execution.pending_error or "", execution.pending_duration_ms
+                )
             elif execution.pending_status == "cancelled":
                 await self._complete_cancellation(execution)
 
@@ -604,18 +672,21 @@ class TaskExecutor:
         self,
         execution: _Execution,
         error: str,
+        duration_ms: int = 0,
     ) -> TaskExecutionState:
         async with execution.lock:
             if execution.terminal or execution.cancel_requested:
                 return execution.state
             execution.pending_status = "timeout"
+            execution.pending_duration_ms = duration_ms
             execution.pending_result = None
             execution.pending_error = redact(error) or "Task execution timed out"
             execution.error = execution.pending_error
             try:
-                await self._reporter.timeout(execution.task, execution.pending_error)
+                await self._reporter.timeout(execution.task, execution.pending_error, duration_ms)
                 execution.state = TaskExecutionState.TIMEOUT
                 execution.pending_status = None
+                execution.pending_duration_ms = 0
                 execution.pending_error = None
             except Exception:
                 execution.state = TaskExecutionState.REPORT_UNKNOWN
@@ -655,12 +726,14 @@ class PlatformTaskReporter:
         *,
         timeout: float = 30.0,
         rest: RestClient | None = None,
+        credential_headers: Mapping[str, str] | None = None,
     ) -> None:
         self._auth = auth
         self._rest = rest or RestClient(
             base_url,
             access_token=auth.access_token,
             timeout=timeout,
+            credential_headers=credential_headers,
         )
         self._tasks = CollaborationTaskClient(self._rest)
         self._schedules = ScheduleClient(self._rest)
@@ -674,10 +747,21 @@ class PlatformTaskReporter:
         # raises into REPORT_UNKNOWN so flush_unknown_reports() retries after
         # connection.ready instead of silently dropping the confirmation.
         self._cancelled_status_sender: CancelledStatusSender | None = None
+        self._schedule_status_sender: ScheduleStatusSender | None = None
 
     def set_cancelled_status_sender(self, sender: CancelledStatusSender) -> PlatformTaskReporter:
         """Wire the collaboration-WS sender for cancelled terminal confirmation."""
         self._cancelled_status_sender = sender
+        return self
+
+    def set_schedule_status_sender(self, sender: ScheduleStatusSender) -> PlatformTaskReporter:
+        """Wire the collaboration-WS sender for schedule run reports (Java S-7).
+
+        Once wired, schedule reports travel over the WS only; a failed WS send
+        raises (REPORT_UNKNOWN) instead of falling back to REST, so a report is
+        never delivered twice on two channels.
+        """
+        self._schedule_status_sender = sender
         return self
 
     async def acknowledged(self, task: TaskDispatch) -> None:
@@ -720,7 +804,7 @@ class PlatformTaskReporter:
             return
         await self._report_task(task, "failed", detail=message)
 
-    async def timeout(self, task: TaskDispatch, error: str) -> None:
+    async def timeout(self, task: TaskDispatch, error: str, duration_ms: int = 0) -> None:
         message = redact(error) or "Task execution timed out"
         if _is_schedule(task):
             # Only schedule run records accept the timeout terminal status
@@ -729,6 +813,7 @@ class PlatformTaskReporter:
             await self._report_schedule(
                 task,
                 {"status": "timeout", "error_message": message},
+                duration_ms=duration_ms,
             )
             return
         await self.failure(task, message)
@@ -817,9 +902,35 @@ class PlatformTaskReporter:
 
         await self._auth.execute_with_retry(report)
 
-    async def _report_schedule(self, task: TaskDispatch, report: JsonObject) -> None:
+    async def _report_schedule(
+        self,
+        task: TaskDispatch,
+        report: JsonObject,
+        *,
+        duration_ms: int | None = None,
+    ) -> None:
         if not task.run_record_id.strip():
             raise ConfigurationError("Schedule reporting requires run_record_id")
+        sender = self._schedule_status_sender
+        if sender is not None:
+            status_payload = report.get("status_payload")
+            result = report.get("result_payload")
+            await sender(
+                ScheduleStatusReport(
+                    schedule_id=task.schedule_id,
+                    run_record_id=task.run_record_id,
+                    status=_text(report, "status"),
+                    result=result if isinstance(result, dict) else None,
+                    error=_text(report, "error_message") or None,
+                    duration_ms=duration_ms,
+                    cancel_request_id=(
+                        _text(status_payload, "cancel_request_id")
+                        if isinstance(status_payload, dict)
+                        else ""
+                    ),
+                )
+            )
+            return
         await self._auth.execute_with_retry(
             lambda: _discard(self._schedules.report(task.run_record_id, report))
         )

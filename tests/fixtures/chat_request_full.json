@@ -30,6 +30,8 @@
   "agent_continue_windows": 1,
   "agent_app_id": "app-0001",
   "agent_app_owner_id": "owner-0001",
+  "principal_id": "principal-0001",
+  "actor_principal_id": "actor-0001",
   "agent_inputs": {"key": "value"},
   "group_id": "group-0001",
   "master_flow_id": "flow-master",

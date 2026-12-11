@@ -10,7 +10,12 @@ from typing import Any, Protocol
 
 from ..errors import redact
 from ..models import ToolCall, ToolResult
-from ..transport.capabilities import ScheduleClient
+from ..transport.capabilities import (
+    MAX_NOTICE_TTL_SECONDS,
+    NOTICE_CHANNELS,
+    NOTICE_INTENTS,
+    ScheduleClient,
+)
 from ..transport.config import FlowMetadata
 from ..transport.rest import RestClient
 from .definitions import tool_definition
@@ -35,8 +40,15 @@ _SCHEDULE_FIELDS = frozenset(
         "timezone",
         "effective_start_at",
         "effective_end_at",
+        "action_kind",
+        "notice_payload",
     }
 )
+# Notice payload keys the backend notice router consumes (S-14); others are dropped.
+_NOTICE_STRING_FIELDS = frozenset(
+    {"target_principal_id", "title", "dedup_key", "channel", "intent"}
+)
+_ACTION_KINDS = ("agent_prompt", "notice", "voice_broadcast")
 # Extension option keys persisted inside metadata_payload, aligned with Electron
 # SCHEDULE_OPTION_KEYS (schedule-tool-handle.js).
 _SCHEDULE_OPTION_KEYS = ("timeout_seconds", "session_mode", "mcp_server_ids", "skill_names")
@@ -61,6 +73,8 @@ _SCHEDULE_PROPERTIES: dict[str, Any] = {
     "skill_names": {"type": "array", "items": {"type": "string"}},
     "reasoning": {"type": "boolean"},
     "model": {"type": "string"},
+    "action_kind": {"type": "string", "enum": list(_ACTION_KINDS)},
+    "notice_payload": {"type": "object"},
 }
 
 
@@ -80,9 +94,12 @@ class ScheduleRoute:
     client_type: str | None = None
     client_id: str | None = None
     device_id: str | None = None
+    # Source principal for notice / voice_broadcast schedules (S-14); unset lets
+    # the backend resolve the default for the calling account.
+    principal_id: str | None = None
 
     def __post_init__(self) -> None:
-        for name in ("client_type", "client_id", "device_id"):
+        for name in ("client_type", "client_id", "device_id", "principal_id"):
             value = getattr(self, name)
             normalized = value.strip() if isinstance(value, str) and value.strip() else None
             object.__setattr__(self, name, normalized)
@@ -129,7 +146,19 @@ class ScheduleTools:
             _validate_schedule(arguments)
             _validate_existing_session(arguments)
             self._require_route()
+            # S-14: notice / voice_broadcast schedules carry action_kind and a
+            # normalized notice_payload as backend columns; the prompt defaults
+            # to the notice text because the backend requires a non-blank prompt.
+            action_kind = _action_kind(arguments, "agent_prompt")
             payload = _schedule_payload(arguments)
+            if action_kind == "agent_prompt":
+                payload.pop("notice_payload", None)
+            else:
+                notice = _normalize_notice_payload(arguments.get("notice_payload"), action_kind)
+                payload["notice_payload"] = notice
+                payload["action_kind"] = action_kind
+                if not str(payload.get("prompt") or "").strip():
+                    payload["prompt"] = notice["text"]
             # S-5: default the working directory to the trusted session workspace
             # so an LLM omission never leaves the execution directory empty.
             if not str(payload.get("working_directory") or "").strip():
@@ -180,7 +209,9 @@ class ScheduleTools:
                 "reasoning" in arguments or "model" in arguments
             )
             touches_session = "session_mode" in arguments or "session_id" in arguments
-            if not payload and not has_options and not touches_session:
+            touches_action = "action_kind" in arguments or "notice_payload" in arguments
+            existing: dict[str, Any] | None = None
+            if not payload and not has_options and not touches_session and not touches_action:
                 raise ValueError("No schedule fields were supplied")
             if has_options or touches_session:
                 # S-3: metadata_payload is replaced wholesale by the backend; read
@@ -191,7 +222,8 @@ class ScheduleTools:
                 # inside this window can be overwritten. Electron has the same
                 # window; a cross-SDK fix needs backend merge semantics or
                 # optimistic locking and is tracked separately.
-                existing = await self.schedules.get(schedule_id)
+                fetched = await self.schedules.get(schedule_id)
+                existing = fetched if isinstance(fetched, dict) else None
                 saved = existing.get("metadata_payload") if isinstance(existing, dict) else None
                 metadata = deepcopy(saved) if isinstance(saved, dict) else {}
                 if has_options:
@@ -233,6 +265,56 @@ class ScheduleTools:
                         )
             else:
                 _validate_existing_session(arguments)
+            if touches_action:
+                # S-14: validate the action_kind transition against the saved
+                # task; the backend rejects a notice task without a payload and
+                # an agent_prompt task carrying one.
+                # argument errors are rejected before the saved task is read.
+                explicit_kind = arguments.get("action_kind")
+                if isinstance(explicit_kind, str) and explicit_kind.strip():
+                    final_kind = _action_kind(arguments, "agent_prompt")
+                    if final_kind == "agent_prompt" and arguments.get("notice_payload") is not None:
+                        raise ValueError(
+                            "notice_payload is only valid for notice/voice_broadcast schedules"
+                        )
+                else:
+                    final_kind = ""
+                if existing is None:
+                    needs_saved = final_kind == "" or "notice_payload" not in arguments
+                    if (
+                        final_kind == "agent_prompt"
+                        and not str(payload.get("prompt") or "").strip()
+                    ):
+                        needs_saved = True
+                    if needs_saved:
+                        fetched = await self.schedules.get(schedule_id)
+                        existing = fetched if isinstance(fetched, dict) else None
+                saved_task = existing if isinstance(existing, dict) else {}
+                if not final_kind:
+                    saved_kind = saved_task.get("action_kind")
+                    final_kind = _action_kind(
+                        arguments,
+                        saved_kind
+                        if isinstance(saved_kind, str) and saved_kind.strip()
+                        else "agent_prompt",
+                    )
+                if final_kind == "agent_prompt":
+                    payload["notice_payload"] = None
+                    if not str(payload.get("prompt") or "").strip():
+                        saved_prompt = str(saved_task.get("prompt") or "")
+                        if not saved_prompt.strip():
+                            raise ValueError(
+                                "prompt is required when switching a schedule to agent_prompt"
+                            )
+                        payload["prompt"] = saved_prompt
+                else:
+                    payload["notice_payload"] = _normalize_notice_payload(
+                        arguments["notice_payload"]
+                        if "notice_payload" in arguments
+                        else saved_task.get("notice_payload"),
+                        final_kind,
+                    )
+                payload["action_kind"] = final_kind
             payload["flow_id"] = _flow_id(context)
             self._apply_route(payload)
         except Exception as exc:
@@ -290,7 +372,10 @@ class ScheduleTools:
         payload["client_type"] = self.route.client_type
         payload.pop("client_id", None)
         payload.pop("device_id", None)
+        payload.pop("principal_id", None)
         payload.update(self.route.query())
+        if self.route.principal_id is not None:
+            payload["principal_id"] = self.route.principal_id
 
     @staticmethod
     async def _run(call: ToolCall, operation: Callable[[], Awaitable[Any]]) -> ToolResult:
@@ -681,6 +766,55 @@ def _validate_answers(
             normalized.append(value)
         answers[identifier] = normalized
     return answers
+
+
+def _action_kind(arguments: Mapping[str, Any], fallback: str) -> str:
+    value = arguments.get("action_kind")
+    kind = value.strip() if isinstance(value, str) and value.strip() else fallback
+    if kind not in _ACTION_KINDS:
+        raise ValueError("action_kind must be agent_prompt, notice, or voice_broadcast")
+    return kind
+
+
+def _normalize_notice_payload(source: object, action_kind: str) -> dict[str, Any]:
+    """Whitelist the notice fields (S-14); unknown keys are dropped instead of
+    being persisted (the backend notice_payload is a free-form dict)."""
+    if not isinstance(source, Mapping):
+        raise ValueError(f"notice_payload object is required for {action_kind} schedules")
+    raw_text = source.get("text")
+    text = raw_text.strip() if isinstance(raw_text, str) else ""
+    if not text:
+        raise ValueError("notice_payload.text is required")
+    notice: dict[str, Any] = {"text": text}
+    for key, value in source.items():
+        if key == "text" or value is None:
+            continue
+        if key in _NOTICE_STRING_FIELDS:
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"notice_payload.{key} must be a non-empty string")
+            normalized = value.strip()
+            if key == "channel" and normalized not in NOTICE_CHANNELS:
+                raise ValueError("notice_payload.channel must be auto, desktop_ws, voice, or inbox")
+            if key == "intent" and normalized not in NOTICE_INTENTS:
+                raise ValueError(
+                    "notice_payload.intent must be info, reminder, task_result, ask, or report"
+                )
+            notice[key] = normalized
+        elif key == "ttl_seconds":
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or not 1 <= value <= MAX_NOTICE_TTL_SECONDS
+            ):
+                raise ValueError(
+                    f"notice_payload.ttl_seconds must be between 1 and {MAX_NOTICE_TTL_SECONDS}"
+                )
+            notice[key] = value
+        elif key == "deliver_when_offline":
+            if not isinstance(value, bool):
+                raise ValueError("notice_payload.deliver_when_offline must be a boolean")
+            notice[key] = value
+    return notice
 
 
 def _schedule_payload(arguments: Mapping[str, Any]) -> dict[str, Any]:
