@@ -329,9 +329,10 @@ class CollaborationPlugin:
         return await self._send_envelope("session.update", {"session_id": self._session_id})
 
     async def fetch_recent_notifications(self, limit: int, cursor: str | None = None) -> bool:
-        """Request unread recent notifications; the platform replies notification.recent.
+        """Request unread, unacknowledged recent notifications; the platform replies notification.recent.
 
-        The reply is chained along next_cursor, at most 20 pages per request.
+        The reply is chained along next_cursor, at most 20 pages per request. Backends without
+        unacked_only support ignore the field and filter by unread_only only.
         """
         if not 1 <= limit <= 100:
             raise ValueError("limit must be within 1..100")
@@ -339,7 +340,7 @@ class CollaborationPlugin:
         return await self._request_notification_page(limit, cursor)
 
     async def _request_notification_page(self, limit: int, cursor: str | None) -> bool:
-        payload: JsonObject = {"limit": limit, "unread_only": True}
+        payload: JsonObject = {"limit": limit, "unread_only": True, "unacked_only": True}
         if cursor is not None and cursor.strip():
             payload["cursor"] = cursor
         self._notification_replay_limit = limit

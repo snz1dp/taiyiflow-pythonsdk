@@ -320,7 +320,7 @@ async def on_connection_ready(payload: dict) -> None:
     await collaboration.fetch_recent_notifications(50)
 ```
 
-`fetch_recent_notifications(limit, cursor=None)` 固定带 `unread_only: true`，只请求未读投递。平台的回复按最旧优先分页，单取一页会漏掉最新的未读，所以插件收到 `notification.recent` 后检查 `next_cursor`：
+`fetch_recent_notifications(limit, cursor=None)` 固定带 `unread_only: true` 和 `unacked_only: true`，即只请求尚未回执的投递。回执与已读是两个独立状态：数字员工处理完通知后只回执、不标记已读，因此只按已读过虑会让已处理的通知在每次重连时被重复补投，积压超过 20 页时最新的通知反而取不到。不支持 `unacked_only` 的旧版后端会忽略该字段，退回只按已读过虑。平台的回复按最旧优先分页，单取一页会漏掉最新的投递，所以插件收到 `notification.recent` 后检查 `next_cursor`：
 
 - `next_cursor` 为空，或等于本次请求使用的游标：停止，避免死循环。
 - 否则以新游标请求下一页，**单次请求最多 20 页**。到达上限时记一条告警，此时最新的未读投递没有被补回。
