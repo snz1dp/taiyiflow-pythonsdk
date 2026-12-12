@@ -1106,6 +1106,7 @@ Q26=A 推翻本文第 469、836、1156 行「扫描 edit 补报归属过滤—�
 | 27 | （2026-12-12 Java `61aa9e6` 跟进）网关登录重定向判定与 `login-path-patterns` | `test_worker_support_coverage.py` | 失效凭证下网关返回 302 且 `Location` 指向 `/login/index.html?...&token=...` 时恰好换牌一次、错误信息不含 token；后端自身的 307（斜杠规范化）保持 307 且不换牌；配置自定义登录路径后指向该路径的重定向按凭证失效处理 | 待执行 | 待执行 |
 | 28 | （2026-12-12 Java `f85c875` 跟进）恢复通知回执 REST 优先与通知补投翻页 | `test_collaboration.py` | `POST /api/v1/run/checkpoints/{checkpoint_id}/resume-notification-ack` 由发起恢复的终端确认后平台停止重投，其他终端确认得 403；协同 WS 掉线期间回执仍可经 REST 送达且不被重复处理；离线未读通知超过 50 条时沿 `next_cursor` 补投到最新一条，超过 20 页的部分有告警 | 待执行 | 待执行 |
 | 29 | （2026-12-12 Java `f85c875`/`8ec6e70` 跟进）cancelled 终态确认 REST feedback 优先 | `test_worker_tasks_coverage.py` | `POST /api/v1/agents/client/collaborations/{task_id}/feedback`（`event=status`、`status=cancelled`、`client_id`、`device_id`）后任务快照为 cancelled 且不再经 WS 重复发送；接口被拒或受理后快照未流转时回落 WS `task.status`；令牌过期时 401 触发一次换牌重试而不回落 WS | 待执行 | 待执行 |
+| 30 | （2026-12-12 后端 `522a57cf6d` 跟进）重连通知补投只拉未回执（请求带 `unacked_only: true`）；专用联调用例尚未编写，执行前需在 `tests/integration/test_collaboration.py` 补充 | `test_collaboration.py` | 已回执但未读的通知不在 `notification.recent` 中返回，不再交给 `on_notification`；未回执的通知照常按最旧优先补投；连接不支持该字段的后端（`522a57cf6d` 之前）时请求被接受，补投结果与此前相同 | 待执行 | 待执行 |
 
 联调通过前，对应阶段标记“待联调”，不得仅凭单元测试宣称完整兼容。
 
