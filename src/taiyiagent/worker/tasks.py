@@ -10,7 +10,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Protocol
 
 from ..collaboration import ScheduleCancel, TaskCancel, TaskDispatch
-from ..errors import ConfigurationError, ReportConflictError, TransportError, redact
+from ..errors import ApiError, ConfigurationError, ReportConflictError, TransportError, redact
 from ..transport import CollaborationTaskClient, JsonObject, JsonValue, RestClient, ScheduleClient
 from .auth import WorkerAuth
 
@@ -747,11 +747,22 @@ class PlatformTaskReporter:
         # raises into REPORT_UNKNOWN so flush_unknown_reports() retries after
         # connection.ready instead of silently dropping the confirmation.
         self._cancelled_status_sender: CancelledStatusSender | None = None
+        self._cancelled_feedback_identity: tuple[str, str] | None = None
         self._schedule_status_sender: ScheduleStatusSender | None = None
 
     def set_cancelled_status_sender(self, sender: CancelledStatusSender) -> PlatformTaskReporter:
         """Wire the collaboration-WS sender for cancelled terminal confirmation."""
         self._cancelled_status_sender = sender
+        return self
+
+    def set_cancelled_feedback_identity(
+        self, client_id: str, device_id: str
+    ) -> PlatformTaskReporter:
+        """Enable the REST feedback channel for cancelled confirmation.
+
+        Without an identity the confirmation only uses the WS sender.
+        """
+        self._cancelled_feedback_identity = (client_id, device_id)
         return self
 
     def set_schedule_status_sender(self, sender: ScheduleStatusSender) -> PlatformTaskReporter:
@@ -828,20 +839,35 @@ class PlatformTaskReporter:
                 },
             )
             return
-        # D-AI4-CANCEL: REST PATCH rejects cancelled (422); the confirmation
-        # goes over the collaboration WS task.status. Read the REST snapshot
-        # first for an idempotent short-circuit (already cancelled with the
-        # same cancel_request_id); a missing sender or unavailable WS raises
+        # D-AI4-CANCEL: REST PATCH rejects cancelled (422). The confirmation
+        # goes over REST POST .../feedback (Java f85c875), falling back to the
+        # collaboration WS task.status. Read the REST snapshot first for an
+        # idempotent short-circuit (already cancelled with the same
+        # cancel_request_id); when both channels are unusable the call raises
         # so TaskExecutor records REPORT_UNKNOWN and flush_unknown_reports()
         # retries after connection.ready.
         if not task.task_id.strip():
             raise ConfigurationError("Platform reporting requires task_id")
 
         async def report() -> None:
-            snapshot = _object(await self._tasks.get(task.task_id))
-            if _matches_terminal(snapshot, "cancelled", None, cancel_request_id):
-                return
-            _require_mutable(snapshot, task.task_id, "cancelled")
+            for attempt in range(2):
+                snapshot = _object(await self._tasks.get(task.task_id))
+                if _matches_terminal(snapshot, "cancelled", None, cancel_request_id):
+                    return
+                _require_mutable(snapshot, task.task_id, "cancelled")
+                if self._cancelled_feedback_identity is None:
+                    break
+                try:
+                    if await self._report_cancelled_over_rest(
+                        task.task_id, snapshot, cancel_request_id
+                    ):
+                        return
+                    break
+                except ApiError as exc:
+                    # 409: the task changed under us; re-read once. 401 is
+                    # left to execute_with_retry (a refresh may fix it).
+                    if exc.status_code != 409 or attempt == 1:
+                        raise
             sender = self._cancelled_status_sender
             if sender is None:
                 raise TransportError(
@@ -855,6 +881,35 @@ class PlatformTaskReporter:
             await sender(task.task_id, cancel_request_id, expected)
 
         await self._auth.execute_with_retry(report)
+
+    async def _report_cancelled_over_rest(
+        self, task_id: str, snapshot: JsonObject, cancel_request_id: str
+    ) -> bool:
+        """Return True once the platform shows the task as cancelled, False when
+        the caller should fall back to the WS sender."""
+        client_id, device_id = self._cancelled_feedback_identity or ("", "")
+        status_payload: JsonObject = {}
+        if cancel_request_id.strip():
+            status_payload["cancel_request_id"] = cancel_request_id
+        fields: JsonObject = {
+            "status": "cancelled",
+            "client_id": client_id,
+            "device_id": device_id,
+            "status_payload": status_payload,
+        }
+        version = snapshot.get("version")
+        if isinstance(version, int) and not isinstance(version, bool):
+            fields["expected_version"] = version
+        try:
+            await self._tasks.feedback(task_id, "status", fields)
+        except ApiError as exc:
+            if exc.status_code not in {409, 401}:
+                return False
+            raise
+        except TransportError:
+            return False
+        latest = _object(await self._tasks.get(task_id))
+        return latest.get("status") == "cancelled"
 
     async def _report_task(
         self,

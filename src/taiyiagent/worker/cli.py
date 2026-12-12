@@ -112,6 +112,7 @@ def build_worker(config: WorkerConfig, secrets: Mapping[str, str]) -> DigitalWor
         ),
         default_flow_id=config.request.default_flow_id,
         auth_base_url=config.auth_base_url,
+        login_path_patterns=config.login_path_patterns,
         collaboration_client_type=config.collaboration_client_type,
         principal_id=config.identity.principal_id,
     )

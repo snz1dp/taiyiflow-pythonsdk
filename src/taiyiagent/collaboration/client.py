@@ -16,6 +16,7 @@ from websockets.asyncio.client import ClientConnection, connect
 from ..errors import ConfigurationError, LicenseTerminalLimitError, TransportError, redact
 from ..hooks import maybe_await
 from ..transport.capabilities import JsonObject, JsonValue
+from ..transport.rest import RestClient, path_segment
 from .models import ReleasePush, ResumeRequest, ScheduleCancel, TaskCancel, TaskDispatch
 
 log = logging.getLogger(__name__)
@@ -24,6 +25,10 @@ _RECENT_PAGE_SIZE = 20
 # Upper bound on offset pagination rounds per reconnect (Java paginates
 # without a cap; a backend that keeps returning full pages must not spin here).
 _RECENT_PAGE_ROUNDS = 50
+# Backend notification.recent pages oldest-first; one page would miss the
+# newest unread deliveries. A cursor that does not advance stops the chain.
+_MAX_NOTIFICATION_PAGES = 20
+_ACK_REST_TIMEOUT = 10.0
 
 ROLE_COLLABORATION_WORKER = "collaboration_worker"
 ROLE_PRIMARY_CLI = "primary_cli"
@@ -47,6 +52,7 @@ ConnectionReadyHandler: TypeAlias = Callable[[JsonObject], Awaitable[None] | Non
 KickedHandler: TypeAlias = Callable[[str], Awaitable[None] | None]
 ConnectionErrorHandler: TypeAlias = Callable[[TransportError], Awaitable[None] | None]
 ConnectionLostHandler: TypeAlias = Callable[[], Awaitable[None] | None]
+RestPoster: TypeAlias = Callable[[str, JsonObject], Awaitable[JsonValue]]
 
 
 _STATUS_PATTERN = re.compile(r"(?:status code|response code|HTTP/)\s*(\d{3})")
@@ -96,6 +102,7 @@ class CollaborationPlugin:
         max_dispatch_versions: int = 4096,
         client_type: str = "text",
         device_name: str = "",
+        rest_poster: RestPoster | None = None,
     ) -> None:
         if device_name and not device_name.strip():
             raise ConfigurationError("device_name must not be blank when provided")
@@ -146,6 +153,12 @@ class CollaborationPlugin:
         self._dispatch_versions: OrderedDict[str, int] = OrderedDict()
         self._seen_notifications: OrderedDict[str, None] = OrderedDict()
         self._seen_resume_notifications: OrderedDict[str, None] = OrderedDict()
+        self._acked_resume_notifications: OrderedDict[str, None] = OrderedDict()
+        self._rest_poster = rest_poster
+        self._ack_rest: RestClient | None = None
+        self._notification_replay_limit = 50
+        self._notification_replay_cursor: str | None = None
+        self._notification_replay_pages = 0
         self._seen_schedule_cancel_requests: OrderedDict[str, None] = OrderedDict()
         self._recent_pages: dict[str, int] = {}
         self._checkpoint_versions: dict[str, int] = {}
@@ -285,6 +298,9 @@ class CollaborationPlugin:
         self._closed = True
         self._running = False
         self._connected = False
+        ack_rest, self._ack_rest = self._ack_rest, None
+        if ack_rest is not None:
+            await ack_rest.aclose()
         websocket = self._websocket
         self._websocket = None
         if websocket is not None:
@@ -313,12 +329,21 @@ class CollaborationPlugin:
         return await self._send_envelope("session.update", {"session_id": self._session_id})
 
     async def fetch_recent_notifications(self, limit: int, cursor: str | None = None) -> bool:
-        """Request recent notifications; the platform replies notification.recent."""
+        """Request unread recent notifications; the platform replies notification.recent.
+
+        The reply is chained along next_cursor, at most 20 pages per request.
+        """
         if not 1 <= limit <= 100:
             raise ValueError("limit must be within 1..100")
-        payload: JsonObject = {"limit": limit}
+        self._notification_replay_pages = 0
+        return await self._request_notification_page(limit, cursor)
+
+    async def _request_notification_page(self, limit: int, cursor: str | None) -> bool:
+        payload: JsonObject = {"limit": limit, "unread_only": True}
         if cursor is not None and cursor.strip():
             payload["cursor"] = cursor
+        self._notification_replay_limit = limit
+        self._notification_replay_cursor = cursor
         return await self._send_envelope("notification.fetch_recent", payload)
 
     async def mark_notification_read(self, delivery_id: str) -> bool:
@@ -334,17 +359,64 @@ class CollaborationPlugin:
         checkpoint_version: int,
         result: str | None = None,
     ) -> bool:
-        """Acknowledge a resume notification; result mirrors Electron semantics."""
+        """Acknowledge a resume notification: REST first, WS frame fallback.
+
+        The platform redelivers the same notification_id until an ack arrives,
+        so redelivery is suppressed only when one channel settled (returned
+        True). Only the fallback frame carries a result.
+        """
         if not notification_id.strip() or not checkpoint_id.strip():
             raise ValueError("notification_id and checkpoint_id are required")
-        payload: JsonObject = {
+        settled = await self._post_resume_notification_ack(
+            notification_id, checkpoint_id, checkpoint_version
+        )
+        if not settled:
+            payload: JsonObject = {
+                "notification_id": notification_id,
+                "checkpoint_id": checkpoint_id,
+                "checkpoint_version": checkpoint_version,
+            }
+            if result is not None and result.strip():
+                payload["result"] = result
+            settled = await self._send_envelope("agent_loop.resume_notification_ack", payload)
+        if settled:
+            self._claim_lru(self._acked_resume_notifications, notification_id)
+        return settled
+
+    async def _post_resume_notification_ack(
+        self, notification_id: str, checkpoint_id: str, checkpoint_version: int
+    ) -> bool:
+        body: JsonObject = {
             "notification_id": notification_id,
-            "checkpoint_id": checkpoint_id,
             "checkpoint_version": checkpoint_version,
         }
-        if result is not None and result.strip():
-            payload["result"] = result
-        return await self._send_envelope("agent_loop.resume_notification_ack", payload)
+        if self._client_id.strip():
+            body["client_id"] = self._client_id
+        if self._device_id.strip():
+            body["device_id"] = self._device_id
+        path = f"/api/v1/run/checkpoints/{path_segment(checkpoint_id)}/resume-notification-ack"
+        try:
+            if self._rest_poster is not None:
+                await self._rest_poster(path, body)
+            else:
+                if self._ack_rest is None:
+                    self._ack_rest = RestClient(
+                        self._base_url,
+                        access_token=self._access_token,
+                        timeout=_ACK_REST_TIMEOUT,
+                        credential_headers=self._credential_headers,
+                    )
+                await self._ack_rest.post(path, body)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.debug(
+                "Resume notification ack REST failed for checkpoint %s; falling back to WS",
+                checkpoint_id,
+                exc_info=True,
+            )
+            return False
+        return True
 
     async def send_task_ack(self, task_id: str, expected_version: int | None = None) -> bool:
         return await self._send_task_envelope("task.ack", task_id, expected_version)
@@ -836,6 +908,18 @@ class CollaborationPlugin:
             delivery = item.get("delivery")
             if not (isinstance(delivery, dict) and delivery.get("ack_at") is not None):
                 await self._send_envelope("notification.ack", {"delivery_id": delivery_id})
+        next_cursor = _text(payload, "next_cursor")
+        if not next_cursor.strip() or next_cursor == (self._notification_replay_cursor or ""):
+            return
+        self._notification_replay_pages += 1
+        if self._notification_replay_pages < _MAX_NOTIFICATION_PAGES:
+            await self._request_notification_page(self._notification_replay_limit, next_cursor)
+        else:
+            log.warning(
+                "Notification replay stopped after %d pages; the newest unread deliveries "
+                "were not replayed",
+                _MAX_NOTIFICATION_PAGES,
+            )
 
     async def _dispatch_notification(self, payload: JsonObject, delivery_id: str) -> None:
         handler = self._notification_handler
@@ -861,8 +945,26 @@ class CollaborationPlugin:
                 checkpoint_id,
             )
             return
+        if notification_id in self._acked_resume_notifications:
+            return
         if not self._claim_lru(self._seen_resume_notifications, notification_id):
             return
+        try:
+            await self._dispatch_resume(payload, notification_id, checkpoint_id, checkpoint_version)
+        finally:
+            # The platform redelivers this notification_id until an ack settles.
+            # Keep the receipt claim only then; otherwise release it so the next
+            # attempt reaches the handler again instead of being swallowed.
+            if notification_id not in self._acked_resume_notifications:
+                self._seen_resume_notifications.pop(notification_id, None)
+
+    async def _dispatch_resume(
+        self,
+        payload: JsonObject,
+        notification_id: str,
+        checkpoint_id: str,
+        checkpoint_version: int,
+    ) -> None:
         expires_at = _text(payload, "expires_at")
         if expires_at and _is_expired(expires_at):
             await self.send_resume_notification_ack(
@@ -887,9 +989,6 @@ class CollaborationPlugin:
         except asyncio.CancelledError:
             raise
         except Exception:
-            # Release the claim so platform redelivery is not swallowed: the resume was
-            # never handed off and no ack was sent (Java H2). Downstream gates keep retries safe.
-            self._seen_resume_notifications.pop(notification_id, None)
             log.error(
                 "Resume request handler failed for checkpoint %s", checkpoint_id, exc_info=True
             )

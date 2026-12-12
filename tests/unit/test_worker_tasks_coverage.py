@@ -620,6 +620,126 @@ async def test_reporter_cancelled_uses_ws_channel_and_repeats_without_resending(
     assert patch.call_count == 0
 
 
+FEEDBACK_PATH = TASK_PATH + "/feedback"
+
+
+def _cancelled_reporter(client: httpx.AsyncClient) -> PlatformTaskReporter:
+    reporter = reporter_for(client).set_cancelled_feedback_identity("client-1", "device-1")
+    assert isinstance(reporter, PlatformTaskReporter)
+    return reporter
+
+
+@respx.mock
+async def test_reporter_cancelled_prefers_rest_feedback() -> None:
+    # Java f85c875: POST .../feedback is the primary channel; the WS sender
+    # is only the fallback. The body mirrors the backend feedback face.
+    snapshot: dict[str, Any] = {"status": "running", "version": 9}
+    respx.get(TASK_PATH).mock(side_effect=lambda request: httpx.Response(200, json=snapshot))
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        snapshot.update(status="cancelled", version=10)
+        return httpx.Response(200, json={"task_id": "task-1", "accepted": True})
+
+    feedback = respx.post(FEEDBACK_PATH).mock(side_effect=accept)
+
+    async def sender(task_id: str, request_id: str, version: int | None) -> None:
+        raise AssertionError("the WS sender is only the fallback")
+
+    async with httpx.AsyncClient() as client:
+        await (
+            _cancelled_reporter(client)
+            .set_cancelled_status_sender(sender)
+            .cancelled(dispatch(), "cancel-1")
+        )
+    assert feedback.call_count == 1
+    assert json.loads(feedback.calls[0].request.content) == {
+        "status": "cancelled",
+        "client_id": "client-1",
+        "device_id": "device-1",
+        "status_payload": {"cancel_request_id": "cancel-1"},
+        "expected_version": 9,
+        "event": "status",
+    }
+
+
+@respx.mock
+@pytest.mark.parametrize("accepted", [False, True])
+async def test_reporter_cancelled_falls_back_to_ws_when_rest_does_not_settle(
+    accepted: bool,
+) -> None:
+    # A rejected feedback call (here 403: a tyac- credential outside the
+    # route whitelist) or an accepted call that the snapshot does not show
+    # as cancelled both leave the WS sender to confirm.
+    snapshot: dict[str, Any] = {"status": "running", "version": 9}
+    respx.get(TASK_PATH).mock(side_effect=lambda request: httpx.Response(200, json=snapshot))
+    respx.post(FEEDBACK_PATH).mock(
+        return_value=(
+            httpx.Response(200, json={"task_id": "task-1", "accepted": True})
+            if accepted
+            else httpx.Response(403, json={"detail": "forbidden"})
+        )
+    )
+    sent: list[int | None] = []
+
+    async def sender(task_id: str, request_id: str, version: int | None) -> None:
+        sent.append(version)
+        snapshot.update(status="cancelled", version=10)
+
+    async with httpx.AsyncClient() as client:
+        await (
+            _cancelled_reporter(client)
+            .set_cancelled_status_sender(sender)
+            .cancelled(dispatch(), "cancel-1")
+        )
+    assert sent == [9]
+
+
+@respx.mock
+async def test_reporter_cancelled_feedback_conflict_rereads_once_then_raises() -> None:
+    respx.get(TASK_PATH).mock(
+        side_effect=[
+            httpx.Response(200, json={"status": "running", "version": 9}),
+            httpx.Response(200, json={"status": "running", "version": 10}),
+        ]
+    )
+    feedback = respx.post(FEEDBACK_PATH).mock(
+        return_value=httpx.Response(409, json={"detail": "version conflict"})
+    )
+
+    async def sender(task_id: str, request_id: str, version: int | None) -> None:
+        raise AssertionError("a version conflict must not be masked by the WS fallback")
+
+    async with httpx.AsyncClient() as client:
+        reporter = _cancelled_reporter(client).set_cancelled_status_sender(sender)
+        # the conflict is retried once with the re-read version, then raised
+        with pytest.raises(ApiError) as excinfo:
+            await reporter.cancelled(dispatch(), "cancel-1")
+    assert excinfo.value.status_code == 409
+    assert [json.loads(call.request.content)["expected_version"] for call in feedback.calls] == [
+        9,
+        10,
+    ]
+
+
+@respx.mock
+async def test_reporter_cancelled_feedback_401_is_not_treated_as_unavailable() -> None:
+    # Java 8ec6e70: 401 must reach the credential refresh instead of being
+    # masked by a WS fallback that would report under a stale identity.
+    respx.get(TASK_PATH).mock(
+        return_value=httpx.Response(200, json={"status": "running", "version": 9})
+    )
+    respx.post(FEEDBACK_PATH).mock(return_value=httpx.Response(401, json={"detail": "expired"}))
+
+    async def sender(task_id: str, request_id: str, version: int | None) -> None:
+        raise AssertionError("a 401 must not fall back to the WS sender")
+
+    async with httpx.AsyncClient() as client:
+        reporter = _cancelled_reporter(client).set_cancelled_status_sender(sender)
+        with pytest.raises(ApiError) as excinfo:
+            await reporter.cancelled(dispatch(), "cancel-1")
+    assert excinfo.value.status_code == 401
+
+
 @respx.mock
 async def test_reporter_cancelled_without_sender_raises_for_report_unknown() -> None:
     respx.get(TASK_PATH).mock(

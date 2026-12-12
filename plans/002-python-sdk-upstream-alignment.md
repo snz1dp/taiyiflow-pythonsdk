@@ -250,6 +250,18 @@
 - **门禁**：全量 `pytest` **1475 passed / 49 deselected**，Ruff check 全绿、format 232 文件通过、Mypy 81 源码文件通过。全部改动未提交。
 - **测试缺口**：(1) Q30 的竞态时序（通知先于冻结源流关闭）只有桩会话能构造，真实平台复现登记 001 的 7.2 #26；(2) 后端 `_publish_checkpoint_created_event` 载荷不含 `waiting_call_ids`/`uncertain_call_ids` 数组，Q31 的播种分支在现网不会触发，行为等同于「缺数组保持不变」；数组是否会在后续版本下发待联调确认；(3) 120 秒到期后平台是否按预期重投通知未在真实平台验证。
 
+### Java 跟进批次（2026-12-12，Java `61aa9e6`/`f85c875`/`8ec6e70`，离线完成）
+
+用户指示「根据 javasdk 变动再追平当前 pythonsdk」。基线 `17b8921` 之后 Java 的三个代码提交逐项核对后实施，协议事实以后端 `a203a4222e`、`8006605956` 为准（resume-notification-ack 接口、collaborations feedback 接口、`notification.fetch_recent` 的 `unread_only` 与 `next_cursor`）。Java 同期的其余提交为测试时序修复与文档，无产品代码差异。
+
+- **REST 登录面判定（`61aa9e6`）**：`is_login_redirect` 按 301/302/303/307/308 的 `Location` 路径是否包含登录路径片段判定，内置 `/login`，大小写不敏感；`Location` 缺失或不合法、指向其他路径（后端 307 斜杠规范化）时保持原始状态码，不触发换牌。`RestClient` 新增 `login_path_patterns`，`DigitalWorker` 与 `worker.yml` 顶层 `login-path-patterns` 接线（声明即替换、空白条目丢弃、全空回落默认）；Java 的 starter 属性接线在 Python 无对应物。重定向形态的 `ApiError(401)` detail 为「网关重定向至登录页」，与「网关返回登录页」区分。2xx 非 JSON 判定收紧为「不是 JSON 对象或数组」（标量 JSON 视为登录页），`get_bytes` 补齐登录重定向判定；`request_raw` 系列原始调用不做判定。persistentToken 换牌端点的登录页判定补传换牌基址，用于解析相对 `Location`。
+- **通知补投翻页（`f85c875`）**：`fetch_recent_notifications` 请求带 `unread_only: true`，`notification.recent` 回复沿 `next_cursor` 续取，单次请求最多 20 页（与 Java 相同的上限），游标不前进即停，超限记 warning。
+- **恢复通知回执 REST 优先（`f85c875`/`8ec6e70`）**：`send_resume_notification_ack` 先 POST `/api/v1/run/checkpoints/{checkpoint_id}/resume-notification-ack`（body 带 `client_id`/`device_id`），REST 非 2xx 或异常时回落 WS 帧；送达后才记入已回执集合。**本地认领改为按回执送达保留**：此前按到达即认领，WS 掉线时回执未送达也会吞掉平台重投。`CollaborationPlugin` 新增 `rest_poster`，`DigitalWorker` 为其创建的插件接入 Worker 的 REST 客户端（可换牌）；独立使用的插件未提供时用自身凭证直接调用。
+- **cancelled 终态确认 REST 优先（`f85c875`/`8ec6e70`）**：`PlatformTaskReporter.set_cancelled_feedback_identity()` 登记后先 POST `/api/v1/agents/client/collaborations/{task_id}/feedback`（`event=status`、`status=cancelled`、`client_id`、`device_id`、`status_payload.cancel_request_id`、`expected_version`），受理后重读快照须为 cancelled；接口 409 以外的错误或快照未流转时回落 WS `task.status`。409 重读一次快照后用新版本重试，再次 409 抛出（与 Java 一致，不回落 WS）；401 不回落，由 `execute_with_retry` 换牌后重跑。`DigitalWorker` 启动时登记终端标识，并让默认回报器共用 Worker 的 REST 客户端（此前回报器自建不可换牌的客户端）；未登记标识时只走 WS，schedule 任务口径不变。
+- **对照测试**：`test_worker_support_coverage.py` 新增非登录 307 保持原状态码、下载登录重定向换牌一次、登录路径可配置 3 例并改写登录页矩阵；`test_collaboration.py` 新增 REST 回执优先且抑制重投、回执未送达释放认领、翻页上限 3 例并改写补投用例；`test_worker_tasks_coverage.py` 新增 REST feedback 优先、回落 WS（被拒/未流转）、409 重读一次、401 不回落 5 例（含 1 个参数化）；`test_worker_runtime.py`、`test_worker_principal_auth.py` 各新增 1 例接线与配置加载。
+- **门禁**：全量 `pytest` **1490 passed / 49 deselected**，Ruff check 全绿、format 232 文件通过、Mypy 81 源码文件通过。改动未提交。
+- **测试缺口**：(1) 真实网关的 302 形态（`Location` 指向 `/login/index.html` 且带 `token=` 查询参数）只有用例桩能构造，登记 001 的 7.2 #27；(2) resume-notification-ack 与 feedback 两个接口只有离线用例，「仅发起恢复的终端可确认」「缺终端标识 400」「版本冲突 409」等后端行为未对真实服务验证，登记 7.2 #28、#29；(3) 补投超过 20 页时的 warning 与「最新投递未补回」只有把上限调小后的单元测试，真实离线积压场景未验证。
+
 ### Phase 24（2026-12-11，离线完成）
 
 24.1–24.7 代码与对照测试全部完成。门禁：`pytest -m 'not integration and not slow'` **1242 passed / 49 deselected**（1170 + 72），Ruff check 全绿、format 218 文件通过、Mypy strict 77 源码文件通过。真实平台行为登记 001 的 7.2 #17–#21，状态「待执行」。

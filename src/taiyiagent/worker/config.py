@@ -370,6 +370,9 @@ class WorkerConfig:
     # Credential-exchange base URL (worker.yml auth-base-url) for persistent
     # tokens; empty keeps base_url.
     auth_base_url: str = ""
+    # Gateway login-page path fragments (worker.yml top-level login-path-patterns).
+    # A declared list replaces the built-in "/login"; empty keeps the default.
+    login_path_patterns: tuple[str, ...] = ()
     # Collaboration handshake client-type override (text/agentbot/assistant);
     # empty derives it from the auth form.
     collaboration_client_type: str = ""
@@ -441,6 +444,9 @@ class WorkerConfig:
                 workspace=_required_path(values, "workspace"),
                 service_base_url=_text(values, "service_base_url"),
                 auth_base_url=_text(values, "auth_base_url"),
+                login_path_patterns=tuple(
+                    item for item in _strings(values.get("login_path_patterns")) if item.strip()
+                ),
                 collaboration_client_type=_text(values, "collaboration_client_type"),
                 client_id=_text(values, "client_id"),
                 device_id=_text(values, "device_id"),

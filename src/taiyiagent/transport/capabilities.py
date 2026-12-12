@@ -410,6 +410,16 @@ class CollaborationTaskClient:
         _put_version(payload, expected_version)
         return _json(await self._rest.post(self._path(task_id) + "/cancel", payload))
 
+    async def feedback(self, task_id: str, event: str, fields: JsonObject) -> JsonValue:
+        """POST the collaboration feedback face (the REST twin of the WS task.* events).
+
+        ``event`` is ack/status/result/error; client_id and device_id are
+        required by the backend. A version or transition conflict is 409.
+        """
+        payload = dict(fields)
+        payload["event"] = event
+        return _json(await self._rest.post(self._path(task_id) + "/feedback", payload))
+
     async def acknowledged(self, task_id: str, *, expected_version: int | None = None) -> JsonValue:
         """Report dispatched -> acknowledged (Java R5 D-STATE, 8275dca).
 

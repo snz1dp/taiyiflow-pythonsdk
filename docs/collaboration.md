@@ -68,9 +68,13 @@ finally:
 
 大多数常驻数字员工应直接使用 [DigitalWorker](digital-worker.md)，而不是自行重组任务状态机。
 
-## 取消终态确认（task.status）
+## 取消终态确认（REST feedback 优先，WS 兜底）
 
-非 schedule 任务的 cancelled 终态确认走协同 WS `task.status(status=cancelled)`（对齐 Java `0a75f3a` D-AI4-CANCEL）：后端 REST PATCH 的 status 枚举不含 cancelled（仅 acknowledged/running/success/failed/offline），PATCH cancelled 会被 422 拒绝；WS 通道由后端 `_resolve_feedback_status` 允许 cancelled 并幂等落库。
+非 schedule 任务的 cancelled 终态确认先走 REST `POST /api/v1/agents/client/collaborations/{task_id}/feedback`（对齐 Java `f85c875`/`8ec6e70`），失败时回落协同 WS `task.status(status=cancelled)`（Java `0a75f3a` D-AI4-CANCEL）。后端 REST PATCH 的 status 枚举不含 cancelled（仅 acknowledged/running/success/failed/offline），PATCH cancelled 会被 422 拒绝；feedback 接口与 WS 通道由后端同一口径允许 cancelled。
+
+REST 请求体为 `{"event": "status", "status": "cancelled", "client_id", "device_id", "status_payload": {"cancel_request_id"}, "expected_version"}`（`client_id`、`device_id` 必带，取 Worker 启动时解析出的终端标识）。调用后重读快照，状态为 cancelled 即完成；接口返回 409 以外的错误（如 403）或受理后快照未流转为 cancelled 时回落 WS。两条通道都不可用时抛异常，进入 `REPORT_UNKNOWN` 补偿。
+
+REST 通道由 `PlatformTaskReporter` 内部调用，无需应用代码参与；WS 兜底通道的调用如下：
 
 ```python
 await collaboration.send_task_status(
@@ -79,7 +83,8 @@ await collaboration.send_task_status(
 ```
 
 - `send_task_status` 在 WS socket 缺失时抛 `TransportError`（终态确认必须可送达，不静默返回 `False`），调用方据此进入补偿路径；以 socket 存在性为准，与封套实际投递条件一致。
-- `DigitalWorker` 构造期为默认 `PlatformTaskReporter` 接线发送器（`set_cancelled_status_sender`）：先 REST 只读快照幂等短路（平台已 cancelled 且 `cancel_request_id` 一致不重发；判定以快照顶层 `cancel_request_id` 为准，顶层缺失或为空串时回退 `status_payload.cancel_request_id`），再经 WS 发送；发送器未接线或 WS 不可用时抛异常，TaskExecutor 记 `REPORT_UNKNOWN`，`connection.ready` 后由 `flush_unknown_reports()` 补传，绝不静默丢弃。
+- `DigitalWorker` 构造期为默认 `PlatformTaskReporter` 接线 WS 发送器（`set_cancelled_status_sender`），启动时登记终端标识（`set_cancelled_feedback_identity`）；未登记标识时只走 WS。默认回报器使用 Worker 的 REST 客户端，令牌过期时 401 触发一次换牌重试（不回落 WS）；feedback 的 409 会重读一次快照后用新版本重试，再次 409 则抛出。
+- 两条通道共同遵守：先 REST 只读快照幂等短路（平台已 cancelled 且 `cancel_request_id` 一致不重发；判定以快照顶层 `cancel_request_id` 为准，顶层缺失或为空串时回退 `status_payload.cancel_request_id`）；通道不可用时抛异常，TaskExecutor 记 `REPORT_UNKNOWN`，`connection.ready` 后由 `flush_unknown_reports()` 补传，绝不静默丢弃。
 - schedule 运行的取消与终态回报同样走协同 WS，见[定时任务](#定时任务)。
 
 ### 平台取消定时任务（schedule_task.cancel）
@@ -99,10 +104,10 @@ await collaboration.send_task_status(
 
 ```python
 await collaboration.mark_notification_read(delivery_id)  # WS 用 delivery_id
-await collaboration.fetch_recent_notifications(limit=50, cursor=None)  # limit 1–100
+await collaboration.fetch_recent_notifications(limit=50, cursor=None)  # limit 1–100，只取未读
 ```
 
-Worker 角色在就绪后发送 `fetch_recent_notifications(50)` 补回离线期间的通知；入站投递经 `WorkerHook.on_notification(delivery)` 暴露给应用。`intent=task_result` 的投递另做只读终态对账，规则见[协同主体与待办](digital-worker.md#通知回调与结果对账)。
+Worker 角色在就绪后发送 `fetch_recent_notifications(50)` 补回离线期间的通知。请求固定带 `unread_only: true`，回复 `notification.recent` 按最旧优先分页，SDK 沿 `next_cursor` 自动续取（单次请求最多 20 页，游标不前进即停；超出上限时记一条 warning，最新的未读投递不会被补回）。`next_cursor` 等于本次请求的游标时不续取；入站投递经 `WorkerHook.on_notification(delivery)` 暴露给应用。`intent=task_result` 的投递另做只读终态对账，规则见[协同主体与待办](digital-worker.md#通知回调与结果对账)。
 
 REST 兜底走 `agent.notifications`（`NotificationClient`）：`recent(limit)`（`GET /api/v1/client/notifications/recent`）与 `mark_read(notification_id)`（`POST /api/v1/client/notifications/{id}/read`）。路径权威为后端 `api/v1/client_notification.py`（前缀 `/client/notifications`，与桌面端一致；对齐 Java `bc4ab4d` 纠正，旧 `/api/v1/agents/client/notifications` 路径不存在）。**REST 已读用 notification_id，WS 已读用 delivery_id**，两者不可混用。REST 兜底由调用方按需发起，SDK 不自动切换。
 
@@ -118,6 +123,8 @@ REST 兜底走 `agent.notifications`（`NotificationClient`）：`recent(limit)`
 - 版本低于已知 checkpoint 版本 → `ignored_stale`（相等放行）；
 - 未注册 handler → `ignored_unsupported`；
 - handler 异常 → 移除认领并记录错误，平台重投不被吞。
+
+同一 `notification_id` 的平台重投只在回执送达后才被抑制：回执经 REST `POST /api/v1/run/checkpoints/{checkpoint_id}/resume-notification-ack`（对齐 Java `f85c875`，Electron 同款调用，不依赖协同连接）优先发送，REST 失败时回落 WS 帧 `agent_loop.resume_notification_ack`（只有回落帧携带 `result`）。两条通道都未送达时 `send_resume_notification_ack` 返回 `False` 并释放本地认领，平台下一次重投会再次到达 handler；`DigitalWorker` 为其创建的协同插件接入 Worker 的 REST 客户端，独立使用的 `CollaborationPlugin` 未提供 `rest_poster` 时用自身凭证直接调用。
 
 回执经 `send_resume_notification_ack(notification_id, checkpoint_id, checkpoint_version, result)` 发送；`accepted` 由 Worker 在首个流事件后回执（见 [DigitalWorker](digital-worker.md)）。`checkpoint_state` 合并最大版本并触发观察回调；`origin_available` 纯透传观察。
 

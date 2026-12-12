@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -15,26 +15,75 @@ from ..models import AgentLoopControlResult, ResumableCheckpoint
 TokenProvider = Callable[[], str]
 UnauthorizedHandler = Callable[[], Awaitable[None]]
 
-LOGIN_PAGE_DETAIL = "凭证已失效（网关返回登录页），请更新凭证或检查 persistentToken 换牌配置"
-LOGIN_REDIRECT_STATUS = 302
+_LOGIN_HINT = "，请更新凭证或检查 persistentToken 换牌配置"
+LOGIN_PAGE_DETAIL = "凭证已失效（网关返回登录页）" + _LOGIN_HINT
+LOGIN_REDIRECT_DETAIL = "凭证已失效（网关重定向至登录页）" + _LOGIN_HINT
+LOGIN_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+DEFAULT_LOGIN_PATH_PATTERNS: tuple[str, ...] = ("/login",)
 
 
-def is_login_page(response: httpx.Response, *, json_expected: bool = True) -> bool:
+def normalize_login_path_patterns(patterns: Sequence[str] | None) -> tuple[str, ...]:
+    """Declared patterns replace the default; blank entries are dropped and an
+    all-blank declaration falls back to the default."""
+    if patterns is None:
+        return DEFAULT_LOGIN_PATH_PATTERNS
+    normalized = tuple(item.strip().lower() for item in patterns if item.strip())
+    return normalized or DEFAULT_LOGIN_PATH_PATTERNS
+
+
+def is_login_redirect(
+    response: httpx.Response,
+    *,
+    base_url: str = "",
+    login_path_patterns: Sequence[str] = DEFAULT_LOGIN_PATH_PATTERNS,
+) -> bool:
+    """A 3xx whose Location targets a login page (Java XD-B2). Redirects to
+    other paths, such as the backend's 307 slash normalisation, stay the
+    caller's raw status and never trigger a credential refresh."""
+    if response.status_code not in LOGIN_REDIRECT_STATUSES:
+        return False
+    location = response.headers.get("location")
+    if not location or not location.strip():
+        return False
+    try:
+        url = httpx.URL(location)
+        if base_url:
+            url = httpx.URL(base_url).join(url)
+        path = url.path.lower()
+    except (httpx.InvalidURL, ValueError):
+        return False
+    return any(pattern in path for pattern in normalize_login_path_patterns(login_path_patterns))
+
+
+def is_login_page(
+    response: httpx.Response,
+    *,
+    json_expected: bool = True,
+    base_url: str = "",
+    login_path_patterns: Sequence[str] = DEFAULT_LOGIN_PATH_PATTERNS,
+) -> bool:
     """A response an authenticated API call never legitimately gets: the
     gateway's redirect to its login page, or, on a JSON call, a 2xx body that is
-    not JSON (the gateway serving its login page directly). An empty body is not
-    a login page: it stays the caller's no-content result."""
-    if response.status_code == LOGIN_REDIRECT_STATUS:
+    not a JSON object/array (the gateway serving its login page directly). An
+    empty body is not a login page: it stays the caller's no-content result."""
+    if is_login_redirect(response, base_url=base_url, login_path_patterns=login_path_patterns):
         return True
     if not json_expected or not 200 <= response.status_code < 300:
         return False
     if not response.content.strip():
         return False
+    return not _is_json_payload(response.content)
+
+
+def _is_json_payload(content: bytes) -> bool:
+    text = content.lstrip()
+    if not text or text[:1] not in (b"{", b"["):
+        return False
     try:
-        response.json()
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return True
-    return False
+        json.loads(text)
+    except (ValueError, UnicodeDecodeError):
+        return False
+    return True
 
 
 def path_segment(value: str) -> str:
@@ -96,6 +145,7 @@ class RestClient:
         credential_headers: Mapping[str, str] | None = None,
         client: httpx.AsyncClient | None = None,
         on_unauthorized: UnauthorizedHandler | None = None,
+        login_path_patterns: Sequence[str] | None = None,
     ) -> None:
         if not base_url.strip():
             raise ConfigurationError("base_url is required")
@@ -104,6 +154,7 @@ class RestClient:
         if timeout <= 0:
             raise ConfigurationError("timeout must be positive")
         self.base_url = base_url.rstrip("/")
+        self.login_path_patterns = normalize_login_path_patterns(login_path_patterns)
         self._access_token = access_token or (lambda: api_key or "")
         self._credential_headers = dict(credential_headers or {})
         self._on_unauthorized = on_unauthorized
@@ -129,7 +180,7 @@ class RestClient:
         return await self.request("GET", path, params=params, _anonymous=True)
 
     async def get_bytes(self, path: str, *, params: Mapping[str, Any] | None = None) -> bytes:
-        response = await self._send("GET", path, params=params)
+        response = await self._send("GET", path, params=params, _login_redirect_check=True)
         return response.content
 
     async def post(
@@ -236,8 +287,11 @@ class RestClient:
         anonymous = bool(kwargs.pop("_anonymous", False))
         content_factory = kwargs.pop("_content_factory", None)
         # Only JSON calls treat a non-JSON 2xx body as a login page: a raw
-        # download may legitimately be HTML. A redirect is abnormal on every call.
+        # download may legitimately be HTML. A login redirect is abnormal on
+        # JSON calls and downloads; raw callers keep the gateway's status.
         login_page_check = bool(kwargs.pop("_login_page_check", False))
+        redirect_check = bool(kwargs.pop("_login_redirect_check", False))
+        redirect_check = login_page_check or redirect_check
         if kwargs.get("timeout") is None:
             kwargs.pop("timeout", None)
         for attempt in range(2):
@@ -254,11 +308,14 @@ class RestClient:
                 )
             except (httpx.HTTPError, OSError) as exc:
                 raise TransportError(f"REST request failed: {method} {path}") from exc
-            if is_login_page(response, json_expected=login_page_check):
+            detail = self._login_surface_detail(
+                response, json_expected=login_page_check, redirect=redirect_check
+            )
+            if detail is not None:
                 if self._on_unauthorized and attempt == 0 and not anonymous:
                     await self._on_unauthorized()
                     continue
-                raise ApiError(401, {"detail": LOGIN_PAGE_DETAIL}, method=method, path=path)
+                raise ApiError(401, {"detail": detail}, method=method, path=path)
             if (
                 response.status_code == 401
                 and self._on_unauthorized
@@ -293,11 +350,12 @@ class RestClient:
                 await context.__aexit__(None, None, None)
                 raise TransportError(f"Stream request failed: {method} {path}") from exc
             try:
-                if is_login_page(response, json_expected=False):
+                detail = self._login_surface_detail(response, json_expected=False, redirect=True)
+                if detail is not None:
                     if self._on_unauthorized and attempt == 0:
                         await self._on_unauthorized()
                         continue
-                    raise ApiError(401, {"detail": LOGIN_PAGE_DETAIL}, method=method, path=path)
+                    raise ApiError(401, {"detail": detail}, method=method, path=path)
                 if response.status_code == 401 and self._on_unauthorized and attempt == 0:
                     await self._on_unauthorized()
                     continue
@@ -322,6 +380,19 @@ class RestClient:
 
     def _url(self, path: str) -> str:
         return path if path.startswith(("http://", "https://")) else self.base_url + path
+
+    def _login_surface_detail(
+        self, response: httpx.Response, *, json_expected: bool, redirect: bool
+    ) -> str | None:
+        if redirect and is_login_redirect(
+            response,
+            base_url=self.base_url,
+            login_path_patterns=self.login_path_patterns,
+        ):
+            return LOGIN_REDIRECT_DETAIL
+        if is_login_page(response, json_expected=json_expected):
+            return LOGIN_PAGE_DETAIL
+        return None
 
     @staticmethod
     def _raise_for_status(response: httpx.Response, method: str, path: str) -> None:

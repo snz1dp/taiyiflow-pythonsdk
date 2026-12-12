@@ -130,6 +130,32 @@ workspace: {tmp_path / "workspace"}
     assert config.auth.type is AuthType.API_KEY
 
 
+def test_config_loads_login_path_patterns(tmp_path: Path) -> None:
+    def load(extra: str) -> WorkerConfig:
+        return WorkerConfig.load(
+            _write_config(
+                tmp_path,
+                f"""
+base-url: {BUSINESS}
+{extra}
+auth:
+  type: API_KEY
+  token-secret: TAIYI_API_KEY
+identity:
+  worker-id: worker-1
+  display-name: Worker
+workspace: {tmp_path / "workspace"}
+""",
+            )
+        )
+
+    # a declared list replaces the built-in "/login"; unset keeps the default
+    assert load("login-path-patterns:\n  - /sso/auth\n  - ' '").login_path_patterns == (
+        "/sso/auth",
+    )
+    assert load("").login_path_patterns == ()
+
+
 def test_config_principal_credential_secret_must_exist(tmp_path: Path) -> None:
     config = WorkerConfig.load(
         _write_config(

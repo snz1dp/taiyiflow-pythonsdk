@@ -230,6 +230,17 @@ auth:
 
 persistentToken 使用 `auth-base-url`（未配置时沿用 `base-url`）作为换牌基址：首次换牌与之后的 401 刷新都请求该基址下的 `/xeai/sso/salt` 与 `/xeai/sso`。网关的 SSO 路由与业务通道不在同一根路径时必须配置。
 
+网关登录重定向判定（对齐 Java `61aa9e6`）：失效凭证下网关可能返回 301/302/303/307/308 并把 `Location` 指向登录页，SDK 只在 `Location` 的路径包含登录路径片段时按凭证失效处理（先换牌一次再重试，仍失败抛 `ApiError(401)`）。内置片段是 `/login`；网关登录页在其他路径时在 `worker.yml` 顶层声明：
+
+```yaml
+# 可省略。声明后替换内置的 /login（不是追加）；空白条目丢弃，全部为空时回落 /login。
+# 与 tools.browser.login-path-patterns（浏览器登录页探测）是两个独立配置。
+login-path-patterns:
+  - /sso/auth
+```
+
+取 `Location` 的路径部分（去掉 `?` 之后）选一段稳定前缀作为片段，不要带查询参数。指向其他路径的 3xx（例如后端自身的 307 斜杠规范化）保持原始状态码，不触发换牌。
+
 persistentToken 使用 `/xeai/sso` 外部身份服务，该服务不在 `taiyiflow-dev` 后端仓库内，必须单独验收。
 
 ## 协同主体与待办

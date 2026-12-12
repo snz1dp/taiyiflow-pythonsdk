@@ -21,7 +21,7 @@ from taiyiagent.collaboration.client import (
     _RECENT_PAGE_ROUNDS,
     connection_error_summary,
 )
-from taiyiagent.errors import ConfigurationError
+from taiyiagent.errors import ConfigurationError, TransportError
 
 
 class FakeWebSocket:
@@ -61,8 +61,13 @@ async def wait_until(predicate: Callable[[], bool]) -> None:
             await asyncio.sleep(0.005)
 
 
+async def _rest_down(path: str, body: dict[str, Any]) -> dict[str, Any]:
+    raise TransportError("REST unavailable in this test")
+
+
 def _plugin(**overrides: Any) -> CollaborationPlugin:
     values: dict[str, Any] = {
+        "rest_poster": _rest_down,
         "base_url": "https://platform.example.test/root",
         "api_key": "token-1",
         "client_id": "client-1",
@@ -666,13 +671,13 @@ async def test_schedule_once_success_failure_and_close() -> None:
 
 
 async def _started_plugin(
-    monkeypatch: pytest.MonkeyPatch, websocket: FakeWebSocket
+    monkeypatch: pytest.MonkeyPatch, websocket: FakeWebSocket, **overrides: Any
 ) -> CollaborationPlugin:
     async def connect(url: str, **kwargs: Any) -> FakeWebSocket:
         return websocket
 
     monkeypatch.setattr("taiyiagent.collaboration.client.connect", connect)
-    plugin = _plugin()
+    plugin = _plugin(**overrides)
     await plugin.start()
     await wait_until(lambda: plugin._websocket is not None)
     return plugin
@@ -718,6 +723,10 @@ async def test_notification_recent_acks_only_unacked_and_dedups(
     received: list[dict[str, Any]] = []
     plugin = await _started_plugin(monkeypatch, websocket)
     plugin.on_notification(received.append)
+    assert await plugin.fetch_recent_notifications(50)
+    request = websocket.sent.pop()
+    assert request["event"] == "notification.fetch_recent"
+    assert request["payload"] == {"limit": 50, "unread_only": True}
     websocket.feed(
         "notification.recent",
         {
@@ -732,19 +741,113 @@ async def test_notification_recent_acks_only_unacked_and_dedups(
                 {"notification_id": "n-4"},
                 "not-an-object",
             ],
-            "next_cursor": "d-2",
+            "next_cursor": "cursor-2",
         },
     )
-    await wait_until(lambda: len(received) == 3 and len(websocket.sent) == 2)
-    assert [item["payload"]["delivery_id"] for item in websocket.sent] == ["d-1", "d-3"]
-    assert all(item["event"] == "notification.ack" for item in websocket.sent)
+    await wait_until(lambda: len(received) == 3 and len(websocket.sent) == 3)
+    assert [item["payload"]["delivery_id"] for item in websocket.sent[:2]] == ["d-1", "d-3"]
+    assert all(item["event"] == "notification.ack" for item in websocket.sent[:2])
+    # oldest-first pages are chained along next_cursor
+    chained = websocket.sent[2]
+    assert chained["event"] == "notification.fetch_recent"
+    assert chained["payload"] == {"limit": 50, "unread_only": True, "cursor": "cursor-2"}
+
+    websocket.sent.clear()
+    websocket.feed("notification.recent", {"notifications": [], "next_cursor": "cursor-3"})
+    await asyncio.sleep(0.02)
+    assert websocket.sent[0]["payload"]["cursor"] == "cursor-3"
+
+    # a cursor that does not advance stops the chain
+    websocket.sent.clear()
+    websocket.feed("notification.recent", {"notifications": [], "next_cursor": "cursor-3"})
+    await asyncio.sleep(0.02)
+    assert websocket.sent == []
 
     websocket.feed("notification.deliver", {"notification_id": "n-1", "delivery_id": "d-1"})
-    await wait_until(lambda: len(websocket.sent) == 3)
+    await wait_until(lambda: len(websocket.sent) == 1)
     assert len(received) == 3
-    assert websocket.sent[2]["event"] == "notification.ack"
-    assert websocket.sent[2]["payload"] == {"delivery_id": "d-1"}
+    assert websocket.sent[0]["event"] == "notification.ack"
+    assert websocket.sent[0]["payload"] == {"delivery_id": "d-1"}
     await plugin.aclose()
+
+
+@pytest.mark.asyncio
+async def test_resume_ack_prefers_rest_and_suppresses_redelivery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Java f85c875: the REST resume-notification-ack is the primary channel
+    # (the Electron call); no WS frame is sent when it settles.
+    websocket = FakeWebSocket()
+    posted: list[tuple[str, dict[str, Any]]] = []
+
+    async def poster(path: str, body: dict[str, Any]) -> dict[str, Any]:
+        posted.append((path, body))
+        return {"acknowledged": True}
+
+    plugin = await _started_plugin(monkeypatch, websocket, rest_poster=poster)
+    received: list[ResumeRequest] = []
+
+    async def on_resume(request: ResumeRequest) -> None:
+        received.append(request)
+        await plugin.send_resume_notification_ack(
+            request.notification_id, request.checkpoint_id, request.checkpoint_version, "accepted"
+        )
+
+    plugin.on_resume_requested(on_resume)
+    payload = {
+        "notification_id": "checkpoint/1:4",
+        "checkpoint_id": "checkpoint/1",
+        "checkpoint_version": 4,
+        "session_id": "session-1",
+    }
+    websocket.feed("agent_loop.resume_requested", payload)
+    await wait_until(lambda: len(received) == 1 and len(posted) == 1)
+    assert posted[0] == (
+        "/api/v1/run/checkpoints/checkpoint%2F1/resume-notification-ack",
+        {"notification_id": "checkpoint/1:4", "checkpoint_version": 4, "client_id": "client-1"},
+    )
+    websocket.feed("agent_loop.resume_requested", payload)
+    await asyncio.sleep(0.02)
+    assert len(received) == 1
+    assert len(posted) == 1
+    assert websocket.sent == []
+    await plugin.aclose()
+
+
+@pytest.mark.asyncio
+async def test_unsettled_resume_ack_releases_the_receipt_claim() -> None:
+    # Neither channel settles (no socket, REST unavailable): the ack returns
+    # False and the platform's redelivery must reach the handler again.
+    plugin = _plugin()
+    received: list[ResumeRequest] = []
+    plugin.on_resume_requested(received.append)
+    payload: dict[str, Any] = {
+        "notification_id": "checkpoint-1:4",
+        "checkpoint_id": "checkpoint-1",
+        "checkpoint_version": 4,
+    }
+    assert not await plugin.send_resume_notification_ack("checkpoint-1:4", "checkpoint-1", 4)
+    await plugin._resume_requested(payload)
+    await plugin._resume_requested(payload)
+    assert len(received) == 2
+    await plugin.aclose()
+
+
+@pytest.mark.asyncio
+async def test_notification_replay_is_capped_per_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("taiyiagent.collaboration.client._MAX_NOTIFICATION_PAGES", 3)
+    websocket = FakeWebSocket()
+    plugin = await _started_plugin(monkeypatch, websocket)
+    assert await plugin.fetch_recent_notifications(50)
+    websocket.sent.clear()
+    for index in range(10):
+        websocket.feed("notification.recent", {"notifications": [], "next_cursor": f"c{index}"})
+        await asyncio.sleep(0.005)
+    # the first page plus at most two chained pages: three pages in total
+    assert len(websocket.sent) == 2
+    assert websocket.sent[-1]["payload"]["cursor"] == "c1"
 
 
 @pytest.mark.asyncio
@@ -787,13 +890,13 @@ async def test_notification_read_and_fetch_recent_use_backend_fields(
 
     assert await plugin.fetch_recent_notifications(50, "d-2")
     assert websocket.sent[-1]["event"] == "notification.fetch_recent"
-    assert websocket.sent[-1]["payload"] == {"limit": 50, "cursor": "d-2"}
+    assert websocket.sent[-1]["payload"] == {"limit": 50, "unread_only": True, "cursor": "d-2"}
 
     assert await plugin.fetch_recent_notifications(100)
-    assert websocket.sent[-1]["payload"] == {"limit": 100}
+    assert websocket.sent[-1]["payload"] == {"limit": 100, "unread_only": True}
 
     assert await plugin.fetch_recent_notifications(10, "  ")
-    assert websocket.sent[-1]["payload"] == {"limit": 10}
+    assert websocket.sent[-1]["payload"] == {"limit": 10, "unread_only": True}
 
     with pytest.raises(ValueError):
         await plugin.fetch_recent_notifications(0)
@@ -868,9 +971,11 @@ async def test_resume_request_delivers_typed_fields_and_dedups(
     }
     websocket.feed("agent_loop.resume_requested", payload)
     websocket.feed("agent_loop.resume_requested", payload)
-    await wait_until(lambda: len(received) == 1)
+    # The handler below never acks, so the receipt claim is released and the
+    # platform's redelivery must reach it again.
+    await wait_until(lambda: len(received) == 2)
     await asyncio.sleep(0.02)
-    assert len(received) == 1
+    assert len(received) == 2
     request = received[0]
     assert request.notification_id == "checkpoint-1:4"
     assert request.checkpoint_id == "checkpoint-1"
@@ -897,6 +1002,12 @@ async def test_resume_request_delivers_typed_fields_and_dedups(
             "result": "accepted",
         },
     }
+
+    # once the ack settled, the same notification_id is suppressed
+    websocket.feed("agent_loop.resume_requested", payload)
+    await asyncio.sleep(0.02)
+    assert len(received) == 2
+    assert len(websocket.sent) == 1
     await plugin.aclose()
 
 

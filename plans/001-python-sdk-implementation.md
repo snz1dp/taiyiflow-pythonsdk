@@ -1103,6 +1103,9 @@ Q26=A 推翻本文第 469、836、1156 行「扫描 edit 补报归属过滤—�
 | 24 | （Phase 27）`request_user_action` 挂起、用户确认后恢复、平台不支持时的降级提示；浏览器登录页探测命中后的提示 | `test_request_user_action.py`、`test_browser_login_gate.py` | 挂起调用进入待办并在用户确认后续跑、放弃后返回错误；`support_suspend=false` 时返回降级文案；真实登录页 navigate 后结果带提示 | 待执行 | 待执行 |
 | 25 | （Phase 26）协同握手 `device-name` 被平台接受、就绪超时提示、工作区扫描审计（`file_operations`/`workspace_audit`） | `test_worker_auth.py`、`test_shell_workspace_audit.py` | 握手 query 带配置的 `device-name`；凭证错误时就绪超时带状态码摘要；真实工作区下解释器命令返回产物变更且不完整扫描被标记 | 待执行 | 待执行 |
 | 26 | （2026-12-12 resume 竞态修复）平台恢复通知早于冻结源流关闭、同一流上 waiting 后出现 ready 的 `tool_suspend` 检查点 | `test_worker_suspend_adopt.py`、`test_suspend_session.py` | 通知先到时任务在会话落定后续跑而不搁浅，120 秒内未落定则不回执、由平台重投；同流出现 ready 检查点后 run 正常结束、会话为 DONE；确认后端是否在同一流上发布 ready 检查点及其载荷是否带挂起 id 数组 | 待执行 | 待执行 |
+| 27 | （2026-12-12 Java `61aa9e6` 跟进）网关登录重定向判定与 `login-path-patterns` | `test_worker_support_coverage.py` | 失效凭证下网关返回 302 且 `Location` 指向 `/login/index.html?...&token=...` 时恰好换牌一次、错误信息不含 token；后端自身的 307（斜杠规范化）保持 307 且不换牌；配置自定义登录路径后指向该路径的重定向按凭证失效处理 | 待执行 | 待执行 |
+| 28 | （2026-12-12 Java `f85c875` 跟进）恢复通知回执 REST 优先与通知补投翻页 | `test_collaboration.py` | `POST /api/v1/run/checkpoints/{checkpoint_id}/resume-notification-ack` 由发起恢复的终端确认后平台停止重投，其他终端确认得 403；协同 WS 掉线期间回执仍可经 REST 送达且不被重复处理；离线未读通知超过 50 条时沿 `next_cursor` 补投到最新一条，超过 20 页的部分有告警 | 待执行 | 待执行 |
+| 29 | （2026-12-12 Java `f85c875`/`8ec6e70` 跟进）cancelled 终态确认 REST feedback 优先 | `test_worker_tasks_coverage.py` | `POST /api/v1/agents/client/collaborations/{task_id}/feedback`（`event=status`、`status=cancelled`、`client_id`、`device_id`）后任务快照为 cancelled 且不再经 WS 重复发送；接口被拒或受理后快照未流转时回落 WS `task.status`；令牌过期时 401 触发一次换牌重试而不回落 WS | 待执行 | 待执行 |
 
 联调通过前，对应阶段标记“待联调”，不得仅凭单元测试宣称完整兼容。
 

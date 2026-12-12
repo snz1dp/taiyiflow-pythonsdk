@@ -139,7 +139,7 @@ SSE 解析支持 `event:`、多行 `data:`、封套 JSON、EOF 和错误响应�
 
 - 使用 `Authorization: Bearer` 和配置的 credential headers。
 - 动态 access token 每次请求读取；401 换牌后每个操作最多重试一次。
-- 网关登录页（Phase 24.5）：凭证失效时部分网关对 JSON 调用直接返回 **200 + `Content-Type: text/html`** 的登录页而非 401。两种响应按凭证失效处理：JSON 调用路径（`RestClient.request()` 及其 `get`/`post`/`patch`/`delete` 等封装）收到 **2xx 但响应体不是 JSON**（不限于 `text/html`，空响应体除外）；任意调用收到 **302**。处理方式相同：先触发一次 `on_unauthorized` 换牌并重试，重试后仍为异常（或未配置换牌回调）则抛 `ApiError(401)`，`detail` 为「凭证已失效（网关返回登录页）…」。`get_bytes`、`stream` 等原始字节与下载路径的 2xx 响应体不做 JSON 判定（非 JSON 可能是合法产物），但 302 同样处理。空响应体返回 `{}`；其他 3xx 与非 2xx 的 HTML 保持原状态码。persistentToken 换牌端点（`/xeai/sso/salt`、`/xeai/sso`）返回登录页、2xx 非 JSON 或 302 时抛明确文案的 `AuthenticationError`，已存储的凭证不被清除。
+- 网关登录页（Phase 24.5）：凭证失效时部分网关对 JSON 调用直接返回 **200 + `Content-Type: text/html`** 的登录页而非 401。两种响应按凭证失效处理：JSON 调用路径（`RestClient.request()` 及其 `get`/`post`/`patch`/`delete` 等封装）收到 **2xx 但响应体不是 JSON 对象或数组**（不限于 `text/html`，空响应体除外；标量 JSON 同样视为登录页）；任意调用收到 **301/302/303/307/308 且 `Location` 的路径命中登录路径片段**（大小写不敏感的包含判断，内置 `/login`；可经 `RestClient(login_path_patterns=...)` 或 Worker 配置顶层 `login-path-patterns` 替换，声明即替换默认值，空白条目丢弃，全空回落默认）。处理方式相同：先触发一次 `on_unauthorized` 换牌并重试，重试后仍为异常（或未配置换牌回调）则抛 `ApiError(401)`，`detail` 为「凭证已失效（网关返回登录页）…」或「凭证已失效（网关重定向至登录页）…」。`get_bytes`、`stream` 等原始字节与下载路径的 2xx 响应体不做 JSON 判定（非 JSON 可能是合法产物），但登录重定向同样处理（`get_bytes` 亦触发一次换牌重试）。空响应体返回 `{}`；未命中登录路径的 3xx（如后端自身的 307 斜杠规范化）、不带 `Location` 的 3xx 与非 2xx 的 HTML 保持原状态码且不触发换牌；`request_raw`/`get_raw`/`post_raw` 不做登录重定向判定，原样返回响应。persistentToken 换牌端点（`/xeai/sso/salt`、`/xeai/sso`）返回登录页、2xx 非 JSON 或 302 时抛明确文案的 `AuthenticationError`，已存储的凭证不被清除。
 - `ApiError` 保留 HTTP 状态码与结构化 `detail/code`。
 - 出站模型使用线上 alias 并排除 `None`，入站模型保留合理前向兼容性。
 - 空响应、上传下载、超时和连接取消按传输语义处理。

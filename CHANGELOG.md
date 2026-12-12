@@ -6,6 +6,18 @@
 
 ## [Unreleased]
 
+### 变更（Java SDK 跟进，2026-12-12）
+
+对齐 Java `61aa9e6`、`f85c875`、`8ec6e70` 与后端 `a203a4222e`、`8006605956` 的新契约：
+
+- **REST 登录重定向按目标路径判定**。**行为变更**：此前任意 302 都按凭证失效处理（触发一次换牌，最终抛 `ApiError(401)`）；现在仅当 301/302/303/307/308 的 `Location` 路径命中登录路径片段（内置 `/login`，大小写不敏感）时才如此，指向其他路径的 3xx（如后端自身的 307 斜杠规范化）保持原始状态码且不触发换牌。重定向形态的错误 detail 为「凭证已失效（网关重定向至登录页）…」。
+- **登录路径可配置**：`RestClient(login_path_patterns=[...])` 与 `worker.yml` 顶层 `login-path-patterns`（`DigitalWorker` 同名参数），声明即替换默认值，空白条目丢弃，全空回落默认。
+- **2xx 标量 JSON 视为登录页**（对齐 Java `isNonJsonSuccess`）：JSON 调用收到 `200` 且响应体不是 JSON 对象或数组（如 `"ok"`、`123`）时按登录页处理；空响应体仍返回 `{}`。
+- `get_bytes` 下载路径补齐登录重定向判定（先换牌一次再重试）。
+- **通知补投翻页**：`fetch_recent_notifications` 请求固定带 `unread_only: true`（**行为变更**），并沿回复的 `next_cursor` 自动续取，单次请求最多 20 页，游标不前进即停。此前只取一页，离线通知较多时会漏掉最新的投递。
+- **恢复通知回执 REST 优先**：`send_resume_notification_ack` 先调用 `POST /api/v1/run/checkpoints/{checkpoint_id}/resume-notification-ack`，失败时回落 WS 帧；只有送达成功才抑制平台对同一 `notification_id` 的重投，未送达时返回 `False` 并释放本地认领（此前 WS 掉线时回执未送达也会吞掉重投）。`CollaborationPlugin` 新增 `rest_poster` 参数。
+- **cancelled 终态确认 REST 优先**：`PlatformTaskReporter` 新增 `set_cancelled_feedback_identity()`，登记后先调用 `POST /api/v1/agents/client/collaborations/{task_id}/feedback`，接口被拒或受理后快照未流转为 cancelled 时回落 WS `task.status`；409 重读一次快照后重试，401 交给换牌重试而不回落 WS。`DigitalWorker` 启动时自动登记，并让默认回报器与协同插件共用 Worker 可换牌的 REST 客户端。
+
 ### 变更（Phase 26–28 收尾补齐，2026-12-12）
 
 - **会话关闭时停止后台进程**：`AgentSession.aclose()` 会停止该会话仍在运行的后台进程（对齐 Java `ShellPlugin` 的 `onClose`）。**行为变更**：此前关闭会话后这些进程会继续运行，直到自然退出或 Agent/Worker 关闭。一次运行到达终态（如 DONE）不停止后台进程。

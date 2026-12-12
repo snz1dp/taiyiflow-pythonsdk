@@ -5,6 +5,10 @@ base-url: http://taiyiflow-platform:8080
 # SSO exchange base for persistent tokens (salt + exchange + 401 refresh). Leave unset to
 # use base-url; set it when the gateway exposes /xeai/sso at a different root.
 # auth-base-url: https://gateway.example.com
+# Gateway login-page path fragments for the REST login-redirect check (default: /login).
+# A declared list replaces the default; use it when the gateway login page lives elsewhere.
+# login-path-patterns:
+#   - /sso/auth
 # Collaboration handshake client-type: text | agentbot | assistant. Unset derives it from the
 # auth form (principal credential -> assistant, api_key/jwt -> agentbot, persistent_token -> text).
 # A persistent_token worker (human account) cannot self-report assistant or agentbot.

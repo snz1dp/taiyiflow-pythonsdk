@@ -229,7 +229,7 @@ class PersistentWorkerAuth(WorkerAuth):
                 self._base_url + "/xeai/sso/salt",
                 params={"persistent_token": token},
             )
-            salt = _successful_data(salt_response)
+            salt = _successful_data(salt_response, self._base_url or "")
             ticket = _required_text(salt, "ticket")
             value = _required_text(salt, "value")
             signature = base64.b64encode(
@@ -244,7 +244,7 @@ class PersistentWorkerAuth(WorkerAuth):
                     "alg": "SHA-256",
                 },
             )
-            token_data = _successful_data(token_response)
+            token_data = _successful_data(token_response, self._base_url or "")
             access_token = _required_text(token_data, "access_token")
             rotated = token_data.get("persistent_token")
             persistent_token = rotated if isinstance(rotated, str) and rotated.strip() else token
@@ -293,8 +293,8 @@ class _LoginPage(Exception):
     pass
 
 
-def _successful_data(response: httpx.Response) -> dict[str, object]:
-    if is_login_page(response):
+def _successful_data(response: httpx.Response, base_url: str) -> dict[str, object]:
+    if is_login_page(response, base_url=base_url):
         raise _LoginPage
     response.raise_for_status()
     value = response.json()

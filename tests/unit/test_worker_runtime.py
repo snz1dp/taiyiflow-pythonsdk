@@ -11,7 +11,11 @@ import respx
 
 from taiyiagent import ToolExecutionContext
 from taiyiagent.collaboration import TaskCancel, TaskDispatch
-from taiyiagent.errors import ApiError, ReportConflictError, ToolExecutionError
+from taiyiagent.errors import (
+    ApiError,
+    ReportConflictError,
+    ToolExecutionError,
+)
 from taiyiagent.hooks import PermissionDecision, PermissionHook, PermissionPolicy
 from taiyiagent.models import ToolCall, ToolResult
 from taiyiagent.transport import JsonValue
@@ -31,6 +35,8 @@ from taiyiagent.worker import (
     WorkerRole,
     WorkerState,
 )
+
+from .test_collaboration import FakeWebSocket
 
 
 class Handler:
@@ -539,6 +545,45 @@ async def test_worker_wires_cancelled_confirmation_to_collaboration_ws(tmp_path:
     await reporter.cancelled(task(), "cancel-1")
     assert sent == [("task-1", "cancelled", 9, {"cancel_request_id": "cancel-1"})]
     assert patch.call_count == 0
+    await worker.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_worker_start_registers_rest_channels_for_reporter_and_plugin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Java f85c875/8ec6e70: the default reporter shares the worker's
+    # refreshable REST client; start() registers the feedback identity and
+    # gives the worker-created plugin the same client for resume acks.
+    websocket = FakeWebSocket()
+    connected = asyncio.Event()
+
+    async def connect(url: str, **kwargs: object) -> FakeWebSocket:
+        connected.set()
+        return websocket
+
+    monkeypatch.setattr("taiyiagent.collaboration.client.connect", connect)
+    worker = DigitalWorker(
+        base_url="https://example.test",
+        auth=WorkerAuth.api_key("secret"),
+        workspace=tmp_path / "workspace",
+        identity=WorkerIdentity("worker-1", "Worker"),
+        identity_validator=IdentityValidator(),
+        client_id="client-1",
+        device_id="device-1",
+    )
+    connecting = asyncio.create_task(worker.start())
+    # the plugin sends nothing before the platform's connection.ready
+    await asyncio.wait_for(connected.wait(), timeout=1)
+    websocket.feed("connection.ready", {"client_id": "client-1"})
+    await asyncio.wait_for(connecting, timeout=5)
+    reporter = worker._reporter
+    assert isinstance(reporter, PlatformTaskReporter)
+    assert reporter._rest is worker._rest
+    assert reporter._cancelled_feedback_identity == ("client-1", "device-1")
+    plugin = worker._collaboration
+    assert plugin is not None and plugin._rest_poster == worker._rest.post
     await worker.aclose()
 
 

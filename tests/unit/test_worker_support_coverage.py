@@ -24,7 +24,12 @@ from taiyiagent.tools.outbox import (
     safe_error,
 )
 from taiyiagent.transport import RestClient
-from taiyiagent.transport.rest import LOGIN_PAGE_DETAIL, append_query, is_login_page
+from taiyiagent.transport.rest import (
+    LOGIN_PAGE_DETAIL,
+    LOGIN_REDIRECT_DETAIL,
+    append_query,
+    is_login_page,
+)
 from taiyiagent.worker import EncryptedFileCredentialStore, PersistentCredentials
 
 # ---------------------------------------------------------------------------
@@ -342,6 +347,7 @@ ABNORMAL_2XX = [
         httpx.Response(200, text='{"broken"', headers={"Content-Type": "application/json"}),
         id="broken-json",
     ),
+    pytest.param(httpx.Response(200, json="ok"), id="scalar-json"),
 ]
 
 
@@ -398,16 +404,35 @@ def test_login_page_matrix() -> None:
     # An empty body is a no-content result, not a login page.
     assert not is_login_page(httpx.Response(204, headers={"Content-Type": "text/html"}))
     assert not is_login_page(httpx.Response(200, headers={"Content-Type": "text/html"}))
-    assert is_login_page(
-        httpx.Response(302, text=LOGIN_PAGE, headers={"Content-Type": "text/html"})
+    # A scalar JSON body is not an API payload either (Java isNonJsonSuccess).
+    assert is_login_page(httpx.Response(200, json="ok"))
+    # Only a redirect that targets a login path is a login surface; the
+    # backend's own 307 slash normalisation and a missing Location are not.
+    for status in (301, 302, 303, 307, 308):
+        assert is_login_page(httpx.Response(status, headers={"Location": "/login/index.html"}))
+        assert is_login_page(
+            httpx.Response(status, headers={"Location": "/sso/Auth?service=x"}),
+            base_url="https://api.test/root",
+            login_path_patterns=["/sso/auth"],
+        )
+        assert not is_login_page(httpx.Response(status))
+        assert not is_login_page(httpx.Response(status, headers={"Location": "/api/v1/x/"}))
+    assert not is_login_page(httpx.Response(302, headers={"Location": "http://[bad"}))
+    # Declared patterns replace the default; blank entries are dropped.
+    assert not is_login_page(
+        httpx.Response(302, headers={"Location": "/login"}),
+        login_path_patterns=[" ", "/sso"],
     )
-    assert is_login_page(httpx.Response(302))
-    # Outside JSON calls only the redirect is abnormal: HTML may be the product.
+    assert is_login_page(
+        httpx.Response(302, headers={"Location": "/login"}),
+        login_path_patterns=[" "],
+    )
+    # Outside JSON calls only the login redirect is abnormal: HTML may be the product.
     assert not is_login_page(
         httpx.Response(200, text=LOGIN_PAGE, headers={"Content-Type": "text/html"}),
         json_expected=False,
     )
-    for status in (301, 303, 307, 308, 401, 503):
+    for status in (401, 503):
         assert not is_login_page(
             httpx.Response(status, text=LOGIN_PAGE, headers={"Content-Type": "text/html"})
         )
@@ -441,6 +466,83 @@ async def test_rest_redirect_refreshes_credentials_once_on_json_raw_and_stream_c
 
 
 @respx.mock
+async def test_rest_non_login_redirect_keeps_the_raw_status() -> None:
+    # Java XD-B2: the backend's 307 slash normalisation is not a login
+    # surface; it neither turns into a 401 nor triggers a credential refresh.
+    route = respx.get("https://api.test/thing").mock(
+        return_value=httpx.Response(307, headers={"Location": "https://api.test/thing/"})
+    )
+    refreshed = {"n": 0}
+
+    async def refresh() -> None:
+        refreshed["n"] += 1
+
+    client = RestClient("https://api.test", api_key="key", on_unauthorized=refresh)
+    try:
+        with pytest.raises(ApiError) as excinfo:
+            await client.get("/thing")
+        assert excinfo.value.status_code == 307
+        raw = await client.get_raw("/thing", raise_for_status=False)
+        assert raw.status_code == 307
+        with pytest.raises(ApiError) as excinfo:
+            await client.get_bytes("/thing")
+        assert excinfo.value.status_code == 307
+        assert refreshed["n"] == 0
+        assert route.call_count == 3
+    finally:
+        await client.aclose()
+
+
+@respx.mock
+async def test_rest_download_login_redirect_refreshes_once() -> None:
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(
+                302, headers={"Location": "/taiyi/composer/login?token=secret-value"}
+            )
+        return httpx.Response(200, content=b"<html>product</html>")
+
+    respx.get("https://api.test/files/a").mock(side_effect=handler)
+    refreshed = {"n": 0}
+
+    async def refresh() -> None:
+        refreshed["n"] += 1
+
+    client = RestClient("https://api.test", api_key="key", on_unauthorized=refresh)
+    try:
+        # An HTML download that is not a redirect to the login page is the product.
+        assert await client.get_bytes("/files/a") == b"<html>product</html>"
+        assert refreshed["n"] == 1 and calls["n"] == 2
+    finally:
+        await client.aclose()
+
+
+@respx.mock
+async def test_rest_login_path_patterns_are_configurable() -> None:
+    respx.get("https://api.test/thing").mock(
+        return_value=httpx.Response(302, headers={"Location": "/sso/Auth?service=x"})
+    )
+    configured = RestClient("https://api.test", api_key="key", login_path_patterns=["/SSO/auth "])
+    try:
+        with pytest.raises(ApiError) as excinfo:
+            await configured.get("/thing")
+        assert excinfo.value.status_code == 401
+        assert excinfo.value.detail == {"detail": LOGIN_REDIRECT_DETAIL}
+    finally:
+        await configured.aclose()
+    default = RestClient("https://api.test", api_key="key")
+    try:
+        with pytest.raises(ApiError) as excinfo:
+            await default.get("/thing")
+        assert excinfo.value.status_code == 302
+    finally:
+        await default.aclose()
+
+
+@respx.mock
 async def test_rest_redirect_without_refresh_is_a_sanitized_401() -> None:
     route = respx.get("https://api.test/thing").mock(
         return_value=httpx.Response(302, headers={"Location": "/taiyi/composer/login?token-secret"})
@@ -450,7 +552,7 @@ async def test_rest_redirect_without_refresh_is_a_sanitized_401() -> None:
         with pytest.raises(ApiError) as excinfo:
             await client.get_bytes("/thing")
         assert excinfo.value.status_code == 401
-        assert excinfo.value.detail == {"detail": LOGIN_PAGE_DETAIL}
+        assert excinfo.value.detail == {"detail": LOGIN_REDIRECT_DETAIL}
         assert "token-secret" not in str(excinfo.value)
         assert route.call_count == 1
     finally:

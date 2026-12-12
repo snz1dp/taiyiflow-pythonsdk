@@ -303,6 +303,7 @@ class DigitalWorker:
         client_type: Literal["web", "device", "cli", "desktop"] = "device",
         default_flow_id: str = "",
         auth_base_url: str = "",
+        login_path_patterns: Sequence[str] | None = None,
         collaboration_client_type: str = "",
         principal_id: str = "",
     ) -> None:
@@ -371,6 +372,7 @@ class DigitalWorker:
         self._worker_registrar = worker_registrar
         self._identity_validator = identity_validator
         self._auth_base_url = auth_base_url.strip()
+        self._login_path_patterns = login_path_patterns
         self._collaboration_client_type = collaboration_client_type.strip()
         self._configured_principal_id = principal_id.strip()
         # PN-B: the tyac- principal credential rides its own header next to the
@@ -398,6 +400,7 @@ class DigitalWorker:
             on_unauthorized=(
                 self._refresh_after_unauthorized if self.auth.supports_refresh else None
             ),
+            login_path_patterns=self._login_path_patterns,
         )
         self.principals = PrincipalClient(self._rest)
         self.memories = MemoryClient(self._rest)
@@ -405,11 +408,10 @@ class DigitalWorker:
         self.client_directory = ClientDirectoryClient(self._rest)
         self.quota_credits = QuotaCreditClient(self._rest)
         self.probes = PlatformProbeClient(self._rest)
+        # The default reporter shares the worker's REST client so its calls
+        # refresh an expired token once (Java 8ec6e70).
         self._reporter = task_reporter or PlatformTaskReporter(
-            self.base_url,
-            auth,
-            timeout=request_timeout,
-            credential_headers=auth.principal_credential_headers(),
+            self.base_url, auth, timeout=request_timeout, rest=self._rest
         )
         if isinstance(self._reporter, PlatformTaskReporter):
             # D-AI4-CANCEL (Java 0a75f3a): cancelled terminal confirmation goes
@@ -505,6 +507,8 @@ class DigitalWorker:
                 self.instance_id = _load_or_create_instance_id(self.workspace)
             self.client_id = self.client_id or str(uuid.uuid4())
             self.device_id = self.device_id or self.auth.device_id
+            if isinstance(self._reporter, PlatformTaskReporter):
+                self._reporter.set_cancelled_feedback_identity(self.client_id, self.device_id or "")
             await self._load_subtask_quota()
             self._ready = asyncio.Event()
             if self._collaboration is None:
@@ -521,6 +525,7 @@ class DigitalWorker:
                     credential_headers=self._credential_headers,
                     connect_timeout=self.connect_timeout,
                     client_type=client_type,
+                    rest_poster=self._rest.post,
                 )
             self._collaboration.on_task_dispatch(self._dispatch)
             self._collaboration.on_task_snapshot(self._task_snapshot)
