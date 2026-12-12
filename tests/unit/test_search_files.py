@@ -197,6 +197,70 @@ async def test_glob_include_exclude_filters(tmp_path: Path) -> None:
     assert {item["path"] for item in included.result["matches"]} == {"src/app.py"}
 
 
+async def test_include_excluded_dirs_is_opt_in(tmp_path: Path) -> None:
+    make_tree(tmp_path)
+    plugin = SearchPlugin(tmp_path)
+    skipped = await run(plugin, {"pattern": "alpha", "caseSensitive": False})
+    assert {item["path"] for item in skipped.result["matches"]} == {
+        "readme.md",
+        "src/app.py",
+        "src/util.js",
+    }
+
+    included = await run(
+        plugin, {"pattern": "alpha", "caseSensitive": False, "includeExcludedDirs": True}
+    )
+    paths = {item["path"] for item in included.result["matches"]}
+    assert paths == {
+        "readme.md",
+        "src/app.py",
+        "src/util.js",
+        "node_modules/dep.py",
+    }
+    # Binary files stay skipped; hidden entries stay under includeHidden.
+    (tmp_path / "image.png").write_text("alpha png\n", encoding="utf-8")
+    with_binary = await run(
+        plugin, {"pattern": "alpha", "caseSensitive": False, "includeExcludedDirs": True}
+    )
+    paths = {item["path"] for item in with_binary.result["matches"]}
+    assert "image.png" not in paths
+    assert ".git/config" not in paths
+
+
+async def test_slashless_patterns_match_file_names_and_ancestor_dirs(tmp_path: Path) -> None:
+    (tmp_path / "node_modules" / "dep").mkdir(parents=True)
+    (tmp_path / "node_modules" / "dep" / "dep.js").write_text("needle\n", encoding="utf-8")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "deep.js").write_text("needle\n", encoding="utf-8")
+    (tmp_path / "root.java").write_text("needle\n", encoding="utf-8")
+    plugin = SearchPlugin(tmp_path)
+
+    by_file_name = await run(plugin, {"pattern": "needle", "includePatterns": ["*.js"]})
+    assert {item["path"] for item in by_file_name.result["matches"]} == {"src/deep.js"}
+
+    by_ancestor = await run(
+        plugin,
+        {"pattern": "needle", "excludePatterns": ["src"], "includeExcludedDirs": True},
+    )
+    assert {item["path"] for item in by_ancestor.result["matches"]} == {
+        "node_modules/dep/dep.js",
+        "root.java",
+    }
+
+    with_slash = await run(
+        plugin,
+        {
+            "pattern": "needle",
+            "excludePatterns": ["node_modules/dep"],
+            "includeExcludedDirs": True,
+        },
+    )
+    assert {item["path"] for item in with_slash.result["matches"]} == {
+        "src/deep.js",
+        "root.java",
+    }
+
+
 def test_glob_translation_rules() -> None:
     def matches(pattern: str, path: str) -> bool:
         return re.compile("^" + _glob_to_regex(pattern) + "$").match(path) is not None

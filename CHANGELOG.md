@@ -6,6 +6,16 @@
 
 ## [Unreleased]
 
+### 变更（文件搜索与递归 grep 的默认排除目录，2026-12-12）
+
+对齐 Java 与 Electron 同日的工作区改动（两仓截至对齐时均未提交）：
+
+- **递归 `grep` 自动排除重目录**：`shell_exec`（及 `shell`、`bash`、`execute_command`）执行 `grep` 且带 `-r`/`-R`/`--recursive`/`--dereference-recursive` 时，自动追加 `--exclude-dir`，跳过与 `search_files` 相同的默认排除目录（`node_modules`、`.git`、`dist`、`build` 等）。**行为变更**：此前递归 `grep` 会遍历这些目录，依赖较多时一次搜索可能长时间占满 CPU。调用方自己传了 `--exclude-dir` 或 `--no-exclude-dir` 时不追加；非递归 `grep`、`egrep`、`rg` 与其他命令不受影响。
+- **`search_files` 新增 `includeExcludedDirs`**（默认 `false`）：为 `true` 时搜索默认排除目录；隐藏文件与目录仍受 `includeHidden` 约束。
+- **`search_files` 的 `includePatterns`/`excludePatterns` 改为 ripgrep `-g` 语义**。**行为变更**：不含 `/` 的模式（如 `*.js`）此前只匹配搜索根顶层的文件，现在匹配任意层级的同名文件；排除模式（如 `src`）命中任意一层上级目录时，该目录下的文件一并排除。含 `/` 的模式仍按相对搜索根的完整路径匹配。
+- **`search`/`grep` 跳过默认排除目录**。**行为变更**：此前不跳过任何目录。搜索根本身位于排除目录内时（如 `path="node_modules"`）照常搜索，没有开关可以关闭。
+- 默认排除目录清单补入 `*.egg-info`（仅对递归 `grep` 的 `--exclude-dir` 生效）。规则见[搜索工具](docs/plugins.md#搜索工具)与[Shell 与后台进程](docs/plugins.md#shell-与后台进程)。
+
 ### 变更（Java SDK 跟进，2026-12-12）
 
 对齐 Java `61aa9e6`、`f85c875`、`8ec6e70` 与后端 `a203a4222e`、`8006605956` 的新契约：

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shlex
 import stat
 from collections.abc import Callable
@@ -26,6 +27,7 @@ from .runtime import (
     UserInteractionHandler,
     UserInteractionRequest,
 )
+from .search import FILE_SEARCH_SKIP_DIRS
 from .workspace import (
     AUDIT_NOTE,
     AuditResult,
@@ -44,6 +46,7 @@ _BUILD_COMMANDS = frozenset(
     {"npm", "yarn", "pnpm", "mvn", "mvnw", "gradle", "gradlew", "cargo", "go", "make"}
 )
 _BUILD_ACTIONS = frozenset({"run", "build", "install", "test", "generate", "compile", "package"})
+_GREP_SHORT_OPTIONS = re.compile(r"-[A-Za-z]*[rR][A-Za-z]*")
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +106,7 @@ class ShellPlugin:
             arguments = _resolve_argv(command, args.get("args"))
             if not arguments or arguments[0] not in self.allowed_commands:
                 return ToolResult.fail(call.id, f"Command not in whitelist: {command}")
+            arguments = _with_default_grep_excludes(arguments)
             raw_cwd = args.get("workingDirectory")
             if raw_cwd is None:
                 raw_cwd = args.get("working_directory")
@@ -728,6 +732,9 @@ _COMMAND_DESCRIPTION = (
     "构建或批量输出落在某个目录时声明目录路径（不存在的目录以 / 结尾）："
     '{"command":"npm run build","fileOperations":[{"type":"create",'
     '"path":"dist/"}]}。'
+    "递归 grep（带 -r/-R）会自动追加 --exclude-dir，跳过与 search_files 相同的默认排除目录"
+    "（node_modules、.git、dist、build 等）；"
+    "需要搜索这些目录时显式传入 --exclude-dir 或 --no-exclude-dir。"
 )
 
 
@@ -867,6 +874,35 @@ def _should_scan(args: dict[str, Any], arguments: list[str]) -> bool:
 def _handle(args: dict[str, Any]) -> str | None:
     value = args.get("process_handle") or args.get("handle")
     return value if isinstance(value, str) and value.strip() else None
+
+
+def _with_default_grep_excludes(arguments: list[str]) -> list[str]:
+    # A recursive grep otherwise walks dependency and build directories; the
+    # caller's own --exclude-dir/--no-exclude-dir replaces the default.
+    if not arguments or _base_executable_name(arguments[0]) != "grep":
+        return arguments
+    recursive = False
+    for option in arguments[1:]:
+        if option == "--":
+            break
+        if option in ("--recursive", "--dereference-recursive") or _GREP_SHORT_OPTIONS.fullmatch(
+            option
+        ):
+            recursive = True
+        elif option.startswith("--exclude-dir") or option.startswith("--no-exclude-dir"):
+            return arguments
+    if not recursive:
+        return arguments
+    return [
+        arguments[0],
+        *(f"--exclude-dir={name}" for name in FILE_SEARCH_SKIP_DIRS),
+        *arguments[1:],
+    ]
+
+
+def _base_executable_name(executable: str) -> str:
+    name = executable.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return name[:-4] if name.endswith(".exe") else name
 
 
 def _offset(value: Any) -> int:

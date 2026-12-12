@@ -95,6 +95,32 @@ async def test_search_finds_text_and_regex(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_search_skips_excluded_dirs_unless_root_is_inside_one(tmp_path: Path) -> None:
+    (tmp_path / "root.txt").write_text("needle\n")
+    (tmp_path / "node_modules").mkdir()
+    (tmp_path / "node_modules" / "dep.txt").write_text("needle\n")
+    (tmp_path / ".hidden").mkdir()
+    (tmp_path / ".hidden" / "note.txt").write_text("needle\n")
+    plugin = SearchPlugin(tmp_path)
+
+    scanned = await plugin.search(call("1", "search", pattern="needle"))
+    assert [item["file"] for item in scanned.result["matches"]] == ["root.txt", ".hidden/note.txt"]
+
+    scoped = await plugin.search(call("2", "search", pattern="needle", path="node_modules"))
+    assert [item["file"] for item in scoped.result["matches"]] == ["node_modules/dep.txt"]
+
+
+def test_search_files_schema_exposes_include_excluded_dirs(tmp_path: Path) -> None:
+    from taiyiagent.plugins import PluginManager
+
+    manager = PluginManager()
+    SearchPlugin.register(manager, tmp_path)
+    definition = manager.get_definition("search_files")
+    assert definition is not None
+    assert definition.input_schema["properties"]["includeExcludedDirs"] == {"type": "boolean"}
+
+
+@pytest.mark.asyncio
 async def test_shell_executes_whitelisted_argv_without_shell(tmp_path: Path) -> None:
     plugin = ShellPlugin(tmp_path, [sys.executable])
     context = ToolExecutionContext(session_id="session")

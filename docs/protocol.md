@@ -1,182 +1,339 @@
 # 传输协议参考
 
-协议事实以 `../taiyiflow-dev` 后端代码为准；Java SDK 是功能与可靠性参照，不代替后端协议。Python 属性使用 `snake_case`，线上 JSON 字段和协议字符串保持原样。
+本页说明 SDK 与平台之间的四条通道各自承载什么、帧与字段长什么样、关闭码和错误如何解释，以及 SDK 对每种情况的处理方式。协议事实以平台后端实现为准；本页描述的是 SDK 当前实际发送与接受的内容，字段名均可在 `src/taiyiagent` 源码中找到对应位置。
 
-## 通道与端点
+页面约定：Python 属性使用 `snake_case`，线上 JSON 字段与协议字符串保持原样。本文中的表格列出的是线上字段名。
 
-| 通道 | 端点/格式 |
-|------|-----------|
-| 对话 WebSocket | `/api/v1/run/{flow_id}/websocket` |
-| SSE | `POST /api/v1/run/{flow_id}/stream` |
-| 协议配置 | `GET /api/v1/config` 的 `stream_protocol` |
-| Flow Metadata | `GET /api/v1/run/{flow_id}/metadata` |
-| 非流式 FlowRun | `POST /api/v1/run/{flow_id}` |
-| 工具结果 | `POST /api/v1/agents/client/call/result` |
-| 协同 WebSocket | `/api/v1/agents/client/websocket` |
-| 主体待办 | `POST /api/v1/agents/client/principals/todos` |
-| 主体知会 | `POST /api/v1/agents/client/principals/notices` |
-| 通知策略 | `GET`/`PUT /api/v1/agents/client/principals/{principal_id}/notification-policy` |
-| 流事件封套 | `{"event": "...", "data": {...}}` |
-| 消息文本 | 文本型 `data.chunk` |
-| 协同封套 | `{"type": "...", "event": "...", "payload": {...}}` |
+## 通道总览
+
+| 通道 | 承载内容 | 方向 | 典型用途 |
+|------|----------|------|----------|
+| REST | 配置读取、会话与文件管理、执行控制（暂停/取消）、工具结果回报、挂起回填、调度与协同管理、健康与版本探针 | 请求/响应 | `agent.sessions`、`agent.suspended_tools`、`session.pause()` 等 REST 客户端 |
+| 对话 WebSocket | 一次对话请求的首帧与其后的流事件 | 上行 1 帧，下行多帧 | `session.chat()` / `attach()` / `resume()` / `retry()` / `repeat()` 的默认流通道 |
+| SSE | 与对话 WS 相同的流事件，经 HTTP 响应体推送 | 上行 1 次 POST，下行多帧 | 服务端 `stream_protocol=sse` 时的流通道；AUTO 模式下 WS 建连失败时的回退 |
+| 协同 WebSocket | 数字员工长连接：派单、取消、通知投递、恢复请求、踢出 | 双向多帧 | `DigitalWorker` 接任务与回报状态 |
+
+```mermaid
+flowchart LR
+    A["TaiyiAgent / AgentSession"] -->|"REST: 配置、执行控制、结果回报、回填"| P[(平台后端)]
+    A -->|"对话 WS 或 SSE: 首帧 + 流事件"| P
+    W["DigitalWorker"] -->|"协同 WS: 派单、通知、resume_requested"| P
+    W -->|"REST: 任务状态、附件、待办/知会"| P
+    P -->|"connection.ready / task.dispatch"| W
+```
+
+**使用者需注意**：工具结果只能经 REST 回报，不能通过对话 WS 回传；协同 WS 默认关闭，只有显式启用 `DigitalWorker` 或协同连接时才会建立。
+
+## REST
+
+### 基本行为
+
+- 客户端实现为 `RestClient`，基于 `httpx`，**不自动跟随重定向**（`follow_redirects=False`），重定向由 SDK 按登录面规则自行判定（见下文「登录重定向与登录页识别」）。
+- 默认请求超时 30 秒（`TaiyiAgent(timeout=...)`，Worker 对应 `execution.request-timeout`）。
+- 空响应体解析为 `{}`。JSON 调用路径（`get`/`post`/`patch`/`delete`/`request`）收到的 2xx 响应体必须是 JSON，否则抛 `TransportError("Expected JSON response for ...")`；`get_bytes`/`get_raw`/`post_raw`/`stream` 返回原始字节或原始响应，不做 JSON 判定。
+- 网络层失败（连接、读写超时等）抛 `TransportError`，消息形如 `REST request failed: {method} {path}`，不附加响应体。
+
+### 鉴权
+
+| 凭证 | 载体 | 说明 |
+|------|------|------|
+| API Key / JWT / persistentToken 换牌结果 | `Authorization: Bearer <token>` | 每次请求动态读取最新令牌；令牌为空时不发送该头 |
+| 额外凭证头 | `credential_headers`（构造参数） | 原样附加到每个请求；其中显式的 `Authorization` 优先于 SDK 生成的 Bearer 头 |
+| 接入凭证（主体级） | `X-Taiyi-Principal-Credential: tyac-...` | 仅 Worker 支持，叠加在账号凭证之上；`/api/v1/agents/client/principals/*` 不在其白名单内，带该凭证的此类调用在本地拒绝 |
+| 外部回填结果令牌 | `X-Taiyi-Result-Token` | 仅外部系统回填入口使用，按 `correlation_id` 定位挂起调用 |
+| 网关 JWT | `Authorization: Bearer` | 外部回填走后台 JWT 网关路由时使用，由专用凭证供应器提供 |
+
+persistentToken 换牌：先 `GET /xeai/sso/salt` 取盐，再以表单 `POST /xeai/sso`（字段 `persistent_token`、`salt_ticket`、`sign`、`alg=SHA-256`）换取登录态；换牌基址由 `auth-base-url` 指定（Worker 配置），未指定时使用 `base_url`。该组端点属于外部身份服务。
+
+### 主要端点
+
+下表按用途分组，列出 SDK 实际访问的路径；各客户端的完整方法见 [智能体与会话](agent-and-session.md#rest-能力面)。
+
+| 分组 | 方法与路径 | SDK 入口 |
+|------|-----------|----------|
+| 服务配置 | `GET /api/v1/config`（含 `stream_protocol`、`default_flow_id`、license 摘要） | `agent.get_service_config()` |
+| 服务版本 | `GET /api/v1/version`（`version`、`main_version`、`package`、授权 `support`/`end`） | `agent.probes.version()` |
+| 健康探针 | `GET /health`、`GET /api/health_check`（均免鉴权） | `agent.probes` |
+| 会话标识 | `GET /api/v1/session_id` | `agent.session_api.create_session_id()` |
+| Flow 元数据 | `GET /api/v1/run/{flow_id}/metadata` | `agent.flow_metadata_api` |
+| 流式对话 | `POST /api/v1/run/{flow_id}/stream`（SSE） | `stream_protocol="sse"` 或 AUTO 回退 |
+| 对话 WS | `GET /api/v1/run/{flow_id}/websocket`（Upgrade） | `stream_protocol="websocket"` 或 AUTO 首选 |
+| 非流式执行 | `POST /api/v1/run/{flow_id}`（`async:false`） | `FlowRunClient`（包根导出；媒体理解等内置插件在内部使用，`TaiyiAgent` 未将其作为属性暴露） |
+| 异步执行 | `POST /api/v1/run/{flow_id}`（`async:true`，期望 202 与 `task_id`）；`GET /api/v1/run/tasks/{task_id}`；`POST /api/v1/run/tasks/{task_id}/cancel`（期望 202） | 同上：`FlowRunClient.submit_async()` / `poll()` / `cancel()` / `await_task()` |
+| 执行控制 | `POST /api/v1/run/sessions/{session_id}/pause`、`POST /api/v1/run/sessions/{session_id}/cancel` | `session.pause()` / `session.cancel()` |
+| 可续跑检查点 | `GET /api/v1/run/checkpoints/resumable` | `agent.execution.list_resumable()`；`session.resume()` 与恢复流程在内部调用 |
+| 恢复通知回执 | `POST /api/v1/run/checkpoints/{checkpoint_id}/resume-notification-ack` | Worker 内部使用，REST 失败时回退协同 WS 帧 |
+| 工具结果回报 | `POST /api/v1/agents/client/call/result` | 工具链末端 reporter |
+| 挂起结果回填 | `POST /api/v1/run/sessions/{session_id}/tool-results` | `agent.suspended_tools.submit_results()` |
+| 挂起调用查询/投票 | `GET /api/v1/run/tool-calls/waiting`、`GET /api/v1/run/tool-calls/{run_id}/{call_id}`、`POST /api/v1/run/tool-calls/{run_id}/{call_id}/decisions` | `agent.suspended_tools.list_waiting()` / `get()` / `decide()` |
+| 外部系统回填 | `POST /api/v1/external/agent-loop/tool-results` | `agent.external_tool_results` |
+| 文件 | `POST /api/v1/agents/upload/{flow_id}`、`GET /api/v1/agents/download/{flow_id}/{session_id}` | `agent.files` |
+| 模型 / 会话分组 / 技能 / 记忆 | `/api/v1/agents/flows/{flow_id}/models`、`/api/v1/agents/session-groups`、`/api/v1/agents/skills`、`/api/v1/agents/memories` | `agent.models` 等 |
+| 调度 / 协同任务 | `/api/v1/agents/client/schedules`、`/api/v1/agents/client/collaborations` | `agent.schedules`、`agent.collaboration_tasks` |
+| 通知 | `GET /api/v1/client/notifications/recent`、`POST /api/v1/client/notifications/{id}/read` | `agent.notifications` |
+| 主体待办与知会 | `POST /api/v1/agents/client/principals/todos`、`POST /api/v1/agents/client/principals/notices`、`GET`/`PUT /api/v1/agents/client/principals/{principal_id}/notification-policy` | `DigitalWorker.dispatch_todo()` / `send_notice()` / `notification_policy()` |
+| 配额与积分 | `GET /api/v1/quotas/usage/current`、`POST /api/v1/quotas/check`、`GET /api/v1/credits/balance`、`POST /api/v1/credits/check` | `agent.quota_credits` |
+| MCP 服务端 / Agent 应用 / 插件 | `/api/v1/agents/mcp/servers`、`/api/v1/agents/agent-apps`、`/api/v1/agents/plugins` | `agent.mcp_servers`、`agent.agent_apps`、`agent.agent_plugins` |
+
+**路由基址**：经 Dashserv 网关部署时，前端 SSO 路由为 `/taiyi/composer`，后台 JWT 路由为 `/taiyi/backend`。`TaiyiAgent(service_base_url=...)` 显式指定服务通道基址；未指定时 SDK 从 `base_url` 推导——尾段 `/taiyi/composer` 替换为 `/taiyi/backend`，其他地址原样复用。外部回填客户端基址优先级为 `external_base_url` > `service_base_url`（含推导）> `base_url`。
+
+### 执行控制请求
+
+暂停与取消都由 SDK 调用服务端完成，`interrupt()` 只取消本地资源、不通知平台。
+
+| 操作 | 请求体 | 说明 |
+|------|--------|------|
+| `POST .../pause` | `{"run_id", "request_id", "client_id", "device_id"?}` | 请求服务端在下一个安全点暂停；SDK 只在 `connecting`/`streaming`/`tool_calling` 状态下发起，其余状态抛 `SessionConflictError` |
+| `POST .../cancel` | `{"run_id", "request_id"}` | 取消当前执行，以关闭码 1000 结束流 |
+
+四种后续入口对应的 `execution_mode` 与语义：
+
+| 入口 | `execution_mode` | 是否创建新执行 | 定位字段 |
+|------|------------------|----------------|----------|
+| `attach()` | `attach` | 否 | `run_id`、`after_event_id` |
+| `resume(checkpoint)` | `resume` | 否（续跑既有 run） | `checkpoint_id`、`checkpoint_version` |
+| `retry()` | `start` | 是 | 沿用会话，重新发送输入 |
+| `repeat()` | `start` | 是 | 沿用会话，重放原输入 |
+
+`retry()` 在服务端已持久化本次输入时发送固定文本「请继续完成上面的任务」，否则重发原输入；两者都要求会话处于 `done`/`error`/`cancelled`/`disconnected`/`interrupted` 之一，`repeat()` 遇到 `paused`/`suspended` 会话会先 `cancel()` 再重放。恢复策略、检查点租约与 Outbox 的完整说明见 [执行控制与恢复](execution-control.md)。
+
+### 登录重定向与登录页识别
+
+凭证失效时，部分网关不返回 401，而是返回登录页或重定向。SDK 把下列两种响应视同 401：
+
+| 响应形态 | 判定条件 |
+|----------|----------|
+| 2xx 登录页 | 仅 JSON 调用路径；响应体非空，且不是 JSON 对象（`{` 开头）或数组（`[` 开头）——`text/html` 登录页、纯文本与标量 JSON（如 `"..."`、`123`）均命中；空响应体不命中 |
+| 登录重定向 | 状态码为 301/302/303/307/308，且 `Location` 解析后的路径（转小写）包含登录路径片段；默认片段只有 `/login` |
+
+处理方式：先触发一次 `on_unauthorized` 回调换牌并重试原请求；重试后仍是上述形态，或未配置回调，则抛 `ApiError(status_code=401)`，`detail` 为「凭证已失效（网关返回登录页）…」或「凭证已失效（网关重定向至登录页）…」。
+
+不命中的情况保持原始状态码且不触发换牌：未指向登录路径的 3xx（如后端对缺少尾斜杠路径的 307 规范化）、不带 `Location` 的 3xx、非 2xx 的 HTML 响应。`request_raw`/`get_raw`/`post_raw` 不做登录重定向判定，原样返回响应。
+
+登录路径片段可替换：Worker 在 `worker.yml` 顶层配置 `login-path-patterns`（列表，声明即替换默认值，空白条目丢弃，全部为空时回落 `/login`）；`DigitalWorker(login_path_patterns=...)` 与 `RestClient(login_path_patterns=...)` 提供同一参数。`TaiyiAgent` 构造时**不传递**该参数，因此直接使用 `TaiyiAgent` 时只识别内置的 `/login`。
+
+### 错误结构
+
+非 2xx 响应抛 `ApiError`，保留以下字段，使用方应据此分支，不要依赖本地化错误文本：
+
+| 字段 | 来源 | 说明 |
+|------|------|------|
+| `status_code` | HTTP 状态码 | 例如 400、401、403、409、422 |
+| `detail` | 响应体 JSON 的 `detail` 字段；无该键时为整个 JSON 对象；非 JSON 时为正文前 4096 字符 | 后端的结构化错误描述，可能是字符串或对象 |
+| `detail_code` | `detail` 为对象时的 `code` 字段 | 例如 `tool_call_forbidden`、`result_token_invalid`、`approval_already_voted` |
+| `error_code` | 响应头 `x-taiyiflow-error-code` | 网关或后端附加的稳定错误码 |
+| `method` / `path` | 请求信息 | 异常消息为 `REST error {status} for {method} {path}` |
+
+授权相关的 403 会被归一为 `LicenseExpiredError`（`detail` 精确等于「产品服务授权已到期，请联系厂商购买授权」）或 `LicenseError`（「产品服务授权尚未生效，请核对授权开始时间」），详见 [执行控制与恢复](execution-control.md#license-授权硬限制)。
 
 ## 对话 WebSocket
 
-- 鉴权使用 `Authorization: Bearer` 握手头（与 REST、协同 WS 一致；`__TOKEN__` query 已移除，网关与后端均无消费点）；路径段正确编码，日志必须脱敏。
-- 建连后 10 秒内发送首帧。
-- 首帧之后服务端不再读取对话 WS。
-- 工具结果禁止通过 WS 回传，只能走 REST 结果端点。
-- AUTO 协议读取 `/api/v1/config`；显式配置优先。
-- 建连失败的 SSE 回退不得导致已建立执行被意外重复启动。
+### 建连与首帧
 
-## 流事件
+- URL：`{ws|wss}://{host}{base_path}/api/v1/run/{flow_id}/websocket`，`flow_id` 按路径段整体编码。
+- 握手头：`credential_headers` 与 `Authorization: Bearer <token>`（每次连接动态取令牌；`credential_headers` 中显式的 `Authorization` 优先；令牌为空则不发该头）。握手 URL **不再携带** `__TOKEN__` query。
+- 连接建立后 SDK 立即发送唯一一帧上行消息，即 `ChatRequest` 的线上 JSON。服务端在连接后等待首帧的时限为 10 秒，超时或首帧非法以关闭码 4002 关闭；首帧之后服务端不再读取该连接。
+- 下行帧必须是文本帧，内容为事件封套 JSON；二进制帧被忽略。无法解析的事件抛 `ProtocolError("Failed to parse WebSocket stream event")`。
+- 建连失败抛 `StreamConnectionError`；连接被关闭抛 `StreamClosedError`，带 `close_code`。
 
-事件字符串完整包括：
+首帧主要字段（`ChatRequest.to_wire()`，出站未声明的字段会报错，不会静默拼错）：
 
-| 事件 | 说明 |
+| 字段 | 说明 |
 |------|------|
-| `message` | 文本或消息数据 |
-| `heartbeat` | 心跳 |
-| `error` | 错误 |
-| `close` | 关闭 |
-| `custom` | 自定义事件 |
-| `bytes` | 字节数据 |
-| `tool_call` | 工具调用 |
-| `file_written` | 文件写入 |
-| `client_tool` | 客户端工具 |
-| `mcp_tool` | MCP 工具 |
-| `built_in` | 内置工具 |
+| `input_value` | 用户输入；`attach`/`resume` 时可省略 |
+| `session_id` | 会话标识，省略时由服务端创建并在事件中返回 |
+| `flow_id` | Flow 标识 |
+| `run_id` / `execution_attempt_id` | 执行标识与尝试序号 |
+| `execution_mode` | `start`（缺省）/ `attach` / `resume` |
+| `checkpoint_id` / `checkpoint_version` | `resume` 时的检查点定位 |
+| `after_event_id` | `attach` 时从该事件之后续读 |
+| `subscription_id` / `submission_id` / `message_id` | 订阅、提交与消息标识 |
+| `tool_results` | 随请求携带的工具结果 |
+| `tweaks` / `model` / `reasoning` | 运行参数覆盖、模型 key、推理开关 |
+| `input_files` | 输入附件 |
+| `request_type` | 含 `parent_id` 等请求类型信息 |
+| `async` | 是否异步执行 |
+| `client_id` / `device_id` / `client_type` | 客户端身份；`client_type` 取 `web`/`device`/`cli`/`desktop` |
+| `principal_id` / `actor_principal_id` | 会话归属主体与代办主体，缺省不发送 |
+| `client_mcp_servers` / `client_skill_packages` / `client_instructions` | 客户端 MCP、技能包与指令目录声明 |
 
-`StreamEvent.message_text` 只读取文本型 `data.chunk`，错误读取 `data.error`。不依赖本地化错误文本分支。
+### 事件封套与 11 类事件
 
-## 工具挂起（SUSPEND）协议
+每个下行帧的封套为：
 
-客户端工具可以回报「已受理、未完成」的挂起结果，由平台等待外部最终结果（审批投票、提供方回填或 deadline 到期）。协议权威为后端 `taiyiflow-dev` 的工具挂起结果回填与恢复实现（`b4aefdb596`）。
+```json
+{"event": "message", "data": {"chunk": {"type": "text", "content": "..."}}}
+```
 
-### 挂起回报与确认
+| 事件字符串 | 含义 | SDK 侧读取入口与处理 |
+|------------|------|----------------------|
+| `message` | 模型输出与命名控制消息。文本只从文本型 `data.chunk` 提取；`data.name` 标识 `run_snapshot`、`agent_loop_checkpoint_created`、`agent_loop_waiting`、`agent_loop_network_freeze_requested` 等控制消息 | `StreamEvent.message_text`、`message_name`、`is_run_snapshot`、`is_checkpoint_created` 等 |
+| `heartbeat` | 保活 | 缺省投递给消费者；事件队列满时优先丢弃一个心跳（`StreamEvent.is_heartbeat` 可过滤），同时刷新空闲看门狗 |
+| `error` | 执行错误，`data.error` 为文案、`data.type` 为错误类型；`type=license_expired` 抛 `LicenseExpiredError`，其余抛 `ProtocolError("Agent error: ...")` | `StreamEvent.error_message` / `error_type` |
+| `close` | 流结束，`data.run_finished` 表示运行是否真正完成；服务端优雅停机时可先收到网络冻结请求 | 决定会话落 `DONE`、`SUSPENDED`、`PAUSED` 或进入恢复，见 [执行控制与恢复](execution-control.md) |
+| `custom` | 后端自定义事件 | 原样投递 |
+| `bytes` | 二进制数据（以文本帧承载） | 原样投递 |
+| `tool_call` | 平台侧工具调用通知 | SDK 不自动执行，原样投递；`StreamEvent.is_tool` 对其为真 |
+| `file_written` | 平台侧文件写入通知 | 原样投递 |
+| `client_tool` | 客户端工具调用 | 进入工具链 `Permission -> before -> takeover 或插件 -> after -> REST 回报`；`ToolCall.from_event` 读取 `data.function` 或 `data.command` 的 `id`/`name`/`arguments` |
+| `mcp_tool` | 客户端 MCP 工具调用 | 同 `client_tool`，走同一权限、Hook、并发与回报链 |
+| `built_in` | 内置工具调用 | 同 `client_tool`；缺少名称时按 `shell_exec` 处理 |
 
-- 工具返回 `ToolResult.suspended(call_id, result=..., response=..., deadline=...)`，reporter 载荷携带 `suspend`（wire 字段仅 `result`/`response`/`deadline`，extra=forbid）。`result` 内可声明 `correlation_id`（≤128，缺省 uuid）、`result_token`（提供方回填密钥，平台只存 sha256）、`approvers`（≤64）、`approval`（any/all/quorum 规则）与 `notify`。
-- `result_token` 只出现在回报载荷本身，不落日志、事件或 Outbox 明文（沿用统一脱敏链）。
-- 平台 ack 携带 `suspend:{correlation_id, deadline, notify, todo_url?}`（`ToolSuspendAck`）；挂起 ack 属瞬态确认，不入 Outbox 重放。deadline 到期由后端按失败回填，SDK 不做本地超时重报。
-- 结构化错误码 `tool_call_success_required`、`invalid_suspend_payload`、`invalid_approval_rule` 为 400 类，不重试、直接死信分类。
-- **非流式请求边界**：后端对非流式请求的 SUSPEND 一律降级为 error；SDK 不做本地降级，需要挂起语义时使用流式对话。
+命名控制消息要点（完整语义见 [执行控制与恢复](execution-control.md)）：
 
-### 检查点终态三态
+| `data.name` | 关键字段 | SDK 行为 |
+|-------------|----------|----------|
+| `agent_loop_checkpoint_created` | `pause_reason`（`user`/`tool_suspend`/`network`）、`checkpoint_id`、`checkpoint_version`、`checkpoint_status`（`waiting`/`ready`/`paused`） | `user` → 会话落 `PAUSED`；`tool_suspend` → 置挂起标志，收到 `ready` 后复位；`network` → 走断线恢复 |
+| `agent_loop_waiting` | 结果未齐 | resume 后再次等待，不判完成 |
+| `agent_loop_network_freeze_requested` | `retry_after` | 优先于其后的 `close {run_finished:true}`，按可恢复断线处理 |
+| `run_snapshot` | `run_status`、`checkpoint` | attach 时的权威执行态快照；`ready` 且检查点可续跑时，随后的 close 不判完成 |
+| `tool_call_status` | `suspend_metadata`、`approval_tally` | 经 `StreamEvent.tool_call_status` 读取 |
 
-`agent_loop_checkpoint_created` 消息按 `pause_reason` 区分：
+### 关闭码
 
-| `pause_reason` | 会话终态 | 语义 |
-|----------------|----------|------|
-| `tool_suspend` | `SUSPENDED` | 等待外部工具结果；平台在结果齐备后经协同通道 `resume_requested`（reason=`tool_results_ready`）驱动恢复 |
-| `user` | `PAUSED` | 用户暂停，等待显式 `resume()`（`requires_user_resume=true` 同义） |
-| `network` | 既有断线恢复路径 | 按恢复策略 attach / checkpoint resume |
+| 关闭码 | 含义 | SDK 应对 |
+|--------|------|----------|
+| 1000 | 正常关闭 | 结合是否收到 `close` 事件判定完成或进入恢复 |
+| 1012 | 服务端重启/排空 | 视为可恢复断线：MANUAL 下会话落 `DISCONNECTED`，AUTO 下按恢复策略处理，退避下限取服务端 `retry_after` |
+| 4000 | WS 端点路径非法 | 不恢复；核对 `base_url` 与 `flow_id` |
+| 4001 | 鉴权失败 | 不恢复；核对凭证，见[故障排查](troubleshooting.md#rest-401-凭证错误、登录页与登录重定向) |
+| 4002 | 首帧超时或请求非法 | 不恢复；核对首帧字段 |
+| 4003 | 权限、配额、license 或模型 key 被拒 | 不恢复、不重试；按授权文案归一为 `LicenseExpiredError`，否则 `StreamClosedError` |
+| 4004 | Flow 不存在或不可用 | 不恢复；核对 `flow_id` 或 `/api/v1/config` 的默认 Flow |
+| 4009 | 会话执行冲突（同一会话已有活跃执行） | 不自动恢复；抛 `StreamClosedError`，由调用方决定 `attach`、等待或换会话 |
 
-close 事件不再无条件判完成；`agent_loop_waiting` 消息表示 resume 后结果未齐、再次挂起等待。`tool_call_status` 事件携带脱敏 `suspend_metadata` 与 `approval_tally`（前向兼容，经 `StreamEvent.tool_call_status` 读取）。
+**为什么这样设计**：4000–4009 类关闭码都表示「重试同样的请求不会成功」，自动重连只会放大问题，因此 SDK 把它们归为不可恢复；1012 是服务端有意排空，属于可恢复断线。
 
-同一次运行的流上，`tool_suspend` 检查点的 `checkpoint_status` 可从 `waiting` 变为 `ready`（挂起的外部结果已齐备）。`ready` 检查点到达后会话不再视为挂起，流随后正常结束时落 `DONE`；没有收到 `ready` 检查点的挂起运行在流结束时仍落 `SUSPENDED`。
+## SSE
 
-### attach 快照恢复语义（run_snapshot）
+- 请求：`POST /api/v1/run/{flow_id}/stream`，请求头 `Accept: text/event-stream`，请求体与对话 WS 首帧相同（`ChatRequest.to_wire()`）。
+- 响应头 `X-TaiyiFlow-Session-id` 用于回填会话标识。
+- 解析规则：`event:` 行指定事件名，多行 `data:` 以换行拼接后解析为 JSON，`:` 开头的注释行忽略，空行触发一次事件分发，流结束时补发未分发的事件。有 `event:` 行时直接构造 `StreamEvent(event, data)`；否则按对话 WS 的封套格式解析。
+- 解析失败抛 `ProtocolError("Failed to parse SSE stream event")`。事件语义与对话 WS 完全相同。
 
-attach 时后端下发 `message` 事件 `data.name=run_snapshot`，携带权威执行态 `run_status` 与最新 `checkpoint`（后端 `services/agent_loop/events.py` `_run_snapshot`）。当快照证明 run 冻结在可自动续跑的检查点（`run_status=ready` 且 checkpoint `status=ready`、`requires_user_resume` 非真、`waiting_call_ids`/`uncertain_call_ids` 均空）时，attach 流随后的 `close {run_finished:true}` 只表示订阅结束（生产循环未在执行），**不代表模型已完成**：
+### 协议选择
 
-- MANUAL：会话落 `DISCONNECTED`（可恢复），调用方可继续 `attach()` 观察或 `resume(checkpoint)` 续跑；快照中的 checkpoint id/version 已记入 `RunContext`。
-- AUTO：按既有恢复链直接发现检查点并 resume。
-- `resume()` / 新 start 开始后快照即被消费（`RunContext.consume_snapshot()`），恢复执行自身的终态 close 才是权威完成信号，不会再次触发快照兜底。
-- 快照兜底**仅适用于 attach 模式的流**：resume 流的 `close {run_finished:true}` 一律按权威终态判 DONE，即使平台检查点列表仍返回同一 ready 检查点（列表消费滞后），也不会再次进入断开重连——否则 AUTO 恢复会陷入 resume→close→重连→resume 死循环。
-- 后续 attach 收到**新的** `run_snapshot` 时会重置已消费标志：新快照是新的权威观察，取代旧快照的消费态，避免早前 resume 留下的陈旧标志把新的冻结快照误判为不可恢复。
-- `run_status=running` 等非冻结快照不触发该分支，attach close 按正常完成处理。
+| `stream_protocol` | 行为 |
+|-------------------|------|
+| `"websocket"` | 只用对话 WS，建连失败直接抛 `StreamConnectionError`，不回退 |
+| `"sse"` | 只用 SSE |
+| `"auto"`（缺省） | 读取 `GET /api/v1/config` 的 `stream_protocol`（`sse`/`websocket`，不区分大小写）并缓存结果；读取失败或取值未知时记录警告并回退到 WebSocket；WS 建连失败（仅 `StreamConnectionError`）时回退 SSE |
 
-读取入口：`StreamEvent.is_run_snapshot` / `run_status` / `snapshot_checkpoint`；判定入口：`RunContext.is_snapshot_resumable`（对齐 Java `d6aa402` D-AI2-SNAPSHOT）。
+显式配置优先于服务端配置。缓存结果在恢复流程中会重新读取（`agent.get_service_config(refresh=True)`）。回退只发生在建连阶段，不会对已建立的执行重复发起启动。
 
-`/run/checkpoints/resumable` 只返回 `paused`/`ready` 检查点；`waiting` 不在返回集，SDK 不对 waiting 检查点发起租约恢复，也不把 waiting 视为执行丢失触发安全 start。
+## 工具结果回报与挂起
 
-### 回填 / 查询 / 投票 REST
+### 结果回报
 
-登录态操作经 `agent.suspended_tools`（`SuspendedToolCallClient`）：
+工具执行完毕后，SDK 向 `POST /api/v1/agents/client/call/result` 发送：
 
-| 方法 | 端点 | 说明 |
+| 字段 | 说明 |
+|------|------|
+| `flow_id` / `session_id` / `message_id` / `run_id` | 定位信息，取自工具调用事件的上下文 |
+| `call_id` | 工具调用标识 |
+| `success` | `true`/`false`；未设置且非挂起结果时，本地抛 `ToolExecutionError`，不发送 |
+| `result` | 成功时的结果内容 |
+| `error_message` | 失败时的错误说明 |
+| `suspend` | 仅挂起结果携带，此时不发送 `success`/`result`/`error_message` |
+
+回报失败时的处理：HTTP 400 且错误码为 `tool_call_paused`/`tool_call_cancelled` 时丢弃结果（运行已不再等待）；401/403/408/429/5xx 与网络错误进入 Outbox 重试（最多 3 次，指数退避，单次等待上限 300 秒）；其他 400（`tool_call_success_required`、`invalid_suspend_payload`、`invalid_approval_rule`）直接归为死信。补传只重发结果，不重新执行工具，见 [执行控制与恢复](execution-control.md)。
+
+### 挂起结果
+
+客户端工具可回报「已受理、未完成」，由平台等待外部最终结果：
+
+- 工具返回 `ToolResult.suspended(call_id, result=..., response=..., deadline=...)`，`suspend` 的线上字段仅 `result`/`response`/`deadline`。`result` 内可声明 `correlation_id`（≤128，缺省自动生成）、`result_token`（提供方回填密钥，平台只保存摘要）、`approvers`（≤64）与 `approval`（any/all/quorum）规则和 `notify`。
+- 平台确认中带 `suspend.correlation_id`、`deadline`、`notify`、可选 `todo_url`。deadline 到期由后端按失败回填，SDK 不做本地超时重报。
+- 非流式执行（`FlowRunClient`）不支持挂起，后端会按失败处理；需要挂起语义时使用流式对话。
+- 挂起运行的会话状态为 `SUSPENDED`；结果齐备后平台经协同通道下发 `agent_loop.resume_requested`（reason 为 `tool_results_ready`），Worker 据此恢复。
+
+### 回填、查询与投票
+
+| 方法 | 端点 | 约束 |
 |------|------|------|
-| `submit_results` | `POST /api/v1/run/sessions/{sid}/tool-results` | 幂等回填终态结果；`submission_id`≤64（缺省 uuid），同 id 同内容幂等、同 id 异内容拒绝；每项 `call_id`（配 run_id）与 `correlation_id` 二选一；`success=false` 必带 `error` |
-| `list_waiting` | `GET /api/v1/run/tool-calls/waiting` | 当前用户可处理的挂起调用，limit 1–200 分页；含展示字段 `session_title`（会话无标题为 `None`）、`requester_user_id`、`requester_name`（服务端回退用户名→userid，用户不存在为 `None`）、`requester_kind`（主体类型：人账号 `desktop`，服务账号 `agentbot`——后端已由 `virtual_person` 改名，SDK 保持字符串前向兼容） |
-| `get` | `GET /api/v1/run/tool-calls/{run_id}/{call_id}` | 详情含脱敏 `suspend_metadata`、`approval` 规则与 `tally`（any 模式为 `None`）；展示字段与 `list_waiting` 同一 shape |
-| `decide` | `POST /api/v1/run/tool-calls/{run_id}/{call_id}/decisions` | approve/reject 投票；驳回 `comment` 必填≤2000；同人同决定幂等，改投 409 `approval_already_voted` |
+| `agent.suspended_tools.submit_results()` | `POST /api/v1/run/sessions/{session_id}/tool-results` | `submission_id` ≤64（缺省自动生成），同 id 同内容幂等、同 id 不同内容被拒绝；每项以 `call_id`（配 `run_id`）或 `correlation_id` 二选一定位；`success=false` 必须带 `error` |
+| `agent.suspended_tools.list_waiting()` | `GET /api/v1/run/tool-calls/waiting` | `limit` 1–200，`offset` 分页；返回 `session_title`、`requester_user_id`、`requester_name`、`requester_kind`（人账号 `desktop`、服务账号 `agentbot`）等展示字段 |
+| `agent.suspended_tools.get()` | `GET /api/v1/run/tool-calls/{run_id}/{call_id}` | 返回脱敏的 `suspend_metadata`、`approval` 规则与 `tally` |
+| `agent.suspended_tools.decide()` | `POST /api/v1/run/tool-calls/{run_id}/{call_id}/decisions` | `decision` 为 approve/reject；驳回必须带 `comment`（≤2000）；同人同决定幂等，改投返回 409 `approval_already_voted` |
 
-### 外部系统回填入口（`agent.external_tool_results`）
+外部系统回填使用独立入口 `POST /api/v1/external/agent-loop/tool-results`，封装为 `agent.external_tool_results`：
 
-外部提供方使用独立入口 `POST /api/v1/external/agent-loop/tool-results`，SDK 封装为 `agent.external_tool_results`（`ExternalToolResultClient`，包根导出；决策 Q16=A，2026-12-01 改案，对齐 Java `externalToolResults()`）。**生产访问必须走后端 BUILD.yaml 注册的后台 JWT 网关路由**（`jwt: /taiyi/backend/api`，strip-path 到 `/api`），即 `base_url` 指向 `http(s)://<网关>/taiyi/backend`，请求携带网关 JWT（`Authorization: Bearer <网关JWT>`）通过网关 jwtauth 插件；匿名请求会被网关 401 拦截，不会到达后端。`/taiyi/composer/api` 是 SSO 前端路由，不适用于外部系统后台访问。
-
-到达后端后，业务鉴权二选一（网关 JWT 仅作传输层认证，结果令牌分支优先，后端忽略 JWT 身份）：
-
-- 服务账号：`submit_as_service_account(...)`——凭证供应器提供服务账号网关 JWT（`iss` 为 Dashserv consumer 的凭证 key，非 username），网关 jwtauth 验签后注入 `x-app-id = consumer.username`（客户端自行携带的 `x-app-id` 头无效）；后端经 Dashserv 取 consumer 的 `app_code`，再校验 xeai 功能节点与内部应用均启用，只能处理本应用所属流程的挂起调用，异应用返回 403 `tool_call_forbidden`，consumer 无 `app_code` 返回 401（2026-12-01 真实网关闭环复验实证）；
-- 结果令牌：`submit_with_result_token(..., result_token=...)`——令牌只走每请求 `X-Taiyi-Result-Token` 头（值为挂起时声明的 `result_token` 原文，按 `correlation_id` 定位调用），一次性传入，不进凭证供应器、日志、异常文本或 workspace；错误令牌返回 401 `result_token_invalid`。
-
-凭证来源：`TaiyiAgent(external_credential=...)` 专用供应器（网关 JWT 或服号 Bearer，每次请求取新值，刷新归供应器自身，不走 agent 的 SSO 换牌链）；未配置时回退 agent 自身凭证——agent 凭证是 composer SSO token 时必须配置专用供应器，否则过不了后台 JWT 路由。无有效凭证时本地快速失败（`ConfigurationError`），不发匿名请求。
-
-路由基址：agent 自身走 composer SSO 路由、外部回填走后台 JWT 路由时，用 `TaiyiAgent(external_base_url="https://<网关>/taiyi/backend", external_credential=...)` 为外部客户端单独指定路由基址（2026-12-01 真实网关 JWT 闭环复验实证：SSO 路由的 agent + JWT 路由的外部回填双路由组合可用）。外部客户端基址优先级为 `external_base_url` > `service_base_url`（含推导）> `base_url`：`TaiyiAgent(service_base_url=...)` 显式指定服务通道基址；未指定时由 `resolve_service_base_url` 从 `base_url` 推导——尾段 `/taiyi/composer` 替换为 `/taiyi/backend`（网关双通道约定，对齐 Java `c396989` ServiceEndpoints），非网关地址原样复用。Worker 侧对应 worker.yml `service-base-url`（见[数字员工](digital-worker.md)）。
-
-请求体与登录态回填共享模型（`SuspendedToolResultItem` / `SuspendedToolResultSubmitResult`）；区别是 **`submission_id` 必填**（≤64，不自动生成）——外部重试必须复用同一幂等键，同 id 同内容幂等、同 id 异内容 409 `agent_loop_submit_rejected`。网关 JWT 与结果令牌均不得写入日志。
+- 经网关部署时，该入口必须走后台 JWT 路由（`base_url` 形如 `https://<网关>/taiyi/backend`），请求携带网关 JWT；`/taiyi/composer` 是前端 SSO 路由，不适用于后台访问。
+- 业务鉴权二选一：`submit_as_service_account(...)`（服务账号，只能处理本应用所属流程的挂起调用，越权返回 403 `tool_call_forbidden`）或 `submit_with_result_token(..., result_token=...)`（结果令牌，经 `X-Taiyi-Result-Token` 头逐请求传入，错误令牌返回 401 `result_token_invalid`）。
+- `submission_id` 为必填，重试时复用同一值。
+- 未配置任何凭证时本地抛 `ConfigurationError`，不发送匿名请求。
 
 ```python
 agent = TaiyiAgent(
-    base_url="https://gateway.example/taiyi/composer",  # agent 自身走 SSO 路由
+    base_url="https://gateway.example/taiyi/composer",
     flow_id=os.environ["TAIYIFLOW_FLOW_ID"],
     access_token=sso_token_supplier,
-    external_base_url="https://gateway.example/taiyi/backend",  # 外部回填走后台 JWT 路由
-    external_credential=gateway_jwt_supplier,  # 后台 JWT 路由专用
+    external_base_url="https://gateway.example/taiyi/backend",
+    external_credential=gateway_jwt_supplier,
 )
 result = await agent.external_tool_results.submit_with_result_token(
-    [SuspendedToolResultItem(correlation_id=corr, success=True, result=payload)],
-    submission_id="provider-submit-0001",  # 重试复用同一 id
+    [SuspendedToolResultItem(correlation_id=correlation_id, success=True, result=payload)],
+    submission_id="provider-submit-0001",
     result_token=os.environ["TOOL_RESULT_TOKEN"],
 )
 ```
 
-## SSE
+## 协同 WebSocket
 
-SSE 解析支持 `event:`、多行 `data:`、封套 JSON、EOF 和错误响应，并读取 `X-TaiyiFlow-Session-id`。SSE 与 WS 使用同一 `ChatRequest` 线上模型和事件语义。
+- URL：`{ws|wss}://{host}{base_path}/api/v1/agents/client/websocket`，鉴权同样使用 `Authorization: Bearer` 握手头，不带 `__TOKEN__` query。
+- 握手 query：`client-id`、`device-id`、`connection-role`、`device-type=python`、`client-type`、`instance-id`、`device-name`；仅 worker 角色附带 `capabilities`（`notification.v1,task.remote_task.v1,task.dialogue_subtask.v1,task.todo.v1,coordination.v1,agent_loop.resume.v1`）。
+- `client-type` 取 `text`/`agentbot`/`assistant`。Worker 使用 API Key 或 JWT 时缺省为 `agentbot`，可在 `worker.yml` 顶层 `collaboration-client-type` 覆盖。
+- **没有上行首帧**：连接后等待服务端 `connection.ready`（可携带 `principal_id`），在 `execution.connect-timeout`（默认 15 秒）内未就绪则连接失败。
+- 封套：`{"type": "collaboration" | "primary_cli", "event": "...", "payload": {...}}`，出入站同构。
+- 心跳 30 秒；入站静默 90 秒时 SDK 以 1012 主动关闭并重连；重连间隔从 5 秒起指数增长至 60 秒并带抖动。
 
-## REST 与错误
+主要下行事件：
 
-- 使用 `Authorization: Bearer` 和配置的 credential headers。
-- 动态 access token 每次请求读取；401 换牌后每个操作最多重试一次。
-- 网关登录页（Phase 24.5）：凭证失效时部分网关对 JSON 调用直接返回 **200 + `Content-Type: text/html`** 的登录页而非 401。两种响应按凭证失效处理：JSON 调用路径（`RestClient.request()` 及其 `get`/`post`/`patch`/`delete` 等封装）收到 **2xx 但响应体不是 JSON 对象或数组**（不限于 `text/html`，空响应体除外；标量 JSON 同样视为登录页）；任意调用收到 **301/302/303/307/308 且 `Location` 的路径命中登录路径片段**（大小写不敏感的包含判断，内置 `/login`；可经 `RestClient(login_path_patterns=...)` 或 Worker 配置顶层 `login-path-patterns` 替换，声明即替换默认值，空白条目丢弃，全空回落默认）。处理方式相同：先触发一次 `on_unauthorized` 换牌并重试，重试后仍为异常（或未配置换牌回调）则抛 `ApiError(401)`，`detail` 为「凭证已失效（网关返回登录页）…」或「凭证已失效（网关重定向至登录页）…」。`get_bytes`、`stream` 等原始字节与下载路径的 2xx 响应体不做 JSON 判定（非 JSON 可能是合法产物），但登录重定向同样处理（`get_bytes` 亦触发一次换牌重试）。空响应体返回 `{}`；未命中登录路径的 3xx（如后端自身的 307 斜杠规范化）、不带 `Location` 的 3xx 与非 2xx 的 HTML 保持原状态码且不触发换牌；`request_raw`/`get_raw`/`post_raw` 不做登录重定向判定，原样返回响应。persistentToken 换牌端点（`/xeai/sso/salt`、`/xeai/sso`）返回登录页、2xx 非 JSON 或 302 时抛明确文案的 `AuthenticationError`，已存储的凭证不被清除。
-- `ApiError` 保留 HTTP 状态码与结构化 `detail/code`。
-- 出站模型使用线上 alias 并排除 `None`，入站模型保留合理前向兼容性。
-- 空响应、上传下载、超时和连接取消按传输语义处理。
+| 事件 | 含义 |
+|------|------|
+| `connection.ready` / `connection.kicked` / `connection.error` | 就绪、被踢出（同 workerId 新实例接入）、连接错误 |
+| `connection.ping` | 服务端探活，SDK 回 `connection.pong` |
+| `task.dispatch` / `task.cancel` | 协同任务派发与取消 |
+| `primary_task.dispatch` | 主终端 CLI 任务派发 |
+| `schedule_task.dispatch` / `schedule_task.cancel` | 调度任务派发与取消 |
+| `tasks.recent` / `schedule_runs.recent` | 重连后的近期任务对账 |
+| `notification.deliver` / `notification.recent` / `notification.read_sync` | 通知投递、补投与已读同步（后者显式忽略） |
+| `agent_loop.resume_requested` / `agent_loop.checkpoint_state` / `agent_loop.origin_available` | 恢复请求、检查点状态、源执行可用通知 |
+| `release.push` | 平台版本发布通知 |
+| `agent_loop.persistence_activate` / `agent_loop.persistence_active` / `agent_loop.event` | CLI 隧道事件，SDK 记录调试日志后忽略 |
 
-## 协同协议
+主要上行事件：`task.status`（任务状态；`cancelled` 终态只能经此通道确认，REST 状态更新接口对 `cancelled` 返回 422）、`task.ack`、`task.result`、`task.error`、`notification.ack`、`notification.read`、`notification.fetch_recent`、`connection.pong`、`agent_loop.resume_notification_ack`（REST 优先，失败才走 WS 帧）。未识别的事件以调试日志记录，不报错。详见 [数字员工](digital-worker.md) 与 [协同连接与定时任务](collaboration.md)。
 
-协同 WS 默认关闭，启用后等待 `connection.ready`，没有 register 首帧。握手 query 的 `client-type` 取 `text`/`agentbot`/`assistant`，`capabilities` 为 `notification.v1,task.remote_task.v1,task.dialogue_subtask.v1,task.todo.v1,coordination.v1,agent_loop.resume.v1`；就绪回包可带 `principal_id`。
-
-对话请求（WS 首帧与 FlowRun）可带 `principal_id`（会话归属主体）与 `actor_principal_id`（代办主体），缺省不发送。`/agents/client/principals/*` 不在接入凭证（`X-Taiyi-Principal-Credential`）的 REST 白名单内，SDK 对带该凭证的调用在本地拒绝。实现心跳、入站静默检测、有界重连、任务版本去重、pending-only 对账、cancel/release、session update 和踢出处理。
-
-重连时只有平台明确 pending 且未取消的任务可自动执行；状态未知不得重放副作用。
+```mermaid
+sequenceDiagram
+    participant W as "DigitalWorker"
+    participant P as "平台"
+    W->>P: "协同 WS 握手（Bearer 头 + query）"
+    P-->>W: "connection.ready"
+    P->>W: "task.dispatch"
+    W->>P: "task.status(running)"
+    W->>W: "执行任务"
+    W->>P: "task.status(success / failed)"
+    P->>W: "agent_loop.resume_requested"
+    W->>P: "POST resume-notification-ack（REST，失败回退 WS）"
+```
 
 ## 协议版本与兼容性
 
-SDK 与后端之间**没有运行时版本协商**：`/api/v1/config` 不提供 `protocol_version`，`/api/v1/version` 不提供 `sdk_min_version`（已按后端代码核实）。这两个字段需要后端配合才可能存在，SDK 侧不做承诺，也不会据此拒绝连接。
+SDK 与后端之间没有运行时版本协商：`/api/v1/config` 不提供协议版本字段，`/api/v1/version` 不提供最低 SDK 版本字段。兼容性依靠以下约定维持：
 
-短期兼容性约定：
-
-- SDK 0.1.x 的协议面对齐 `taiyiflow-dev` 后端 2026-11 时点的实现（Java SDK 对齐基线 `9f2ebf3`，含 license 硬限制适配）。协议事实以后端代码为准，逐项差异见下方[已知后端差异](#已知后端差异)。
-- 后端出现不兼容变更（端点、事件字符串、关闭码、封套结构）时，由 SDK 更新契约 fixtures、对照测试与本页，并在 `CHANGELOG.md` 标注；升级 SDK 前先阅读变更日志（见[版本策略](versioning.md)）。
-- 入站模型保留合理前向兼容性：未知事件与未知字段不会导致解析失败；出站请求字段严格校验，不静默拼错。
-
-部署前可用服务端版本接口自查所连后端：
+- 入站模型允许未知字段，未知事件与未知字段不会导致解析失败；出站请求模型禁止未声明字段。
+- 后端出现不兼容变更（端点、事件字符串、关闭码、封套结构）时，SDK 会同步更新契约测试与本页，并在 `CHANGELOG.md` 中标注破坏性变更；升级前先阅读变更日志。
+- 部署前可用版本接口自查所连后端，并把结果记入联调记录：
 
 ```python
 info = await agent.probes.version()  # GET /api/v1/version，需鉴权
 print(info.get("version"), info.get("main_version"))
 ```
 
-返回包含 `version`、`main_version`、`package` 及授权相关的 `support`/`end` 字段；`/health` 与 `/api/health_check` 为免鉴权探针。把实际后端版本记入使用方的联调记录，作为兼容性判断依据。
+已知与后端实现相关的差异：
 
-## 已知后端差异
-
-- 技能 ZIP 上传 multipart 字段为 `package_file`。
-- 协同任务 REST PATCH（`ClientCollaborationTaskUpdate`）的 status 枚举不含 cancelled（仅 acknowledged/running/success/failed/offline，PATCH cancelled 返回 422）；取消终态确认的权威通道是协同 WS `task.status(status=cancelled)`（后端 `_resolve_feedback_status` 允许 cancelled）。`PlatformTaskReporter.cancelled` 已按此路由（对齐 Java `0a75f3a`）；`CollaborationTaskClient.cancelled()` REST 方法保留但后端会 422 拒绝，不要直接使用。
-- 后端没有 Java `ScheduleClient.getRun()` 对应路由，Python 不提供该接口。
-- persistentToken 的 `/xeai/sso` 属于外部身份服务，不在 `taiyiflow-dev` 后端仓库内。
-- `SimplifiedAPIRequest` 的长期/跨会话记忆、关联会话、AgentApp、客户端技能包/指令等字段按后端模型保留。
-
-修改协议模型、事件常量或端点时，必须同步更新契约 fixtures、对照测试和本页。
+- 技能 ZIP 上传的 multipart 字段名为 `package_file`。
+- 协同任务的 REST 状态更新不接受 `cancelled`（仅 `acknowledged`/`running`/`success`/`failed`/`offline`，传 `cancelled` 返回 422）；取消终态经协同 WS 的 `task.status` 确认。`CollaborationTaskClient.cancelled()` 保留但不要直接调用。
+- 平台没有调度任务单个运行记录的查询路由，SDK 不提供该接口。
+- persistentToken 换牌端点属于外部身份服务，不在平台后端仓库内。

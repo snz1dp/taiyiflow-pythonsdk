@@ -174,6 +174,7 @@
 | Q29 | todo 来源主体转发前的两步只读探针 | A 跟随 Java：查任务记录，再查协同目录确认同主体<br>B 不转发：一律不注入 `actor_principal_id` | A。不转发会让 agentbot 之间派发的待办丢失来源主体，后端无法归属；开销是每个满足条件的 todo 多两次只读请求 |
 | Q30 | D-AT-RESUME-RACE（worker）：resume 通知早于冻结源流关闭时的处理（2026-12-12 核对 `858315a` 时发现） | A 跟随 Java：源流仍活跃且已观察到挂起时，把 resume 延迟到会话落定（可收养态后重新校验并恢复；运行直接结束则回 `ignored_stale`；等待上限 120 秒，超时不回执，由平台重投）<br>B 维持现状：回 `already_running` | **已定案 A（2026-12-12）**。B 会让任务永久搁浅，且只有真实平台能复现；代价是每个执行多一个有界等待任务 |
 | Q31 | D-AT-RESUME-RACE-2 的剩余差异（core）：同一流上见到 ready 的 `tool_suspend` 检查点后是否复位挂起标志 | A 跟随 Java：ready 检查点清标志与过期的挂起 id，close 落 DONE<br>B 维持现状：标志不复位，close 落 SUSPENDED | **已定案 A（2026-12-12）**。B 更保守（后续 resume 通知仍能收养 SUSPENDED 会话），但 run 已正常结束时任务会一直显示挂起；后端是否会在同一流上发布 ready 检查点登记 001 的 7.2 #26 待联调 |
+| Q32 | 文件搜索与递归 grep 的默认排除目录（2026-12-12 核对 Java 与 Electron 工作区时发现，两仓当时均未提交）：(1) 递归 `grep` 自动追加 `--exclude-dir`；(2) `search_files` 的 `includeExcludedDirs`；(3) `includePatterns`/`excludePatterns` 的 ripgrep `-g` 语义；(4) 简易 `search`/`grep` 跳过排除目录（仅 Java 实施，Electron 无对应工具）；(5) 清单补 `*.egg-info` | A 五项全部跟随<br>B 只跟随 (1)(2)(3)(5)（三端一致的部分），简易 `search` 维持不跳过<br>C 均不跟随，仅文档登记差异 | **已定案 A（2026-12-12）**。(1)(2)(3)(5) Java 与 Electron 口径一致，不跟则同一 Flow 下模型换 SDK 后搜索结果不同；(4) 仅 Java 实施，但 Python 的简易 `search` 同样会遍历 `node_modules`，与 `search_files` 结果不一致。三项为行为变更，迁移指引见 CHANGELOG |
 
 ## 6. 明确不纳入
 
@@ -249,6 +250,19 @@
 - **对照测试**：`test_worker_suspend_adopt.py` 新增 5 例（落定后恢复且停驻期重投被吸收、无挂起观测仍回 `already_running`、运行结束回 `ignored_stale`、超时不回执且重投可再次停驻、关闭时取消等待任务）；`test_suspend_session.py` 新增 3 例（waiting 后无 ready 落 SUSPENDED、同流 ready 落 DONE、`RunContext` 播种/清空/缺数组保持）。
 - **门禁**：全量 `pytest` **1475 passed / 49 deselected**，Ruff check 全绿、format 232 文件通过、Mypy 81 源码文件通过。全部改动未提交。
 - **测试缺口**：(1) Q30 的竞态时序（通知先于冻结源流关闭）只有桩会话能构造，真实平台复现登记 001 的 7.2 #26；(2) 后端 `_publish_checkpoint_created_event` 载荷不含 `waiting_call_ids`/`uncertain_call_ids` 数组，Q31 的播种分支在现网不会触发，行为等同于「缺数组保持不变」；数组是否会在后续版本下发待联调确认；(3) 120 秒到期后平台是否按预期重投通知未在真实平台验证。
+
+### 文件搜索与递归 grep 的默认排除目录（2026-12-12，Q32=A，离线完成）
+
+用户核对 Java 仓工作区的未提交改动（`FileSearchSkipDirs` 抽取、`SearchPlugin` 与 `ShellPlugin` 改写）后指示五项全部复刻。Electron 仓同期有同源改动（`constants.js` 的 `FILE_SEARCH_SKIP_DIRS`、`file-tools.js`、`shell-tools.js`），截至对齐时两仓均未提交，无提交号可引用；重新核对时以两仓工作区或其后的提交为准。
+
+- **递归 `grep`（`shell.py`）**：白名单校验通过后，命令名（取路径末段、转小写、去 `.exe`）为 `grep` 且参数含 `-r`/`-R`/`--recursive`/`--dereference-recursive`（含 `-rl` 这类合并短选项）时，在参数最前面追加 `--exclude-dir=<目录>`；调用方已传 `--exclude-dir` 或 `--no-exclude-dir` 时不追加，`--` 之后的参数不参与判断。`egrep`、`rg` 与其他命令不改写，与 Java、Electron 一致。改写发生在权限判定之后，静态分析与 AUTO 守卫看到的仍是调用方原始命令。Electron 的 `rawCommand` 分支（前置同名 shell 函数、无条件追加）在 Python 无对应物（Q18=B 不引入 `rawCommand`）。
+- **`search_files` 的 `includeExcludedDirs`**（默认 `false`）：为 `true` 时不按默认排除目录剪枝；隐藏条目仍受 `includeHidden` 约束。与 Java 的差异：Python 原有的文件级跳过（`Thumbs.db`、`desktop.ini` 等清单内的文件名）同样受该开关控制，Java 只在目录层剪枝、开关为 `true` 时会搜索这些文件。
+- **`includePatterns`/`excludePatterns` 的 ripgrep `-g` 语义**：不含 `/` 的模式按文件名匹配任意层级，含 `/` 的按相对搜索根的完整路径匹配；排除模式命中任意一层上级目录时，该目录下的文件一并排除。`glob` 参数的匹配方式不变。
+- **简易 `search`/`grep`**：遍历时按默认排除目录剪枝，没有开关；搜索根位于排除目录内时照常搜索（`os.walk` 从搜索根起步，搜索根不会作为子目录出现）。与 Java 的差异：Java 改为先收集全部文件再匹配，Python 保留边遍历边匹配与命中数满即停。
+- **排除清单**：补入 `*.egg-info`，常量改名为 `FILE_SEARCH_SKIP_DIRS` 供 `search.py` 与 `shell.py` 共用（内部模块，不涉及公共 API）。glob 形式的条目只在递归 `grep` 的 `--exclude-dir` 中生效，按目录名精确匹配的两处搜索不受影响。
+- **对照测试**：`test_shell_contract.py` 新增 15 例（改写结果、递归标志的四种写法、九种不改写的命令形态、真实 `grep` 的默认排除与调用方自带排除，未安装 `grep` 时跳过）；`test_search_files.py` 新增 2 例（`includeExcludedDirs` 开关、不含 `/` 的模式与上级目录排除）；`test_plugins.py` 新增 2 例（简易搜索跳过排除目录且搜索根在排除目录内时照常搜索、工具 schema 暴露 `includeExcludedDirs`）。
+- **门禁**：全量 `pytest` **1508 passed / 49 deselected**，Ruff check 全绿，本次改动的源码与测试文件 format 通过，Mypy 81 源码文件通过。全部改动未提交。
+- **测试缺口**：(1) 真实 `grep` 用例只在 macOS 的 BSD `grep` 上运行过，GNU `grep` 与 Windows 下的行为未验证；(2) Electron 的 `rawCommand` 分支与 Python 无对应物，不做对照。
 
 ### Java 跟进批次（2026-12-12，Java `61aa9e6`/`f85c875`/`8ec6e70`，离线完成）
 

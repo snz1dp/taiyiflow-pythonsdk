@@ -4,6 +4,7 @@ workingDirectory alias and task_delete/task_cleanup separation (Q19=A)."""
 from __future__ import annotations
 
 import asyncio
+import shutil
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -336,3 +337,79 @@ async def test_structured_args_reach_permission_guard(tmp_path: Path) -> None:
     literal = analyze_command_arguments({"command": "echo", "args": ["a; rm -rf /"]})
     assert literal is not None
     assert [item.executable_base for item in literal.candidates] == ["echo"]
+
+
+def test_recursive_grep_gets_default_exclude_dirs() -> None:
+    from taiyiagent.plugins.search import FILE_SEARCH_SKIP_DIRS
+    from taiyiagent.plugins.shell import _with_default_grep_excludes
+
+    rewritten = _with_default_grep_excludes(["grep", "-rl", "needle", "."])
+    size = len(FILE_SEARCH_SKIP_DIRS)
+    assert len(rewritten) == 1 + size + 3
+    assert rewritten[0] == "grep"
+    assert {arg.removeprefix("--exclude-dir=") for arg in rewritten[1 : 1 + size]} == (
+        FILE_SEARCH_SKIP_DIRS
+    )
+    assert rewritten[1 : 1 + size].count("--exclude-dir=*.egg-info") == 1
+    assert rewritten[1 + size :] == ["-rl", "needle", "."]
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["grep", "-R", "-i", "needle"],
+        ["grep", "--dereference-recursive", "needle"],
+        ["/usr/bin/GREP.exe", "-r", "needle"],
+        [r"C:\bin\grep.EXE", "-R", "needle"],
+    ],
+)
+def test_grep_excludes_follow_the_recursive_flag(arguments: list[str]) -> None:
+    from taiyiagent.plugins.shell import _with_default_grep_excludes
+
+    assert _with_default_grep_excludes(arguments)[1].startswith("--exclude-dir=")
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["grep", "needle", "a.txt"],
+        ["grep", "-r", "--exclude-dir=dist", "needle"],
+        ["grep", "-r", "--no-exclude-dir=dist", "needle"],
+        ["grep", "--", "-r"],
+        ["find", "-r", "."],
+        ["egrep", "-r", "needle"],
+        ["rg", "needle"],
+        [],
+    ],
+)
+def test_grep_without_recursion_or_with_own_excludes_is_untouched(arguments: list[str]) -> None:
+    from taiyiagent.plugins.shell import _with_default_grep_excludes
+
+    assert _with_default_grep_excludes(arguments) == arguments
+
+
+@pytest.mark.skipif(shutil.which("grep") is None, reason="grep is not installed")
+@pytest.mark.asyncio
+async def test_recursive_grep_skips_excluded_dirs_unless_caller_excludes_others(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "node_modules" / "dep").mkdir(parents=True)
+    (tmp_path / "node_modules" / "dep" / "dep.txt").write_text("needle\n")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "main.txt").write_text("needle\n")
+    plugin = ShellPlugin(tmp_path, ["grep"])
+
+    defaulted = await plugin.execute(context(), call("1", command="grep -rl needle ."))
+    assert defaulted.success, defaulted.error
+    assert defaulted.result["exitCode"] == 0
+    assert "main.txt" in defaulted.result["output"]
+    assert "dep.txt" not in defaulted.result["output"]
+
+    own = await plugin.execute(
+        context(),
+        call("2", command="grep", args=["-rl", "--exclude-dir=src", "needle", "."]),
+    )
+    assert own.success, own.error
+    assert own.result["exitCode"] == 0
+    assert "dep.txt" in own.result["output"]
+    assert "main.txt" not in own.result["output"]

@@ -11,7 +11,9 @@ from ..models import ToolCall, ToolResult
 from .definitions import tool_definition
 from .manager import PluginManager
 
-_SKIP_DIRS = frozenset(
+# Shared by search tools and the shell plugin's recursive grep rewrite; glob-style
+# entries such as *.egg-info only take effect as grep --exclude-dir.
+FILE_SEARCH_SKIP_DIRS = frozenset(
     """
     .git .svn .hg node_modules vendor bower_components .pnpm-store venv .venv env
     __pypackages__ .bundle Pods dist build out target bin obj .next .nuxt .output
@@ -19,7 +21,7 @@ _SKIP_DIRS = frozenset(
     .parcel-cache .pytest_cache .mypy_cache .ruff_cache .tox .nox tmp temp .tmp
     coverage .nyc_output htmlcov .docker .terraform .serverless .DS_Store Thumbs.db
     desktop.ini .gradle .m2 .cocoapods .dart_tool .pub-cache .angular .svelte-kit
-    .astro .snz1dp .eggs .gotestcache .tap
+    .astro .snz1dp .eggs *.egg-info .gotestcache .tap
     """.split()
 )
 
@@ -70,10 +72,12 @@ class SearchPlugin:
             matches: list[dict[str, Any]] = []
             truncated = False
             for directory, names, files in os.walk(root, followlinks=False):
+                # The walk starts at root, so a root inside an excluded dir is still searched.
                 names[:] = [
                     name
                     for name in names
-                    if not (Path(directory) / name).is_symlink()
+                    if name not in FILE_SEARCH_SKIP_DIRS
+                    and not (Path(directory) / name).is_symlink()
                     and (Path(directory) / name).resolve().is_relative_to(workspace)
                 ]
                 for name in sorted(files):
@@ -175,6 +179,7 @@ class SearchPlugin:
             case_sensitive = _boolean(args, "caseSensitive", True)
             is_regexp = _boolean(args, "isRegexp", False)
             include_hidden = _boolean(args, "includeHidden", False)
+            include_excluded_dirs = _boolean(args, "includeExcludedDirs", False)
             mode = args.get("outputMode")
             if mode not in {"files_with_matches", "count"}:
                 mode = "content"
@@ -186,9 +191,9 @@ class SearchPlugin:
                 0 if case_sensitive else re.IGNORECASE,
             )
             glob_regex = _compile_glob(args.get("glob"))
-            include_regexes = _compile_globs(args.get("includePatterns"))
-            exclude_regexes = _compile_globs(args.get("excludePatterns"))
-            candidates = _candidates(root, include_hidden)
+            includes = _compile_globs(args.get("includePatterns"))
+            excludes = _compile_globs(args.get("excludePatterns"))
+            candidates = _candidates(root, include_hidden, include_excluded_dirs)
             matches: list[dict[str, Any]] = []
             file_counts: dict[str, int] = {}
             total = 0
@@ -197,11 +202,13 @@ class SearchPlugin:
                 relative = path.name if root.is_file() else path.relative_to(root).as_posix()
                 if glob_regex is not None and not glob_regex.match(relative):
                     continue
-                if include_regexes and not any(r.match(relative) for r in include_regexes):
+                if includes and not _matches_globs(includes, relative):
                     continue
-                if any(r.match(relative) for r in exclude_regexes):
+                if _matches_globs(excludes, relative, ancestors=True):
                     continue
-                if path.suffix.lower() in _BINARY_EXTENSIONS or path.name in _SKIP_DIRS:
+                if path.suffix.lower() in _BINARY_EXTENSIONS or (
+                    not include_excluded_dirs and path.name in FILE_SEARCH_SKIP_DIRS
+                ):
                     continue
                 try:
                     with path.open("rb") as probe:
@@ -303,6 +310,7 @@ class SearchPlugin:
                     "caseSensitive": {"type": "boolean"},
                     "isRegexp": {"type": "boolean"},
                     "includeHidden": {"type": "boolean"},
+                    "includeExcludedDirs": {"type": "boolean"},
                     "outputMode": {"type": "string"},
                     "maxResults": {"type": "integer"},
                     "offset": {"type": "integer"},
@@ -334,13 +342,37 @@ def _compile_glob(value: Any) -> re.Pattern[str] | None:
     return re.compile("^" + _glob_to_regex(value) + "$")
 
 
-def _compile_globs(value: Any) -> list[re.Pattern[str]]:
+def _compile_globs(value: Any) -> list[tuple[re.Pattern[str], bool]]:
     if not isinstance(value, list):
         return []
-    return [regex for item in value if (regex := _compile_glob(item)) is not None]
+    return [
+        (regex, "/" in item)
+        for item in value
+        if isinstance(item, str) and (regex := _compile_glob(item)) is not None
+    ]
 
 
-def _candidates(root: Path, include_hidden: bool) -> list[Path]:
+def _matches_globs(
+    filters: list[tuple[re.Pattern[str], bool]], relative: str, *, ancestors: bool = False
+) -> bool:
+    # ripgrep -g semantics: a pattern without a slash matches the file name at any depth.
+    def hit(target: str) -> bool:
+        name = target.rsplit("/", 1)[-1]
+        return any(regex.match(target if has_slash else name) for regex, has_slash in filters)
+
+    if hit(relative):
+        return True
+    if not ancestors:
+        return False
+    index = relative.rfind("/")
+    while index > 0:
+        if hit(relative[:index]):
+            return True
+        index = relative.rfind("/", 0, index)
+    return False
+
+
+def _candidates(root: Path, include_hidden: bool, include_excluded_dirs: bool) -> list[Path]:
     if root.is_file():
         return [] if root.is_symlink() else [root]
     candidates: list[Path] = []
@@ -349,12 +381,14 @@ def _candidates(root: Path, include_hidden: bool) -> list[Path]:
         names[:] = [
             name
             for name in names
-            if name not in _SKIP_DIRS
+            if (include_excluded_dirs or name not in FILE_SEARCH_SKIP_DIRS)
             and (include_hidden or not name.startswith("."))
             and not (dirpath / name).is_symlink()
         ]
         for name in files:
-            if name in _SKIP_DIRS or (not include_hidden and name.startswith(".")):
+            if (not include_excluded_dirs and name in FILE_SEARCH_SKIP_DIRS) or (
+                not include_hidden and name.startswith(".")
+            ):
                 continue
             path = dirpath / name
             if path.is_symlink() or not path.is_file():
