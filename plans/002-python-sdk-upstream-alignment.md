@@ -276,7 +276,15 @@
 - **门禁**：全量 `pytest` **1490 passed / 49 deselected**，Ruff check 全绿、format 232 文件通过、Mypy 81 源码文件通过。已提交为 `25788b5`（未推送）。
 - **测试缺口**：(1) 真实网关的 302 形态（`Location` 指向 `/login/index.html` 且带 `token=` 查询参数）只有用例桩能构造，登记 001 的 7.2 #27；(2) resume-notification-ack 与 feedback 两个接口只有离线用例，「仅发起恢复的终端可确认」「缺终端标识 400」「版本冲突 409」等后端行为未对真实服务验证，登记 7.2 #28、#29；(3) 补投超过 20 页时的 warning 与「最新投递未补回」只有把上限调小后的单元测试，真实离线积压场景未验证。
 
-### Phase 24（2026-12-11，离线完成）
+### 通知补投只拉未回执（2026-12-12，后端 `522a57cf6d` / Java `8ab0c75`，离线完成）
+
+起因是用户问「为什么待办是最旧优先读取」。核查结论：最旧优先是后端 `(created_at, id)` 升序的游标分页，属于正确的补投顺序，不需要改；真正的问题是回执（`ack_at`）与已读（`read_at`）在后端是两个独立字段，补投只按 `read_at` 过滤，而数字员工处理通知后只回执、从不调用 `mark_notification_read`（该方法只有定义与单测）。结果是已处理的通知在每次重连时被重复补投，未读积压超过 20 页时最新的通知取不到。
+
+- **后端**：`notification.fetch_recent` 新增可选 `unacked_only`，按 `ack_at` 为空过滤，与 `unread_only` 同时为 true 时取交集；非布尔值返回 `invalid_envelope`。
+- **Python**：`fetch_recent_notifications` 请求固定带 `unacked_only: true`，并保留 `unread_only: true` 兼容不支持该字段的后端（行为变更，迁移说明见 CHANGELOG）；`test_collaboration.py` 中 5 处请求内容断言同步。
+- **验证**：只运行了 `test_collaboration.py` 与 `test_worker_runtime.py`（57 passed）；全量 `pytest`、Ruff/Mypy 未执行，真实平台验收未执行。已提交为 `1bb3115`（未推送）。
+- **Electron**：不需要跟进。桌面端收到通知即回执、用户看到后才标记已读，按已读过虑是正确口径；加上 `unacked_only` 反而会过滤掉回执上报失败、需要靠重新补投补回执的通知。
+- **测试缺口**：「已回执的通知不再被补投」只有单测对请求字段的断言，未对真实后端验证；未在 001 的 7.2 登记。
 
 24.1–24.7 代码与对照测试全部完成。门禁：`pytest -m 'not integration and not slow'` **1242 passed / 49 deselected**（1170 + 72），Ruff check 全绿、format 218 文件通过、Mypy strict 77 源码文件通过。真实平台行为登记 001 的 7.2 #17–#21，状态「待执行」。
 
