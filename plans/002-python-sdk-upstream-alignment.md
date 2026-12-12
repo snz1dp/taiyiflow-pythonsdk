@@ -248,7 +248,7 @@
 - **Q30（worker，D-AT-RESUME-RACE）**：`resume_agent_loop` 发现本地会话仍在 CONNECTING/STREAMING/TOOL_CALLING 且已观察到挂起（`run_context.has_outstanding_suspensions`）时，不再回 `already_running`，改为把 resume 延迟到会话落定：状态变为 SUSPENDED 或其他可收养态后重新进入完整校验并恢复；运行直接结束（DONE/CANCELLED/INTERRUPTED）时回 `ignored_stale`；等待上限 120 秒，到期不回执并告警，由平台重投。每个执行最多一个等待任务，停驻期间的重投不回执，`handler.aclose()` 会取消等待任务。**等待有界**：单次通知最长占用 120 秒。
 - **Q31（core，D-AT-RESUME-RACE-2 剩余差异）**：`StreamEvent` 新增 `checkpoint_status`；`RunContext.update` 处理 `tool_suspend` 检查点——`waiting` 时用事件里的 `waiting_call_ids`/`uncertain_call_ids` 数组作为权威挂起集（缺数组时保持已观测的集合），`ready` 时清空挂起 id；`RunContext` 新增 `has_outstanding_suspensions`。会话流循环中 ready 的 `tool_suspend` 检查点会复位挂起标志，随后正常 close 落 DONE。**行为变更**：此前同一流上先 waiting 后 ready 的运行，close 后落 SUSPENDED，现在落 DONE；没有 ready 检查点的挂起运行仍落 SUSPENDED。
 - **对照测试**：`test_worker_suspend_adopt.py` 新增 5 例（落定后恢复且停驻期重投被吸收、无挂起观测仍回 `already_running`、运行结束回 `ignored_stale`、超时不回执且重投可再次停驻、关闭时取消等待任务）；`test_suspend_session.py` 新增 3 例（waiting 后无 ready 落 SUSPENDED、同流 ready 落 DONE、`RunContext` 播种/清空/缺数组保持）。
-- **门禁**：全量 `pytest` **1475 passed / 49 deselected**，Ruff check 全绿、format 232 文件通过、Mypy 81 源码文件通过。全部改动未提交。
+- **门禁**：全量 `pytest` **1475 passed / 49 deselected**，Ruff check 全绿、format 232 文件通过、Mypy 81 源码文件通过。已随 `0e53f3c` 提交并推送。
 - **测试缺口**：(1) Q30 的竞态时序（通知先于冻结源流关闭）只有桩会话能构造，真实平台复现登记 001 的 7.2 #26；(2) 后端 `_publish_checkpoint_created_event` 载荷不含 `waiting_call_ids`/`uncertain_call_ids` 数组，Q31 的播种分支在现网不会触发，行为等同于「缺数组保持不变」；数组是否会在后续版本下发待联调确认；(3) 120 秒到期后平台是否按预期重投通知未在真实平台验证。
 
 ### 文件搜索与递归 grep 的默认排除目录（2026-12-12，Q32=A，离线完成）
@@ -290,7 +290,7 @@
 
 ### Phase 25（2026-12-11，离线完成）
 
-25.1–25.8 代码与对照测试全部完成。门禁：`pytest -m 'not integration and not slow'` **1337 passed / 49 deselected**（1242 + 82），Ruff check 全绿、format 224 文件通过、Mypy strict 78 源码文件通过。真实平台行为登记 001 的 7.2 #22、#23，状态「待执行」。全部改动未提交。
+25.1–25.8 代码与对照测试全部完成。门禁：`pytest -m 'not integration and not slow'` **1337 passed / 49 deselected**（1242 + 82），Ruff check 全绿、format 224 文件通过、Mypy strict 78 源码文件通过。真实平台行为登记 001 的 7.2 #22、#23，状态「待执行」。已随 `0e53f3c` 提交并推送。
 
 - **25.1**：新增顶层 `auth-base-url`；`WorkerAuth.authenticate(base_url, auth_base_url)` 把换牌基址传给 persistentToken 实现，首次换牌与 401 刷新都请求该基址下的 `/xeai/sso/*`；API Key/JWT 忽略该参数。
 - **25.2**：`WorkerAuth.with_principal_credential()`（`tyac-` 前缀大小写不敏感，异常文本不回显凭证）；`DigitalWorker` 启动时推导握手类型并在认证前校验；`CollaborationPlugin(client_type=...)` 与 `principal_id` 属性；`ChatRequest.principal_id`/`actor_principal_id`（契约 fixture `chat_request_full.json` 同步）；`TaiyiAgent(principal_id_supplier=...)` 在 chat/retry/repeat 出站前填充；接入凭证头与显式 `credential_headers` 合并（显式值优先），并同时用于对话客户端与 `PlatformTaskReporter`。
