@@ -261,7 +261,7 @@
 - **简易 `search`/`grep`**：遍历时按默认排除目录剪枝，没有开关；搜索根位于排除目录内时照常搜索（`os.walk` 从搜索根起步，搜索根不会作为子目录出现）。与 Java 的差异：Java 改为先收集全部文件再匹配，Python 保留边遍历边匹配与命中数满即停。
 - **排除清单**：补入 `*.egg-info`，常量改名为 `FILE_SEARCH_SKIP_DIRS` 供 `search.py` 与 `shell.py` 共用（内部模块，不涉及公共 API）。glob 形式的条目只在递归 `grep` 的 `--exclude-dir` 中生效，按目录名精确匹配的两处搜索不受影响。
 - **对照测试**：`test_shell_contract.py` 新增 15 例（改写结果、递归标志的四种写法、九种不改写的命令形态、真实 `grep` 的默认排除与调用方自带排除，未安装 `grep` 时跳过）；`test_search_files.py` 新增 2 例（`includeExcludedDirs` 开关、不含 `/` 的模式与上级目录排除）；`test_plugins.py` 新增 2 例（简易搜索跳过排除目录且搜索根在排除目录内时照常搜索、工具 schema 暴露 `includeExcludedDirs`）。
-- **门禁**：全量 `pytest` **1508 passed / 49 deselected**，Ruff check 全绿，本次改动的源码与测试文件 format 通过，Mypy 81 源码文件通过。全部改动未提交。
+- **门禁**：全量 `pytest` **1508 passed / 49 deselected**，Ruff check 全绿，本次改动的源码与测试文件 format 通过，Mypy 81 源码文件通过。已提交为 `52162be`（同批包含 `docs/` 下 20 个文档的重写与新增的 Mermaid 点击预览主题），并已推送至 `origin` 与 `github` 两个远端。
 - **测试缺口**：(1) 真实 `grep` 用例只在 macOS 的 BSD `grep` 上运行过，GNU `grep` 与 Windows 下的行为未验证；(2) Electron 的 `rawCommand` 分支与 Python 无对应物，不做对照。
 
 ### Java 跟进批次（2026-12-12，Java `61aa9e6`/`f85c875`/`8ec6e70`，离线完成）
