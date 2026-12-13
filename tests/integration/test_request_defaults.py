@@ -22,6 +22,7 @@ from tests.integration.support import (
     capture_stream_requests,
     consume,
     error_events,
+    optional,
     text_of,
 )
 
@@ -65,7 +66,7 @@ async def test_first_frame_default_fields_are_accepted(
     assert body["agent_auto_loop_enabled"] is False
     assert body["image_generation_enabled"] is True
     assert body["reasoning"] is False
-    assert body["client_type"] == "device"
+    assert body["client_type"] == (optional("TAIYIFLOW_IT_CLIENT_TYPE") or "device")
     assert state is SessionState.DONE
 
 

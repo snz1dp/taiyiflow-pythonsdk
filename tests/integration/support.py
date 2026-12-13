@@ -36,6 +36,28 @@ def optional(name: str) -> str | None:
     return value or None
 
 
+def direct_credential_headers() -> dict[str, str] | None:
+    """直连后端（不经 SSO 网关）联调时提供身份头。
+
+    直连场景下后端 `get_websocket_loginuser` 只读凭证头（docs/deployment.md），
+    `TAIYIFLOW_IT_CREDENTIAL_HEADERS` 形如 `X-Credential-Username=root;X-Credential-Userid=100000`。
+    未配置时返回 None，走网关令牌链路，行为不变。
+    """
+    raw = optional("TAIYIFLOW_IT_CREDENTIAL_HEADERS")
+    if raw is None:
+        return None
+    headers: dict[str, str] = {}
+    for item in raw.split(";"):
+        item = item.strip()
+        if not item or "=" not in item:
+            continue
+        key, _, value = item.partition("=")
+        key, value = key.strip(), value.strip()
+        if key and value:
+            headers[key] = value
+    return headers or None
+
+
 def build_agent(settings: IntegrationSettings, workspace: Path, **options: Any) -> TaiyiAgent:
     # 平台可按 Agent 配置限制 supported_client_types；默认 device 被拒时以
     # TAIYIFLOW_IT_CLIENT_TYPE 覆盖（如 desktop/web/cli），不改平台配置。
@@ -60,6 +82,9 @@ def build_agent(settings: IntegrationSettings, workspace: Path, **options: Any) 
                 return settings.api_key
 
         options.setdefault("access_token", _read_token)
+    credential_headers = direct_credential_headers()
+    if credential_headers is not None:
+        options.setdefault("credential_headers", credential_headers)
     return TaiyiAgent(
         base_url=settings.base_url,
         api_key=settings.api_key,
@@ -98,6 +123,7 @@ async def start_collaboration(agent: TaiyiAgent, settings: IntegrationSettings) 
         role=ROLE_COLLABORATION_WORKER,
         client_id=agent.client_id,
         device_id=agent.device_id,
+        credential_headers=direct_credential_headers(),
     )
     await plugin.start()
     if not await wait_until(lambda: plugin.is_connected, 20.0):

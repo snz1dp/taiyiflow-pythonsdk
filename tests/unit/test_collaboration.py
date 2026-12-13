@@ -750,7 +750,12 @@ async def test_notification_recent_acks_only_unacked_and_dedups(
     # oldest-first pages are chained along next_cursor
     chained = websocket.sent[2]
     assert chained["event"] == "notification.fetch_recent"
-    assert chained["payload"] == {"limit": 50, "unread_only": True, "unacked_only": True, "cursor": "cursor-2"}
+    assert chained["payload"] == {
+        "limit": 50,
+        "unread_only": True,
+        "unacked_only": True,
+        "cursor": "cursor-2",
+    }
 
     websocket.sent.clear()
     websocket.feed("notification.recent", {"notifications": [], "next_cursor": "cursor-3"})
@@ -898,7 +903,11 @@ async def test_notification_read_and_fetch_recent_use_backend_fields(
     }
 
     assert await plugin.fetch_recent_notifications(100)
-    assert websocket.sent[-1]["payload"] == {"limit": 100, "unread_only": True, "unacked_only": True}
+    assert websocket.sent[-1]["payload"] == {
+        "limit": 100,
+        "unread_only": True,
+        "unacked_only": True,
+    }
 
     assert await plugin.fetch_recent_notifications(10, "  ")
     assert websocket.sent[-1]["payload"] == {"limit": 10, "unread_only": True, "unacked_only": True}

@@ -49,7 +49,7 @@ def _expired_settings() -> IntegrationSettings:
 
 
 async def test_license_summary_precheck(agent: TaiyiAgent) -> None:
-    summary = (await agent.get_service_config()).license
+    summary = (await agent.get_service_config()).license()
     if summary is None or summary.end_time is None:
         return
     end_time = summary.end_time

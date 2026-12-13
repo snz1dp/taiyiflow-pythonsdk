@@ -329,7 +329,9 @@ class CollaborationPlugin:
         return await self._send_envelope("session.update", {"session_id": self._session_id})
 
     async def fetch_recent_notifications(self, limit: int, cursor: str | None = None) -> bool:
-        """Request unread, unacknowledged recent notifications; the platform replies notification.recent.
+        """Request unread, unacknowledged recent notifications.
+
+        The platform replies notification.recent.
 
         The reply is chained along next_cursor, at most 20 pages per request. Backends without
         unacked_only support ignore the field and filter by unread_only only.
