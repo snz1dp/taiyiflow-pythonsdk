@@ -11,8 +11,9 @@ dynamic sources).
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
-from .shell_analysis import AnalysisResult, Candidate, analyze
+from .shell_analysis import AnalysisLimits, AnalysisResult, Candidate, analyze
 
 HIGH_RISK_EXECUTABLES = frozenset(
     {"shutdown", "reboot", "killall", "diskpart", "sudo", "halt", "poweroff"}
@@ -305,7 +306,23 @@ _POWER_SHELL_HIGH_RISK = frozenset(
 
 
 _LOADER_ENV_KEYS = frozenset(
-    {"bash_env", "env", "node_options", "node_path", "perl5opt", "rubyopt", "git_config_parameters"}
+    {
+        "bash_env",
+        "env",
+        "node_options",
+        "node_path",
+        "perl5opt",
+        "rubyopt",
+        "git_config_parameters",
+        # git's own execution-class variables (also applied to VAR=value on the command line)
+        "git_pager",
+        "pager",
+        "git_editor",
+        "git_sequence_editor",
+        "git_external_diff",
+        "editor",
+        "visual",
+    }
 )
 _LOADER_ENV_PREFIXES = ("git_config_", "git_ssh", "ld_", "dyld_", "python", "perl5")
 
@@ -316,7 +333,8 @@ def guard_loader_env(env: object) -> str | None:
     Keys such as LD_PRELOAD / NODE_OPTIONS / PYTHONPATH can load arbitrary code
     outside the analyzed command line; the explicit ``env`` argument of shell_exec
     reintroduces this injection surface, so it is denied under AUTO (switch to
-    CONFIRM to run with such variables).
+    CONFIRM to run with such variables). The same list covers ``VAR=value``
+    assignments written in front of a command on the command line.
     """
     if not isinstance(env, dict):
         return None
@@ -337,11 +355,53 @@ def guard_loader_env(env: object) -> str | None:
     )
 
 
-def guard(command: str | None, analysis: AnalysisResult | None = None) -> str | None:
-    """Return the deny message, or None when the command passes all AUTO-mode guards."""
+_BUDGET_EXHAUSTION_REASONS = frozenset({"max-candidates", "max-input-length"})
+# Raised budget for re-analysis after exhaustion (Electron OVERFLOW_ANALYSIS_LIMITS): candidate
+# count and input length scale linearly with the command; the depth budget stays unchanged.
+OVERFLOW_ANALYSIS_LIMITS = AnalysisLimits(max_candidates=16384, max_input_length=1024 * 1024)
+_BUDGET_EXHAUSTED_MESSAGE = (
+    "命令包含过多子命令或过长，无法完整进行安全检查，当前为自动模式，拒绝执行。"
+    "请拆分命令或切换到确认模式后再执行。"
+)
+
+
+def guard(
+    command: str | None,
+    analysis: AnalysisResult | None = None,
+    *,
+    reanalyze: Callable[[], AnalysisResult | None] | None = None,
+) -> str | None:
+    """Return the deny message, or None when the command passes all AUTO-mode guards.
+
+    ``reanalyze`` re-runs the caller's analysis (which may come from structured
+    ``command + args`` arguments) with :data:`OVERFLOW_ANALYSIS_LIMITS`; it defaults to
+    re-analyzing ``command`` as raw shell text.
+    """
     if analysis is None:
         analysis = analyze(command)
-    preview = (command or "").strip().lower()
+    if _budget_exhausted(analysis):
+        # Commands past the budget never become candidates, so the guards would not see them:
+        # re-analyze with the raised budget, and deny when it is still exhausted.
+        overflow = (
+            reanalyze()
+            if reanalyze is not None
+            else analyze(command, limits=OVERFLOW_ANALYSIS_LIMITS)
+        )
+        if overflow is None or _budget_exhausted(overflow):
+            return _BUDGET_EXHAUSTED_MESSAGE
+        analysis = overflow
+    message = _guard_analysis(command or "", analysis)
+    if message is None:
+        message = guard_loader_env(analysis.env_assignments)
+    return message
+
+
+def _budget_exhausted(analysis: AnalysisResult) -> bool:
+    return any(reason in _BUDGET_EXHAUSTION_REASONS for reason in analysis.reasons)
+
+
+def _guard_analysis(command: str, analysis: AnalysisResult) -> str | None:
+    preview = command.strip().lower()
     for candidate in analysis.candidates:
         message = _dangerous_command_message(candidate)
         if message is not None:
@@ -648,9 +708,18 @@ _GIT_INJECTION_SUBKEYS = re.compile(
     r"|browser\..+\.(?:cmd|path)"
     r"|man\..+\.(?:cmd|path)"
     r"|merge\..+\.driver"
+    r"|submodule\..+\.update"
     r"|tar\..+\.command)$",
     re.ASCII,
 )
+
+# git global options whose following token is a value (skipped when locating the subcommand).
+_GIT_GLOBAL_VALUE_OPTIONS = frozenset(
+    {"-c", "--config-env", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
+)
+_GIT_EXEC_PATH = re.compile(r"--exec-path(?:=.*)?", re.IGNORECASE | re.ASCII)
+_GIT_EXT_TRANSPORT = re.compile(r"^ext::", re.IGNORECASE | re.ASCII)
+_GIT_DIFFTOOL_EXTCMD = re.compile(r"(?:-x|--extcmd)(?:=|$)", re.IGNORECASE | re.ASCII)
 
 
 def _is_git_injection_key(key_lower: str) -> bool:
@@ -684,10 +753,66 @@ def _indirect_execution_message(analysis: AnalysisResult, depth: int = 0) -> str
                     "当前为自动模式，拒绝执行。请切换到确认模式后再执行。"
                 )
         if base == "git":
-            message = _git_config_injection_message(candidate.args, depth)
+            message = (
+                _git_config_injection_message(candidate.args, depth)
+                or _git_indirect_execution_message(candidate.args)
+                or _git_config_write_message(candidate.args)
+            )
             if message is not None:
                 return message
     return None
+
+
+def _git_indirect_execution_message(args: tuple[str, ...]) -> str | None:
+    """difftool --extcmd, ext:: transports and --exec-path run commands outside the argv
+    command position."""
+    for i, arg in enumerate(args):
+        if _GIT_EXT_TRANSPORT.match(arg):
+            return (
+                "检测到 git ext:: 远程传输可执行任意命令，无法核实实际执行内容，"
+                "当前为自动模式，拒绝执行。请切换到确认模式后再执行。"
+            )
+        # --exec-path without a value only prints the current path.
+        if _GIT_EXEC_PATH.fullmatch(arg) and ("=" in arg or i + 1 < len(args)):
+            return (
+                "检测到 git --exec-path 指定外部子命令的查找目录，无法核实实际执行内容，"
+                "当前为自动模式，拒绝执行。请切换到确认模式后再执行。"
+            )
+    difftool_index = next((i for i, arg in enumerate(args) if arg == "difftool"), None)
+    if difftool_index is not None and any(
+        _GIT_DIFFTOOL_EXTCMD.match(arg) for arg in args[difftool_index + 1 :]
+    ):
+        return (
+            "检测到 git difftool 外部命令执行（--extcmd），无法核实实际执行内容，"
+            "当前为自动模式，拒绝执行。请切换到确认模式后再执行。"
+        )
+    return None
+
+
+def _git_config_write_message(args: tuple[str, ...]) -> str | None:
+    """`git config <executable key> <value>` persists the injection: later git calls run it."""
+    index = 0
+    while index < len(args) and args[index].startswith("-"):
+        index += 2 if args[index] in _GIT_GLOBAL_VALUE_OPTIONS else 1
+    if index >= len(args) or args[index] != "config":
+        return None
+    operands: list[str] = []
+    i = index + 1
+    while i < len(args):
+        if args[i] == "--default":
+            i += 1
+        elif not args[i].startswith("-"):
+            operands.append(args[i])
+        i += 1
+    if len(operands) < 2:
+        return None
+    key = operands[-2].strip().lower()
+    if not _is_git_injection_key(key):
+        return None
+    return (
+        f"检测到 git config 写入可执行配置键（{key}），写入后后续 git 调用即执行、无法静态核实，"
+        "当前为自动模式，拒绝执行。请切换到确认模式后再执行。"
+    )
 
 
 def _git_config_injection_message(args: tuple[str, ...], depth: int) -> str | None:
@@ -896,6 +1021,11 @@ def _dynamic_execution_message(analysis: AnalysisResult, depth: int = 0) -> str 
         if script is None:
             continue
         nested = analyze(script)
+        # VAR=value assignments inside the re-tokenized payload are invisible to the top-level
+        # analysis, so the loader-env list is applied to the nested result as well.
+        loader_env = guard_loader_env(nested.env_assignments)
+        if loader_env is not None:
+            return f"检测到 {label}高危命令：{loader_env}"
         nested_preview = script.lower()
         for nested_candidate in nested.candidates:
             message = _dangerous_command_message(nested_candidate)

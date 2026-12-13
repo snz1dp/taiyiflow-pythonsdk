@@ -37,8 +37,22 @@ def test_guard_loader_env_matrix() -> None:
         "GIT_CONFIG_PARAMETERS",
         "git_config_count",
         "GIT_SSH_COMMAND",
+        # git's own execution-class variables and editor/pager selectors (shared with the
+        # command-line VAR=value path; matrix aligned with Electron 574fb275)
+        "GIT_CONFIG_KEY_0",
+        "GIT_CONFIG_VALUE_0",
+        "GIT_SSH",
+        "GIT_PAGER",
+        "PAGER",
+        "GIT_EDITOR",
+        "GIT_SEQUENCE_EDITOR",
+        "GIT_EXTERNAL_DIFF",
+        "EDITOR",
+        "VISUAL",
     ):
         assert guard_loader_env({key: "x"}) is not None, key
+        message = guard_loader_env({key: "x"})
+        assert message is not None and key in message
     assert guard_loader_env({"PATH": "/usr/bin", "LANG": "zh_CN.UTF-8"}) is None
     assert guard_loader_env({}) is None
     assert guard_loader_env(None) is None

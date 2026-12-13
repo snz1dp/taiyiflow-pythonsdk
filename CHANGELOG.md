@@ -6,6 +6,15 @@
 
 ## [Unreleased]
 
+### 变更（AUTO 高危守卫补齐包装命令、行内变量与 git 间接执行盲区，2026-12-12）
+
+对齐 Electron `574fb275` 的守卫修复，`AUTO` 模式下拒绝范围扩大（**行为变更**，此前放行；`CONFIRM` 不受影响）：
+
+- **包装命令不再遮蔽内层命令**：`FOO=bar rm -rf /`、`xargs`/`timeout`/`nice`/`doas`/`strace`/`watch`/`busybox`/`toybox` 包装的高危命令按内层命令判定；命令段开头的 `VAR=value` 只记为环境变量赋值，`command_prefix` 权限规则按其后的命令匹配。
+- **命令行内的加载器类环境变量**（`GIT_CONFIG_*`、`GIT_PAGER`、`PAGER`、`EDITOR`、`VISUAL` 等，与 `shell_exec` 的 `env` 参数共用清单）在 `AUTO` 下拒绝；`env` 参数的清单同步补入 git 自身的执行类变量与 `PAGER`/`EDITOR`/`VISUAL`。
+- **git 间接执行入口**：`git config` 写入可执行配置键（读取、`--unset`、非可执行键的写入不受影响）、`git difftool -x/--extcmd`、`ext::` 远程传输、带值的 `--exec-path`、`submodule.<name>.update` 注入键。
+- **分析预算耗尽**：候选数或输入长度超出默认预算时按放宽预算（16384 个候选、1 MB）重新分析，仍耗尽则拒绝并提示拆分命令或切换到确认模式。边界说明见 [SECURITY.md](SECURITY.md)。
+
 ### 变更（重连通知补投只拉未回执，2026-12-12）
 
 对齐后端 `522a57cf6d` 与 Java `8ab0c75` 的新契约：

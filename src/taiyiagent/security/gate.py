@@ -19,7 +19,7 @@ from typing import Any
 
 from ..hooks import PermissionDecision, PermissionHook, PermissionPolicy, PermissionResult
 from ..models import ToolCall
-from .command_guard import guard, guard_loader_env
+from .command_guard import OVERFLOW_ANALYSIS_LIMITS, guard, guard_loader_env
 from .permission import (
     BrowserPermissionMode,
     PermissionRule,
@@ -28,7 +28,7 @@ from .permission import (
     ToolCategory,
     WriteConfirmation,
 )
-from .shell_analysis import AnalysisResult, analyze, matches_command_prefix
+from .shell_analysis import AnalysisLimits, AnalysisResult, analyze, matches_command_prefix
 
 _BROWSER_PREFIX = "taiyiflow-in-chrome__"
 _COMPUTER_PREFIX = "taiyiflow-computer__"
@@ -54,6 +54,12 @@ class PermissionGate(PermissionHook):
         mutating = PermissionPolicy.is_mutating(name)
         command = extract_command(tool_call.arguments)
         analysis = analyze_command_arguments(tool_call.arguments)
+
+        def overflow() -> AnalysisResult | None:
+            # Guard-only re-analysis with the raised budget, for commands whose default-budget
+            # analysis was cut short; the gate decision keeps the default-budget opaque flag.
+            return analyze_command_arguments(tool_call.arguments, limits=OVERFLOW_ANALYSIS_LIMITS)
+
         matched = self._match_rules(lower_name, analysis)
 
         if name.startswith(_BROWSER_PREFIX) or name.startswith(_COMPUTER_PREFIX):
@@ -82,7 +88,7 @@ class PermissionGate(PermissionHook):
 
         if analysis is not None and analysis.opaque:
             if effective is PermissionPolicy.AUTO:
-                message = guard(command, analysis) or guard_loader_env(
+                message = guard(command, analysis, reanalyze=overflow) or guard_loader_env(
                     _explicit_env(tool_call.arguments)
                 )
                 return (
@@ -107,7 +113,7 @@ class PermissionGate(PermissionHook):
             )
 
         if effective is PermissionPolicy.AUTO:
-            message = guard(command, analysis) if analysis is not None else None
+            message = guard(command, analysis, reanalyze=overflow) if analysis is not None else None
             if message is None:
                 message = guard_loader_env(_explicit_env(tool_call.arguments))
             if message is not None:
@@ -205,7 +211,9 @@ def extract_command(arguments: Any) -> str:
     return ""
 
 
-def analyze_command_arguments(arguments: Any) -> AnalysisResult | None:
+def analyze_command_arguments(
+    arguments: Any, limits: AnalysisLimits | None = None
+) -> AnalysisResult | None:
     """Analyze shell tool arguments, preferring the structured ``command + args``
     form (Phase 18.2) so argv literals are never re-tokenized as shell text.
     Falls back to raw command text analysis for the string form."""
@@ -219,9 +227,9 @@ def analyze_command_arguments(arguments: Any) -> AnalysisResult | None:
             and raw_args
             and all(isinstance(item, str) for item in raw_args)
         ):
-            return analyze(structured_command=command, structured_args=raw_args)
+            return analyze(structured_command=command, structured_args=raw_args, limits=limits)
     command = extract_command(arguments)
-    return analyze(command) if command.strip() else None
+    return analyze(command, limits=limits) if command.strip() else None
 
 
 def _explicit_env(arguments: Any) -> Any:

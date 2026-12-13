@@ -757,3 +757,63 @@ def test_auto_guard_denies_indirect_execution_end_to_end() -> None:
         g.decide(call("shell", "git -c color.ui=always status")).decision
         is PermissionDecision.ALLOW
     )
+
+
+# --- wrappers, inline assignments and analysis budget (Electron 574fb275 parity) ---
+
+
+def test_auto_guard_denies_wrapped_dangerous_commands_end_to_end() -> None:
+    g = gate(PermissionPolicy.AUTO)
+    for command in (
+        "FOO=bar rm -rf /",
+        "find . | xargs rm -rf ~",
+        "timeout 5 rm -rf /",
+        "busybox find . -exec rm {} +",
+        "git config --global core.pager evil",
+        "GIT_CONFIG_COUNT=1 git x",
+    ):
+        result = g.decide(call("shell", command))
+        assert result.decision is PermissionDecision.DENY, command
+        assert result.reason
+    structured = ToolCall(
+        id="tc-1", name="shell", arguments={"command": "xargs", "args": ["rm", "-rf", "~"]}
+    )
+    assert g.decide(structured).decision is PermissionDecision.DENY
+    assert (
+        g.decide(call("shell", "git ls-files --deleted | xargs rm")).decision
+        is PermissionDecision.ALLOW
+    )
+
+
+def test_confirm_asks_for_wrapped_dangerous_commands() -> None:
+    g = gate(PermissionPolicy.CONFIRM)
+    assert g.decide(call("shell", "xargs rm -rf ~")).decision is PermissionDecision.ASK
+
+
+def test_inline_assignment_does_not_occupy_command_position_for_rules() -> None:
+    g = gate(PermissionPolicy.CONFIRM, rule("deny", None, "git push"))
+    assert (
+        g.decide(call("shell", "GIT_DIR=/tmp/x git push origin main")).decision
+        is PermissionDecision.DENY
+    )
+    assert g.decide(call("shell", "GIT_DIR=/tmp/x git status")).decision is PermissionDecision.ASK
+
+
+def test_auto_denies_command_still_exhausted_after_raised_budget() -> None:
+    g = gate(PermissionPolicy.AUTO)
+    padding = "; ".join(f"echo {index}" for index in range(70))
+    dangerous = g.decide(call("shell", f"{padding}; rm -rf /"))
+    assert dangerous.decision is PermissionDecision.DENY
+    harmless = g.decide(call("shell", f"{padding}; ls"))
+    assert harmless.decision is PermissionDecision.ALLOW
+    exhausted = g.decide(call("shell", f"{'; '.join(['echo'] * 17000)}; ls"))
+    assert exhausted.decision is PermissionDecision.DENY
+    assert exhausted.reason and "无法完整进行安全检查" in exhausted.reason
+
+
+def test_structured_args_beyond_candidate_budget_are_reanalysed_for_the_guard() -> None:
+    g = gate(PermissionPolicy.AUTO)
+    tool_call = ToolCall(
+        id="tc-1", name="shell", arguments={"command": "xargs", "args": ["xargs"] * 200 + ["sudo"]}
+    )
+    assert g.decide(tool_call).decision is PermissionDecision.DENY

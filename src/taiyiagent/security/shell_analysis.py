@@ -4,13 +4,21 @@ Produces executable candidates plus an opaque flag with reasons when the command
 fully parsed within the analysis budget. The tokenizer deliberately splits attached redirect
 operators (``echo x>file``) into standalone tokens, which is stricter than the Electron
 reference and keeps the download/overwrite guards effective against no-space redirects.
+
+Wrappers must not hide the command they run: leading ``VAR=value`` tokens are recorded as
+environment assignments (never treated as a command), and env/command/exec/nohup/time/builtin,
+the value-taking wrappers (xargs, timeout, nice, doas, strace, watch) and the multi-call
+binaries (busybox, toybox) are unwrapped so the inner command becomes a candidate itself.
+argv-level unwrapping consumes one token per layer and therefore does not spend the
+script-nesting budget, which only re-tokenized shell scripts (``sh -c``, ``watch``) consume.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Final
 
 MAX_DEPTH = 4
 MAX_CANDIDATES = 64
@@ -21,6 +29,15 @@ _POWER_SHELLS = frozenset({"powershell", "pwsh"})
 _COMMAND_WRAPPERS = frozenset({"command", "exec", "nohup", "time", "builtin"})
 _SHELL_FLAG = re.compile(r"-[a-zA-Z]+")
 _ENV_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
+
+
+@dataclass(frozen=True, slots=True)
+class AnalysisLimits:
+    """Analysis budget; the defaults are the cross-SDK baseline (Electron SHELL_ANALYSIS_LIMITS)."""
+
+    max_depth: int = MAX_DEPTH
+    max_candidates: int = MAX_CANDIDATES
+    max_input_length: int = MAX_INPUT_LENGTH
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +55,70 @@ class AnalysisResult:
     candidates: tuple[Candidate, ...]
     opaque: bool
     reasons: tuple[str, ...]
+    # VAR=value tokens seen in command position (segment-leading, env / export arguments);
+    # they are not commands, but loader-class keys are denied by the guard.
+    env_assignments: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class _Unwrapped:
+    """Result of unwrapping a wrapper: the inner executable with its args, or a shell script."""
+
+    executable: str | None
+    args: tuple[str, ...]
+    script: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _ValueWrapper:
+    """Wrappers that run the command after their options.
+
+    ``short``/``long`` are the options that take the following token as their value,
+    ``positional`` the number of positional tokens before the command, and ``shell`` marks
+    wrappers that join the remaining arguments with spaces and run them through ``sh -c``.
+    """
+
+    short: str
+    long: tuple[str, ...]
+    positional: int = 0
+    runs_shell: bool = False
+
+
+_COMMAND_VALUE_WRAPPERS: Final[dict[str, _ValueWrapper]] = {
+    "xargs": _ValueWrapper(
+        "ILnPsdEaeJRS",
+        (
+            "arg-file",
+            "delimiter",
+            "eof",
+            "ignore-case",
+            "max-lines",
+            "max-args",
+            "max-procs",
+            "size",
+        ),
+    ),
+    "timeout": _ValueWrapper("sk", ("signal", "kill-after"), positional=1),
+    "nice": _ValueWrapper("n", ("adjustment",)),
+    "doas": _ValueWrapper("uC", ("user", "config")),
+    "strace": _ValueWrapper(
+        "abeopsSuI",
+        (
+            "output",
+            "expr",
+            "attach",
+            "string-limit",
+            "user",
+            "columns",
+            "interruptible",
+            "sort-summary",
+        ),
+    ),
+    "watch": _ValueWrapper("n", ("interval",), runs_shell=True),
+}
+# Multi-call binaries run their first non-option argument as the command; busybox additionally
+# hands ``-c`` the remaining arguments as a shell script.
+_APPLET_SCRIPT_FLAGS: Final[dict[str, str | None]] = {"busybox": "-c", "toybox": None}
 
 
 def executable_base(executable: str | None) -> str:
@@ -50,15 +131,16 @@ def analyze(
     raw_command: str | None = None,
     structured_command: str | None = None,
     structured_args: Sequence[str] | None = None,
+    limits: AnalysisLimits | None = None,
 ) -> AnalysisResult:
-    state = _State()
+    state = _State(limits or AnalysisLimits())
     raw = raw_command or ""
     command = (structured_command or "").strip()
     args = list(structured_args) if structured_args is not None else []
     args_length = sum(len(arg) for arg in args)
     input_length = len(raw) if raw else len(command) + args_length
 
-    if input_length > MAX_INPUT_LENGTH:
+    if input_length > state.limits.max_input_length:
         state.mark_opaque("max-input-length")
         if command and not raw:
             state.add_candidate(command, args, "structured", 0)
@@ -75,7 +157,7 @@ def matches_command_prefix(candidate: Candidate | None, prefix: str | None) -> b
     """Prefix match against one candidate, mirroring matchesCommandPrefix in the reference."""
     if candidate is None:
         return False
-    state = _State()
+    state = _State(AnalysisLimits())
     segments = _tokenize(state, (prefix or "").strip())
     if state.opaque or len(segments) != 1:
         return False
@@ -94,20 +176,27 @@ def matches_command_prefix(candidate: Candidate | None, prefix: str | None) -> b
 
 
 class _State:
-    def __init__(self) -> None:
+    def __init__(self, limits: AnalysisLimits) -> None:
+        self.limits = limits
         self.opaque = False
         self.reasons: list[str] = []
         self.candidates: list[Candidate] = []
+        self.env_assignments: dict[str, str] = {}
 
     def mark_opaque(self, reason: str) -> None:
         self.opaque = True
         if reason not in self.reasons:
             self.reasons.append(reason)
 
+    def record_env_assignment(self, token: str) -> None:
+        key, sep, value = token.partition("=")
+        if sep:
+            self.env_assignments[key] = value
+
     def add_candidate(self, executable: str, args: Sequence[str], source: str, depth: int) -> bool:
         if not executable:
             return False
-        if len(self.candidates) >= MAX_CANDIDATES:
+        if len(self.candidates) >= self.limits.max_candidates:
             self.mark_opaque("max-candidates")
             return False
         base = executable_base(executable)
@@ -117,40 +206,73 @@ class _State:
         return True
 
     def to_result(self) -> AnalysisResult:
-        return AnalysisResult(tuple(self.candidates), self.opaque, tuple(self.reasons))
+        return AnalysisResult(
+            tuple(self.candidates), self.opaque, tuple(self.reasons), dict(self.env_assignments)
+        )
 
 
 def _visit(state: _State, executable: str, args: Sequence[str], source: str, depth: int) -> None:
-    if not state.add_candidate(executable, args, source, depth):
-        return
-    base = executable_base(executable)
+    while True:
+        if not state.add_candidate(executable, args, source, depth):
+            return
+        base = executable_base(executable)
+        unwrapped = _unwrap(state, base, args)
+        if unwrapped is None:
+            return
+        if unwrapped.script is not None:
+            if depth >= state.limits.max_depth:
+                state.mark_opaque("max-depth")
+                return
+            _visit_raw(state, unwrapped.script, depth + 1)
+            return
+        if unwrapped.executable is None:
+            return
+        # argv-level unwrapping: each layer consumes a token, so the nesting budget is kept
+        # for re-tokenized scripts only (env env env env env rm -rf / must stay visible).
+        executable, args, source = unwrapped.executable, unwrapped.args, "unwrapped"
+
+
+def _unwrap(state: _State, base: str, args: Sequence[str]) -> _Unwrapped | None:
+    """Peel one wrapper layer: shell scripts, env/command wrappers, value wrappers, applets."""
     script = _shell_script_argument(state, base, args)
     if script is not None:
-        if depth >= MAX_DEPTH:
-            state.mark_opaque("max-depth")
-            return
-        _visit_raw(state, script, depth + 1)
-        return
-    unwrapped: tuple[str, int] | None = None
+        return _Unwrapped(None, (), script)
+    if base == "export":
+        for arg in args:
+            if _ENV_ASSIGNMENT.fullmatch(arg):
+                state.record_env_assignment(arg)
+        return None
     if base == "env":
-        unwrapped = _unwrap_env(state, args)
-    elif base in _COMMAND_WRAPPERS:
-        unwrapped = _unwrap_command_wrapper(base, args)
-    if unwrapped is not None:
-        if depth >= MAX_DEPTH:
-            state.mark_opaque("max-depth")
-            return
-        _visit(state, unwrapped[0], args[unwrapped[1] :], "unwrapped", depth + 1)
+        return _unwrap_env(state, args)
+    if base in _COMMAND_WRAPPERS:
+        return _unwrap_command_wrapper(base, args)
+    if base in _COMMAND_VALUE_WRAPPERS:
+        return _unwrap_value_wrapper(base, args)
+    if base in _APPLET_SCRIPT_FLAGS:
+        script_flag = _APPLET_SCRIPT_FLAGS[base]
+        if script_flag is not None and args and args[0] == script_flag:
+            return _Unwrapped(None, (), " ".join(args[1:]))
+        if not args or args[0].startswith("-"):
+            return None
+        return _Unwrapped(args[0], tuple(args[1:]), None)
+    return None
 
 
 def _visit_raw(state: _State, raw: str, depth: int) -> None:
     segments = _tokenize(state, raw)
     for segment in segments:
-        if len(state.candidates) >= MAX_CANDIDATES:
+        if len(state.candidates) >= state.limits.max_candidates:
             state.mark_opaque("max-candidates")
             break
+        start = 0
+        # Leading VAR=value tokens are assignments for the segment's command, not a command.
+        while start < len(segment) and _ENV_ASSIGNMENT.fullmatch(segment[start]):
+            state.record_env_assignment(segment[start])
+            start += 1
+        if start >= len(segment):
+            continue
         source = "unwrapped" if depth > 0 else "compound" if len(segments) > 1 else "raw"
-        _visit(state, segment[0], segment[1:], source, depth)
+        _visit(state, segment[start], segment[start + 1 :], source, depth)
 
 
 def _shell_script_argument(state: _State, base: str, args: Sequence[str]) -> str | None:
@@ -180,7 +302,7 @@ def _shell_script_argument(state: _State, base: str, args: Sequence[str]) -> str
     return None
 
 
-def _unwrap_env(state: _State, args: Sequence[str]) -> tuple[str, int] | None:
+def _unwrap_env(state: _State, args: Sequence[str]) -> _Unwrapped | None:
     index = 0
     while index < len(args):
         arg = args[index]
@@ -188,6 +310,7 @@ def _unwrap_env(state: _State, args: Sequence[str]) -> tuple[str, int] | None:
             index += 1
             break
         if _ENV_ASSIGNMENT.fullmatch(arg):
+            state.record_env_assignment(arg)
             index += 1
             continue
         if arg in ("-u", "--unset", "-C", "--chdir"):
@@ -202,10 +325,10 @@ def _unwrap_env(state: _State, args: Sequence[str]) -> tuple[str, int] | None:
         break
     if index >= len(args):
         return None
-    return args[index], index + 1
+    return _Unwrapped(args[index], tuple(args[index + 1 :]), None)
 
 
-def _unwrap_command_wrapper(base: str, args: Sequence[str]) -> tuple[str, int] | None:
+def _unwrap_command_wrapper(base: str, args: Sequence[str]) -> _Unwrapped | None:
     index = 0
     while index < len(args):
         arg = args[index]
@@ -224,7 +347,34 @@ def _unwrap_command_wrapper(base: str, args: Sequence[str]) -> tuple[str, int] |
         break
     if index >= len(args):
         return None
-    return args[index], index + 1
+    return _Unwrapped(args[index], tuple(args[index + 1 :]), None)
+
+
+def _unwrap_value_wrapper(base: str, args: Sequence[str]) -> _Unwrapped | None:
+    spec = _COMMAND_VALUE_WRAPPERS[base]
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            index += 1
+            break
+        if arg.startswith("--"):
+            index += 1 if "=" in arg or arg[2:] not in spec.long else 2
+            continue
+        if len(arg) > 1 and arg.startswith("-"):
+            index += 2 if len(arg) == 2 and arg[1] in spec.short else 1
+            continue
+        break
+    index += spec.positional
+    if index >= len(args):
+        return None
+    rest = tuple(args[index:])
+    # watch joins its command arguments with spaces and hands them to sh -c.
+    return (
+        _Unwrapped(None, (), " ".join(rest))
+        if spec.runs_shell
+        else _Unwrapped(rest[0], rest[1:], None)
+    )
 
 
 @dataclass(frozen=True, slots=True)
