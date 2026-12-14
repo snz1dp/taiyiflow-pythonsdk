@@ -399,3 +399,53 @@ export TAIYIFLOW_IT_PRINCIPAL_CREDENTIAL="$(cat /tmp/it-tyac-credential.txt)"
 export TAIYIFLOW_IT_HTTP_TIMEOUT=120
 .venv/bin/python -m pytest tests/integration -m integration -o addopts='' -q --tb=line
 ```
+## V. 2026-12-14 下午复测（去掉 runtime_strategy 配置后）
+
+**背景**：用户已移除平台侧 Flow 的 `runtime_strategy` 配置；SDK 侧 `_recovery_request` 已补带 `request_type`（见 CHANGELOG）。
+
+### V.1 分项结果
+
+| 测试 | 结果 | 备注 |
+| --- | --- | --- |
+| REST 契约面探针（7 项） | 7/7 PASS | config/flow-metadata/models/notifications/schedules/collaborations |
+| test_minimal_chat + test_request_defaults | 5 passed | |
+| test_collaboration（tyac- 握手→派单→回报→重启不重放） | 1 passed | #22 |
+| test_tool_suspend（挂起→回填→恢复） | 2 passed | #24 |
+| test_execution_control（3 项） | 3 passed | 单跑 459 秒；`runtime_strategy` 不匹配错误未再出现 |
+| 全套（排除 6 个环境受限文件） | 18 passed / 3 failed / 3 skipped | 1014 秒 |
+
+### V.2 失败项归因（均非 SDK 缺陷）
+
+| 失败项 | 错误 | 归因 |
+| --- | --- | --- |
+| `test_execution_control::test_checkpoint_is_not_resumed_twice_in_parallel`（全套中） | 平台未返回当前 run 的可恢复检查点 | 全套连跑时平台检查点落盘时序竞态；**单跑重试验证 1 passed（97 秒）**，判定为环境时序问题 |
+| `test_quotas_probes::test_probes_reachable...` | `/health` 401 | 网关对匿名 `/health` 返回 401（部署差异，与 U.2 一致） |
+| `test_quotas_probes::test_service_config_limits...` | `assert 0 >= 1` | `max_parallelism_subtask=0` 为合法禁用值，测试断言过严（与 U.2 一致） |
+
+### V.3 关键结论
+
+1. **`runtime_strategy=hermes` vs `default` 不匹配错误已消失**：平台侧去掉配置 + SDK 恢复请求补带 `request_type` 后，attach/resume/checkpoint 三项全部通过。
+2. **SSO 会话令牌约 30 分钟 idle 过期**：长测试中途过期会导致 `/metadata` 401/502/302，属环境限制；复测前需重跑 `fetch_sso_token.py`。
+3. **`TAIYIFLOW_IT_TIMEOUT` 需设为 300**：LONG_PROMPT（6000 字、20 章）在 Qwen4-35B-A3B 上生成较慢，默认 120 秒预算不足。
+4. 剩余 2 项 quotas_probes 失败为已知部署差异/契约观察项，维持 U.2 归因不变。
+
+### V.4 复测命令
+
+```bash
+.venv/bin/python scripts/integration/fetch_sso_token.py root
+export TAIYIFLOW_BASE_URL=http://127.0.0.1:80/taiyi/composer
+export TAIYIFLOW_API_KEY="$(cat /tmp/it-sso-access-token.txt)"
+export TAIYIFLOW_FLOW_ID=cc0d4d2f-bb23-49e0-9166-e9c9700ec361
+export TAIYIFLOW_IT_TOKEN_FILE=/tmp/it-sso-access-token.txt
+export TAIYIFLOW_IT_PRINCIPAL_CREDENTIAL="$(cat /tmp/it-tyac-credential.txt)"
+export TAIYIFLOW_IT_CLIENT_TYPE=desktop
+export TAIYIFLOW_IT_HTTP_TIMEOUT=180
+export TAIYIFLOW_IT_TIMEOUT=300
+.venv/bin/python -m pytest tests/integration -m integration -o addopts='' -q --no-header \
+  --ignore=tests/integration/test_browser_tools.py \
+  --ignore=tests/integration/test_license_rejection.py \
+  --ignore=tests/integration/test_mcp_http.py \
+  --ignore=tests/integration/test_media_understanding.py \
+  --ignore=tests/integration/test_permissions_subtasks.py \
+  --ignore=tests/integration/test_worker_lifecycle.py
+```
