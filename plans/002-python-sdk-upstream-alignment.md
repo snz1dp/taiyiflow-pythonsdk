@@ -193,7 +193,7 @@
 | #19 | 断连期间任务保持运行并在重连后完成 | Phase 24 |
 | #20 | 定时任务取消（进行中、派发前、重复）与取消补投 | Phase 24 |
 | #21 | 网关登录页返回时的凭证失效重试 | Phase 24 |
-| #22 | `tyac-` 接入凭证全链路：握手、就绪 `principal_id`、chat 注入、principals 本地拒绝 | Phase 25 |
+| #22 | `tyac-` 接入凭证全链路：握手、就绪 `principal_id`、chat 注入、principals 本地拒绝 | Phase 25 | ✅ 2026-12-14 客户端侧闭环（FINDINGS 第三部分）：tyac- 凭证签发、握手 `connection.ready`、Worker 派单/执行/回报/重启不重放全链路通过；剩余媒体 Flow 500 与模型行为为环境项 |
 | #23 | todo 派发、附件、来源主体转发、通知回调与 task_result 对账 | Phase 25 |
 | #24 | `request_user_action` 挂起与浏览器登录页提示 | Phase 27 |
 | #25 | 协同握手 `device-name`、就绪超时文案与错误摘要、工作区扫描审计（`file_operations`/`workspace_audit`） | Phase 26 |

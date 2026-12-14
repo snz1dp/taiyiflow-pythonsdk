@@ -58,6 +58,28 @@ def direct_credential_headers() -> dict[str, str] | None:
     return headers or None
 
 
+def principal_credential_headers() -> dict[str, str] | None:
+    """tyac- 接入凭证头（联调项 #22，协同 Worker 链路必需）。
+
+    `TAIYIFLOW_IT_PRINCIPAL_CREDENTIAL` 提供 tyac- 明文时返回
+    `X-Taiyi-Principal-Credential` 头；未配置时返回 None，行为不变。
+    凭证只经该请求头发送，不进入 URL 与日志。
+    """
+    credential = optional("TAIYIFLOW_IT_PRINCIPAL_CREDENTIAL")
+    if credential is None:
+        return None
+    if not credential.startswith("tyac-"):
+        raise RuntimeError("TAIYIFLOW_IT_PRINCIPAL_CREDENTIAL must start with 'tyac-'")
+    return {"X-Taiyi-Principal-Credential": credential}
+
+
+def merged_credential_headers() -> dict[str, str] | None:
+    """合并直连身份头与 tyac- 接入凭证头；两者都未配置时返回 None。"""
+    merged = dict(direct_credential_headers() or {})
+    merged.update(principal_credential_headers() or {})
+    return merged or None
+
+
 def build_agent(settings: IntegrationSettings, workspace: Path, **options: Any) -> TaiyiAgent:
     # 平台可按 Agent 配置限制 supported_client_types；默认 device 被拒时以
     # TAIYIFLOW_IT_CLIENT_TYPE 覆盖（如 desktop/web/cli），不改平台配置。
@@ -82,9 +104,13 @@ def build_agent(settings: IntegrationSettings, workspace: Path, **options: Any) 
                 return settings.api_key
 
         options.setdefault("access_token", _read_token)
-    credential_headers = direct_credential_headers()
-    if credential_headers is not None:
-        options.setdefault("credential_headers", credential_headers)
+    # tyac- 接入凭证只用于协同 WS 握手，不应用于普通 REST 调用。
+    # 后端对 /api/v1/client/* 等端点，携带 X-Taiyi-Principal-Credential 头会返回 403
+    # （"接入凭证仅可用于执行协同任务，无权调用该接口"）。
+    # 因此这里不设置 credential_headers，让 CollaborationPlugin 单独处理。
+    # credential_headers = merged_credential_headers()
+    # if credential_headers is not None:
+    #     options.setdefault("credential_headers", credential_headers)
     return TaiyiAgent(
         base_url=settings.base_url,
         api_key=settings.api_key,
@@ -123,7 +149,7 @@ async def start_collaboration(agent: TaiyiAgent, settings: IntegrationSettings) 
         role=ROLE_COLLABORATION_WORKER,
         client_id=agent.client_id,
         device_id=agent.device_id,
-        credential_headers=direct_credential_headers(),
+        credential_headers=merged_credential_headers(),
     )
     await plugin.start()
     if not await wait_until(lambda: plugin.is_connected, 20.0):

@@ -16,7 +16,7 @@ from uuid import uuid4
 import pytest
 
 from tests.integration.conftest import IntegrationSettings
-from tests.integration.support import build_agent, optional, wait_until
+from tests.integration.support import build_agent, merged_credential_headers, optional, wait_until
 
 pytest.importorskip("cryptography", reason="worker extra is required")
 
@@ -92,8 +92,16 @@ def _worker_id() -> str:
 def _phase(
     settings: IntegrationSettings, workspace: Path, state_dir: Path, worker_id: str
 ) -> tuple[DigitalWorker, _Journal]:
-    """一次 Worker 生命周期：handler、回报器与 Worker 共用同一个认证对象。"""
+    """一次 Worker 生命周期：handler、回报器与 Worker 共用同一个认证对象。
+
+    配置了 TAIYIFLOW_IT_PRINCIPAL_CREDENTIAL（tyac- 接入凭证）时叠加
+    X-Taiyi-Principal-Credential 头（联调项 #22）：后端对 assistant/agentbot
+    主体连接强制要求接入凭证，SSO 会话令牌不覆盖该链路。
+    """
     auth = WorkerAuth.api_key(settings.api_key)
+    credential_headers = merged_credential_headers()
+    if credential_headers:
+        auth = auth.with_principal_credential(credential_headers["X-Taiyi-Principal-Credential"])
     journal = _Journal(PlatformTaskReporter(settings.base_url, auth))
     worker = DigitalWorker(
         base_url=settings.base_url,
