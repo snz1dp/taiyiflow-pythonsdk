@@ -24,7 +24,6 @@
   "agent_auto_loop_enabled": false,
   "agent_auto_loop_max_rounds": 2,
   "image_generation_enabled": false,
-  "runtime_strategy": "default",
   "command_execution_target": "client",
   "max_iterations": 10,
   "agent_continue_windows": 1,

@@ -332,7 +332,6 @@ class ChatRequest(WireModel):
     agent_auto_loop_enabled: bool | None = None
     agent_auto_loop_max_rounds: int | None = Field(default=None, ge=0)
     image_generation_enabled: bool | None = None
-    runtime_strategy: Literal["default", "hermes"] | None = None
     command_execution_target: Literal["server", "client"] | None = None
     max_iterations: int | None = Field(default=None, gt=0)
     agent_continue_windows: int | None = Field(default=None, ge=0)
@@ -381,7 +380,6 @@ _REQUEST_OPTION_FIELDS = (
     "client_context_dir",
     "long_term_memory_enabled",
     "cross_session_memory_enabled",
-    "runtime_strategy",
     "command_execution_target",
     "max_iterations",
     "agent_continue_windows",

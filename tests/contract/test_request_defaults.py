@@ -204,7 +204,6 @@ def test_copy_options_from_covers_request_options_only() -> None:
         client_context_dir="/context",
         long_term_memory_enabled=True,
         cross_session_memory_enabled=True,
-        runtime_strategy="hermes",
         command_execution_target="client",
         max_iterations=5,
         agent_continue_windows=2,
@@ -236,7 +235,6 @@ def test_copy_options_from_covers_request_options_only() -> None:
     assert target.client_context_dir == "/context"
     assert target.long_term_memory_enabled is True
     assert target.cross_session_memory_enabled is True
-    assert target.runtime_strategy == "hermes"
     assert target.command_execution_target == "client"
     assert target.max_iterations == 5
     assert target.agent_continue_windows == 2
