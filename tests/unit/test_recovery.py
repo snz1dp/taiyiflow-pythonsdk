@@ -908,6 +908,39 @@ async def test_resume_replays_client_mcp_servers_snapshot(
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_recovery_request_carries_original_request_type(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Recovery must replay the original request_type (Java AgentSessionImpl
+    # recoveryRequest). Omitting it lets the backend fall back to the
+    # client_type default, which mismatches the checkpoint's runtime_strategy
+    # for ask/plan runs and blocks resume.
+    mock_control()
+    respx.get("https://example.test/api/v1/run/checkpoints/resumable").mock(
+        return_value=httpx.Response(200, json=[checkpoint("ready").model_dump(mode="json")])
+    )
+    agent = make_agent(tmp_path)
+    requests: list[ChatRequest] = []
+
+    def factory(request: ChatRequest) -> AsyncIterator[StreamEvent]:
+        return initial_hold(request) if request.execution_mode == "start" else complete(request)
+
+    patch_prepared_stream(monkeypatch, agent, factory, requests)
+    session = agent.session("session-1")
+    stream = session.chat("hello", request_type="plan")
+    await stream.__anext__()
+    assert requests[0].request_type == "plan"
+    await session.pause()
+
+    resumed = await session.resume()
+    assert [item.event async for item in resumed] == ["close"]
+    assert requests[1].execution_mode == "resume"
+    assert requests[1].request_type == "plan"
+    await agent.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_recovery_replays_snapshot_not_current_plugins(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

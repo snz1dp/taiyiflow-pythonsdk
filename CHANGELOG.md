@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 修复（恢复请求补带 request_type，2026-12-14）
+
+`AgentSession._recovery_request`（attach/resume 首帧）此前不携带 `request_type`，导致后端按 `client_type` 缺省回退（desktop → agent → hermes），与检查点冻结时的 `runtime_strategy` 不一致，ask/plan 运行的 resume 会被拒绝。现与 Java `AgentSessionImpl.recoveryRequest` 对齐，恢复请求固定回填 `run_context.request_type`；`tests/unit/test_recovery.py` 新增回归用例。
+
 ### 变更（AUTO 高危守卫补齐包装命令、行内变量与 git 间接执行盲区，2026-12-12）
 
 对齐 Electron `574fb275` 的守卫修复，`AUTO` 模式下拒绝范围扩大（**行为变更**，此前放行；`CONFIRM` 不受影响）：

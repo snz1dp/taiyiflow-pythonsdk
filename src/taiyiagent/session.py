@@ -1148,6 +1148,12 @@ class AgentSession:
             run_id=self._context.run_id,
             execution_mode=mode,
         )
+        # Recovery must carry the original request_type (Java AgentSessionImpl
+        # recoveryRequest; Electron assits-chat-core sends it on resume too).
+        # Omitting it lets the backend fall back to the client_type default
+        # (desktop -> agent -> hermes), which mismatches the checkpoint's
+        # runtime_strategy for ask/plan runs and blocks resume.
+        request.request_type = self._context.request_type
         self._apply_identity(request)
         request.available_tools = deepcopy(self._context.available_tools)
         request.client_mcp_servers = deepcopy(self._context.client_mcp_servers)
