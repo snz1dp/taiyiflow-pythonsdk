@@ -104,6 +104,7 @@ async def _get_flow_runtime_strategy(agent: TaiyiAgent) -> str | None:
     except Exception:
         return None
 
+
 # 在 ChatRequest 中设置
 request = ChatRequest(
     # ...
@@ -357,9 +358,7 @@ async def start_collaboration(agent: TaiyiAgent, settings: IntegrationSettings) 
 ```python
 # 使用预录制的模型响应，确保工具调用发生
 @pytest.mark.parametrize("model_response", [recorded_suspend_tool_call])
-async def test_suspend_backfill_resume_roundtrip(
-    settings, workspace, time_budget, model_response
-):
+async def test_suspend_backfill_resume_roundtrip(settings, workspace, time_budget, model_response):
     # 使用 mock 模型返回预设的工具调用
     ...
 ```

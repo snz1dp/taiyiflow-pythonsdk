@@ -29,8 +29,7 @@ import sys
 from pathlib import Path
 
 import httpx
-
-from fetch_sso_token import fetch_session_token, get_rsa_key, issue_jwt_request_token  # noqa: PLC0415
+from fetch_sso_token import fetch_session_token  # noqa: PLC0415
 
 GATEWAY = "http://127.0.0.1:80/taiyi/composer"
 CREDENTIAL_FILE = Path("/tmp/it-tyac-credential.txt")  # noqa: S108
@@ -51,8 +50,13 @@ def _token_from(body: dict) -> str | None:
     return None
 
 
-def issue_credential(client: httpx.Client, principal_id: str, session_token: str) -> tuple[bool, str]:
-    """尝试首次签发；返回 (是否成功, 明文或错误说明)。409 表示已签发过。"""
+def issue_credential(
+    client: httpx.Client, principal_id: str, session_token: str
+) -> tuple[bool, str]:
+    """尝试首次签发；返回 (是否成功, 明文或错误说明)。
+
+    409 表示已签发过。
+    """
     url = f"{GATEWAY}/api/v1/agents/client/principals/{principal_id}/credential"
     resp = client.post(url, headers=_headers(session_token))
     if resp.status_code == 409:
@@ -96,7 +100,7 @@ def main() -> int:
             action = "签发"
 
     if not token.startswith("tyac-"):
-        print(f"异常：返回的凭证缺少 tyac- 前缀，拒绝写入")
+        print("异常：返回的凭证缺少 tyac- 前缀，拒绝写入")
         return 1
     CREDENTIAL_FILE.write_text(token)
     print(f"{action}成功：hint={token[:12]}（明文不回显），已写入 {CREDENTIAL_FILE}")
