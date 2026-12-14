@@ -387,3 +387,14 @@ async def test_suspend_backfill_resume_roundtrip(settings, workspace, time_budge
 1. **SDK 增强**：从 Flow 元数据自动读取 `runtime_strategy` 等配置
 2. **测试改进**：使用 mock 模型或录制回放，减少对真实模型的依赖
 3. **文档完善**：明确标注每个测试的环境要求（模型、平台版本、配置）
+---
+
+## 处置记录（2026-12-14 晚）
+
+失败项 4（quotas_probes health）已按「部署差异属真实契约」定案处置，不采用本文的方案 A/B/C：
+
+- **定案**：网关对 `/health` 与 `/api/health_check` 的匿名拦截（302/401）是真实部署契约，SDK 原「免鉴权探针」假设不成立。
+- **实施**：三端 `PlatformProbeClient` 探针统一改为鉴权 `get`（Python `capabilities.py`、Java `PlatformProbeClient.java`、Node `platform.ts`），401 时按既有链路触发一次换牌重试；`get_anonymous`/`getAnonymous`/`getUnauthenticated` 保留为通用匿名能力，不再被探针使用。
+- **测试**：Python `test_ecosystem_clients.py::test_probes_all_require_auth`、Java `PlatformProbeClientTest::allProbesRequireAuth`、Node `ecosystem.test.ts` 断言翻转为「三端点均带 Authorization」；集成脚本 `test_quotas_probes.py` 改为断言匿名拦截（302/401）。
+- **验证**：Python 1609 passed / Ruff / Mypy 全绿；Java 全仓 839 tests BUILD SUCCESS；Node 全仓 1684 passed + tsc/eslint/prettier 全绿。
+- **文档**：三仓 CHANGELOG、docs（protocol/agent-and-session/digital-worker/deployment/api-reference）、AGENTS.md 与计划记录表同步更正。

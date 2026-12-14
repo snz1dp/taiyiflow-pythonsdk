@@ -1156,16 +1156,21 @@ class QuotaCreditClient:
 
 
 class PlatformProbeClient:
-    """Liveness/readiness probes (unauthenticated) and server version (authenticated)."""
+    """Liveness/readiness probes and server version.
+
+    All endpoints require authentication: the gateway intercepts anonymous
+    access to ``/health`` and ``/api/health_check`` with a 302/401 redirect
+    (confirmed by integration testing 2026-12-14).
+    """
 
     def __init__(self, rest: RestClient) -> None:
         self._rest = rest
 
     async def health(self) -> JsonObject:
-        return _object(await self._rest.get_anonymous("/health"), "Health probe")
+        return _object(await self._rest.get("/health"), "Health probe")
 
     async def health_check(self) -> JsonObject:
-        return _object(await self._rest.get_anonymous("/api/health_check"), "Health check")
+        return _object(await self._rest.get("/api/health_check"), "Health check")
 
     async def version(self) -> JsonObject:
         return _object(await self._rest.get("/api/v1/version"), "Server version")

@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 变更（健康探针改为鉴权调用，2026-12-14）
+
+`PlatformProbeClient.health()`/`health_check()` 此前以匿名请求访问 `/health` 与 `/api/health_check`（**行为变更**）。真实平台联调（2026-12-14，见 `scripts/integration/FINDINGS-localhost-2026-12-13.md` V.2）证实网关对这两个路径的匿名访问返回 302/401，匿名探针在实际部署中不可用。现三个探针端点统一走鉴权 `get`：携带 `Authorization: Bearer` 与凭证头，401 时按既有链路触发一次换牌重试。`RestClient.get_anonymous` 保留为通用匿名能力，不再被探针使用。Java 与 Node SDK 同日做相同修改。
+
 ### 修复（恢复请求补带 request_type，2026-12-14）
 
 `AgentSession._recovery_request`（attach/resume 首帧）此前不携带 `request_type`，导致后端按 `client_type` 缺省回退（desktop → agent → hermes），与检查点冻结时的 `runtime_strategy` 不一致，ask/plan 运行的 resume 会被拒绝。现与 Java `AgentSessionImpl.recoveryRequest` 对齐，恢复请求固定回填 `run_context.request_type`；`tests/unit/test_recovery.py` 新增回归用例。

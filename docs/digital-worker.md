@@ -619,7 +619,7 @@ Worker 的内置工具、媒体、SKILL 和浏览器默认全部关闭，按需�
 - `tools.browser.mode` 取 `HEADLESS` 或 `REMOTE_CDP` 启用浏览器；远程浏览器通过 `remote-endpoint-secret` 和可选的 `remote-authorization-secret` 指定环境变量名；网络策略使用 `allowed-hosts` 与 `allowed-cidrs`，见[浏览器工具](browser.md)。
 - `tools.request-user-action.enabled: true` 注册 `request_user_action`，任何角色均可启用；执行时以平台 `feature_flags.support_suspend` 为准，平台不支持时返回降级提示，见[插件](plugins.md#request-user-action)。
 
-Worker 复用底层 REST 客户端暴露三个生态入口：`client_directory`（在线桌面与协同主体目录）、`quota_credits`（配额与积分预检）、`probes`（免鉴权健康探针与鉴权版本），语义见 [智能体与会话](agent-and-session.md#rest-能力面)。
+Worker 复用底层 REST 客户端暴露三个生态入口：`client_directory`（在线桌面与协同主体目录）、`quota_credits`（配额与积分预检）、`probes`（健康探针与版本，均需登录态），语义见 [智能体与会话](agent-and-session.md#rest-能力面)。
 
 ## 限制与安全注意
 

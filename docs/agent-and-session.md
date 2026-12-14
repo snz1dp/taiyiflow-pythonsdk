@@ -458,7 +458,7 @@ asyncio.run(main())
 | `intentions` | run/message 意图记录（`for_run`/`for_message`）；404 返回 `None`，403 等抛出 |
 | `client_directory` | 远程派发目录：`online_desktops()`、`principals()`；派发前需自行过滤 `can_receive_task=false` 的连接 |
 | `quota_credits` | 配额/积分预检：`current_usage()`、`check_quota(required_credits>=1)`、`balance(owner_appid=None)`、`check_credits(model_key, ...)`；不足时返回 HTTP 200 且 `passed=false`/`pass=false` |
-| `probes` | `health()`、`health_check()` 免鉴权；`version()` 保持鉴权 |
+| `probes` | `health()`、`health_check()`、`version()` 均需登录态（网关拦截匿名访问） |
 | `agent_apps` / `agent_plugins` | 只读应用/插件目录（`list`/`get`） |
 | `rest` | 底层异步 REST 客户端（`get`/`post`/`patch`/`delete` 等） |
 

@@ -53,7 +53,7 @@ persistentToken 换牌：先 `GET /xeai/sso/salt` 取盐，再以表单 `POST /x
 |------|-----------|----------|
 | 服务配置 | `GET /api/v1/config`（含 `stream_protocol`、`default_flow_id`、license 摘要） | `agent.get_service_config()` |
 | 服务版本 | `GET /api/v1/version`（`version`、`main_version`、`package`、授权 `support`/`end`） | `agent.probes.version()` |
-| 健康探针 | `GET /health`、`GET /api/health_check`（均免鉴权） | `agent.probes` |
+| 健康探针 | `GET /health`、`GET /api/health_check`（需登录态，匿名访问被网关拦截为 302/401） | `agent.probes` |
 | 会话标识 | `GET /api/v1/session_id` | `agent.session_api.create_session_id()` |
 | Flow 元数据 | `GET /api/v1/run/{flow_id}/metadata` | `agent.flow_metadata_api` |
 | 流式对话 | `POST /api/v1/run/{flow_id}/stream`（SSE） | `stream_protocol="sse"` 或 AUTO 回退 |

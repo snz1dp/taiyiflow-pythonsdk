@@ -145,7 +145,7 @@ async def test_credit_check_body_defaults_and_overrides() -> None:
 
 
 @respx.mock
-async def test_probes_unauthenticated_version_authenticated() -> None:
+async def test_probes_all_require_auth() -> None:
     captured: dict[str, httpx.Request] = {}
 
     def handler(name: str) -> Any:
@@ -162,8 +162,9 @@ async def test_probes_unauthenticated_version_authenticated() -> None:
     await client.health()
     await client.health_check()
     await client.version()
-    assert "authorization" not in captured["health"].headers
-    assert "authorization" not in captured["health_check"].headers
+    # All endpoints now require auth (gateway intercepts anonymous access)
+    assert captured["health"].headers["authorization"] == "Bearer secret"
+    assert captured["health_check"].headers["authorization"] == "Bearer secret"
     assert captured["version"].headers["authorization"] == "Bearer secret"
 
 
