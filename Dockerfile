@@ -14,6 +14,11 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/extensions \
     TAIYIFLOW_WORKER_CONFIG=/config/worker.yml
+# 心跳检测依赖 curl（BUILD.yaml 的 healthcheck 在容器内发起 HTTP 探测 /health）。
+# python:3.12-slim 基于 debian slim，默认不含 curl；--no-install-recommends + 清理列表控制镜像体积。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/*
 RUN groupadd --gid 10001 taiyiflow \
     && useradd --uid 10001 --gid taiyiflow --no-create-home \
        --home-dir /var/lib/taiyiflow/worker --shell /usr/sbin/nologin taiyiflow \
