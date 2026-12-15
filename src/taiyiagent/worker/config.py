@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import os
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -401,7 +402,11 @@ class WorkerConfig:
             raise ConfigurationError("Unsupported collaboration-client-type")
 
     @classmethod
-    def load(cls, path: str | Path) -> WorkerConfig:
+    def load(
+        cls,
+        path: str | Path,
+        environment: Callable[[str], str | None] | None = None,
+    ) -> WorkerConfig:
         try:
             import yaml
         except ImportError as exc:
@@ -415,7 +420,10 @@ class WorkerConfig:
             raise ConfigurationError("Unable to load worker YAML configuration") from exc
         if not isinstance(raw, dict):
             raise ConfigurationError("Worker configuration must be a mapping")
-        values = _kebab_mapping(raw)
+        resolver = environment if environment is not None else os.environ.get
+        resolved = _resolve_environment_variables(raw, resolver)
+        assert isinstance(resolved, dict)
+        values = _kebab_mapping(resolved)
         auth_values = _section(values, "auth")
         identity_values = _section(values, "identity")
         try:
@@ -807,3 +815,98 @@ def _optional_boolean(value: object) -> bool | None:
     if not isinstance(value, bool):
         raise ConfigurationError("Expected a boolean")
     return value
+
+
+def _resolve_environment_variables(
+    node: object,
+    resolver: Callable[[str], str | None],
+) -> object:
+    """Recursively replace ``${ENV_VAR}`` / ``${ENV_VAR:default}`` placeholders in every
+    string scalar. A placeholder whose variable is unset and carries no default fails fast,
+    reporting only the variable name — never its value. ``$${...}`` escapes to a literal
+    ``${...}`` without lookup."""
+    if isinstance(node, dict):
+        return {key: _resolve_environment_variables(value, resolver) for key, value in node.items()}
+    if isinstance(node, list):
+        return [_resolve_environment_variables(item, resolver) for item in node]
+    if isinstance(node, str):
+        return _resolve_placeholder(node, resolver)
+    return node
+
+
+def _resolve_placeholder(
+    raw: str,
+    resolver: Callable[[str], str | None],
+) -> str:
+    if "$" not in raw or "{" not in raw:
+        return raw
+    result: list[str] = []
+    unresolved: list[str] = []
+    index = 0
+    while index < len(raw):
+        character = raw[index]
+        if character != "$":
+            result.append(character)
+            index += 1
+            continue
+        # "$${" escapes to a literal "${" without any environment lookup.
+        if index + 2 < len(raw) and raw[index + 1] == "$" and raw[index + 2] == "{":
+            result.append("${")
+            index += 3
+            continue
+        # "${NAME}" or "${NAME:default}" placeholder.
+        if index + 1 < len(raw) and raw[index + 1] == "{":
+            closing = _find_closing_brace(raw, index + 2)
+            if closing < 0:
+                # Unclosed placeholder: keep verbatim, no lookup.
+                result.append(character)
+                index += 1
+                continue
+            expression = raw[index + 2 : closing]
+            resolved = _resolve_expression(expression, resolver, unresolved)
+            result.append(resolved)
+            index = closing + 1
+            continue
+        # A lone "$" not followed by "{": keep verbatim.
+        result.append(character)
+        index += 1
+    if unresolved:
+        raise ConfigurationError(
+            "Missing required environment variable(s) for worker configuration: "
+            + ", ".join(unresolved)
+            + "; set them or provide a ${VAR:default} fallback"
+        )
+    return "".join(result)
+
+
+def _resolve_expression(
+    expression: str,
+    resolver: Callable[[str], str | None],
+    unresolved: list[str],
+) -> str:
+    colon = expression.find(":")
+    name = expression if colon < 0 else expression[:colon]
+    inline_default = None if colon < 0 else expression[colon + 1 :]
+    value = resolver(name)
+    if value is not None:
+        # The resolved value is itself scanned so a default may nest further placeholders.
+        return _resolve_placeholder(value, resolver)
+    if inline_default is not None:
+        return _resolve_placeholder(inline_default, resolver)
+    if name not in unresolved:
+        unresolved.append(name)
+    return ""
+
+
+def _find_closing_brace(raw: str, start: int) -> int:
+    """Returns the index of the brace closing the placeholder that opens at *start*, or -1."""
+    depth = 1
+    for index in range(start, len(raw)):
+        character = raw[index]
+        if character == "{":
+            depth += 1
+        elif character == "}":
+            depth -= 1
+            if depth == 0:
+                return index
+    return -1
