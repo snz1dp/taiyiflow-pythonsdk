@@ -1,7 +1,8 @@
-"""联调 #10：配额/积分预检、Dashserv 网关 401 矩阵与健康探针（计划 7.2，Phase 11 AL）。
+"""联调 #10：配额/积分预检、服务通道 401 矩阵与健康探针（计划 7.2，Phase 11 AL）。
 
-前置条件：基础三变量。Dashserv 部分另需 TAIYIFLOW_IT_DASHSERV_BASE_URL 与
-TAIYIFLOW_IT_DASHSERV_API_KEY（经网关接入的有效凭证），未设置时跳过。
+前置条件：基础三变量。服务通道部分另需 TAIYIFLOW_EXTERNAL_JWT（经 Dashserv 接口
+申请的网关 JWT 或服务账号 Bearer），未设置时跳过。服务通道地址从 TAIYIFLOW_BASE_URL
+推导（尾段 /taiyi/composer → /taiyi/backend），可选 TAIYIFLOW_SERVICE_BASE_URL 覆盖。
 预期：/health 与 /api/health_check 需要登录态（匿名访问被网关拦截为 302/401）；
 无效凭证在受保护端点得到 401；配额与积分接口返回结构化对象；服务配置中的并发与子任务上限可读。
 会话并发守卫需把上限调到 1 后人工观察，不在本脚本范围。
@@ -12,9 +13,8 @@ from __future__ import annotations
 import pytest
 
 from taiyiagent import ApiError, TaiyiAgent
-from taiyiagent.transport import PlatformProbeClient, RestClient
-from tests.integration.conftest import IntegrationSettings
-from tests.integration.support import optional
+from taiyiagent.transport import PlatformProbeClient, RestClient, resolve_service_base_url
+from tests.integration.support import IntegrationSettings, optional
 
 pytestmark = pytest.mark.integration
 
@@ -62,26 +62,30 @@ async def test_service_config_limits_are_readable(agent: TaiyiAgent) -> None:
     assert parallelism is None or parallelism >= 0
 
 
-async def test_dashserv_gateway_accepts_valid_key_and_rejects_invalid_key(
+async def test_service_channel_accepts_valid_jwt_and_rejects_invalid_key(
     settings: IntegrationSettings,
 ) -> None:
-    base_url = optional("TAIYIFLOW_IT_DASHSERV_BASE_URL") or pytest.skip(
-        "需要 TAIYIFLOW_IT_DASHSERV_BASE_URL 与 TAIYIFLOW_IT_DASHSERV_API_KEY"
+    """服务通道（/taiyi/backend）需要网关 JWT 或服务账号 Bearer；SSO 令牌无法通过。"""
+    jwt_token = optional("TAIYIFLOW_EXTERNAL_JWT") or pytest.skip(
+        "需要 TAIYIFLOW_EXTERNAL_JWT（经 Dashserv 接口申请的网关 JWT 或服务账号 Bearer）"
     )
-    api_key = optional("TAIYIFLOW_IT_DASHSERV_API_KEY") or pytest.skip(
-        "需要 TAIYIFLOW_IT_DASHSERV_API_KEY"
+    # 服务通道地址从 base_url 推导；可选 TAIYIFLOW_SERVICE_BASE_URL 覆盖
+    service_base_url = resolve_service_base_url(
+        settings.base_url, optional("TAIYIFLOW_SERVICE_BASE_URL")
     )
 
-    valid = RestClient(base_url, api_key=api_key)
+    valid = RestClient(service_base_url, api_key=jwt_token)
     try:
-        assert await PlatformProbeClient(valid).version(), "有效凭证经网关应可访问 /api/v1/version"
+        assert await PlatformProbeClient(valid).version(), (
+            "有效 JWT 经服务通道应可访问 /api/v1/version"
+        )
     finally:
         await valid.aclose()
 
-    invalid = RestClient(base_url, api_key="invalid-it-key")
+    invalid = RestClient(service_base_url, api_key="invalid-it-key")
     try:
         with pytest.raises(ApiError) as caught:
             await PlatformProbeClient(invalid).version()
-        assert caught.value.status_code == 401, "网关对无效调用身份应返回 401"
+        assert caught.value.status_code == 401, "服务通道对无效凭证应返回 401"
     finally:
         await invalid.aclose()

@@ -1,0 +1,65 @@
+name: taiyiflow-pythonsdk-worker
+
+description: TaiyiFlow Python SDK 数字员工（DigitalWorker）运行时容器
+
+docker:
+  # 镜像名称（对齐 Java SDK 的 snz1.cn/taiyiflow/javasdk-worker 命名规则）
+  image: snz1.cn/taiyiflow/pythonsdk-worker
+  # 镜像编译文件
+  file: Dockerfile
+  # 目标平台
+  platform:
+    - linux/amd64
+    - linux/arm64
+
+service:
+  # 环境变量（仅非敏感部署变量；凭证类 secret 由编排系统 Secret 注入，绝不写入此处）
+  # 取值与默认值口径对齐 deploy/worker.yml 的 ${ENV:默认值} 声明，部署侧可按环境覆盖。
+  envs:
+    - TZ=Asia/Shanghai
+    - TAIYIFLOW_WORKER_CONFIG=/config/worker.yml
+    # 平台访问地址（REST + 协同 WebSocket）；缺省为集群内服务名，跨环境部署时覆盖
+    - TAIYIFLOW_BASE_URL=http://taiyiflow-platform:8080
+    # 认证形态：API_KEY | JWT | PERSISTENT_TOKEN（凭证值本身经 Secret 注入，此处只声明形态）
+    - TAIYIFLOW_AUTH_TYPE=API_KEY
+    # 数字人身份（workerId / 展示名 / 角色）；由第三方身份实现登记治理，部署侧按需覆盖
+    - TAIYIFLOW_WORKER_ID=python-worker-1
+    - TAIYIFLOW_DISPLAY_NAME=Python Digital Worker
+    - TAIYIFLOW_ROLE=COLLABORATION_WORKER
+    # 工作区与运行状态目录（对应持久卷挂载点）
+    - TAIYIFLOW_WORKSPACE=/var/lib/taiyiflow/worker
+    - TAIYIFLOW_STATE_DIR=/var/lib/taiyiflow/state
+    # 恢复策略：AUTO | MANUAL
+    - TAIYIFLOW_RECOVERY_POLICY=AUTO
+    # 权限总策略：CONFIRM | AUTO 等
+    - TAIYIFLOW_PERMISSION_POLICY=CONFIRM
+    # 审批通道
+    - TAIYIFLOW_APPROVAL_CHANNEL=PLATFORM
+    # 并发任务数
+    - TAIYIFLOW_EXECUTION_CONCURRENCY=3
+    # 内置工具 / 媒体理解 / 技能开关（默认关闭，按需启用）
+    - TAIYIFLOW_BUILTIN_TOOLS=false
+    - TAIYIFLOW_MEDIA=false
+    - TAIYIFLOW_SKILLS_ENABLED=false
+    # 浏览器模式：DISABLED | HEADLESS | REMOTE_CDP（默认禁用）
+    - TAIYIFLOW_BROWSER_MODE=DISABLED
+    # 本地 liveness 探针端口（0 禁用；容器内默认 8081，对齐 worker.yml health_check.port）
+    # host 必须 0.0.0.0，否则绑定 127.0.0.1 仅容器内回环可达，平台从容器外探测会失败。
+    - TAIYIFLOW_HEALTH_CHECK_PORT=8081
+    - TAIYIFLOW_HEALTH_CHECK_HOST=0.0.0.0
+  # 心跳检测（平台对容器发起 HTTP 探测，指向 SDK 本地 liveness 端点 /health）
+  # Python SDK 的 /health 在 Worker 启动时即绑定（无需等待 connection.ready），
+  # 始终返回 200；status 字段区分 ok（已连接）/ degraded（未连接）/ stopping（关闭中）。
+  # 协同 WS 心跳：每 30 秒发送 connection.ping，90 秒无入站帧判定连接丢失并自动重连。
+  # last_heartbeat_at 字段反映最近一次收到入站帧的 UTC 时间，可用于平台侧判定 Worker 存活。
+  healthcheck:
+    url: /health
+    interval: 10s
+    timeout: 10s
+    period: 30s
+    retries: 30
+  # 数据卷（持久卷：workspace / state / 加密凭证存储）
+  volumes:
+    - taiyiflow-worker-state:/var/lib/taiyiflow/worker
+    - taiyiflow-worker-runtime-state:/var/lib/taiyiflow/state
+    - taiyiflow-worker-credentials:/var/lib/taiyiflow-credentials

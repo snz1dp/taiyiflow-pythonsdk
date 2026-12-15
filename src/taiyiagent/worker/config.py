@@ -801,20 +801,36 @@ def _optional_text(value: object) -> str | None:
     return value.strip() or None
 
 
+def _coerce_bool(value: object) -> bool:
+    """Coerce a YAML/env-injected scalar to bool.
+
+    YAML native booleans (``true``/``false``) arrive as ``bool``. Environment-variable
+    placeholders (``${VAR:default}``) always expand to ``str``, so we accept the common
+    textual forms (``true``/``false``/``yes``/``no``/``1``/``0``, case-insensitive) the
+    same way ``_integer`` accepts string scalars. This mirrors Java SDK behaviour where
+    Jackson coerces injected strings to primitive booleans.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("true", "yes", "1", "on"):
+            return True
+        if lowered in ("false", "no", "0", "off"):
+            return False
+    raise ConfigurationError("Expected a boolean")
+
+
 def _boolean_value(value: object, default: bool) -> bool:
     if value is None:
         return default
-    if not isinstance(value, bool):
-        raise ConfigurationError("Expected a boolean")
-    return value
+    return _coerce_bool(value)
 
 
 def _optional_boolean(value: object) -> bool | None:
     if value is None:
         return None
-    if not isinstance(value, bool):
-        raise ConfigurationError("Expected a boolean")
-    return value
+    return _coerce_bool(value)
 
 
 def _resolve_environment_variables(

@@ -1,10 +1,27 @@
-base-url: http://taiyiflow-platform:8080
+# ============================================================================
+# DigitalWorker 部署配置模板（TaiyiFlow Python SDK）
+#
+# 环境变量占位符约定：${ENV_VAR} 或 ${ENV_VAR:默认值}。
+#   - 默认值保证零环境变量时本文件可直接加载（见 test_worker_env_substitution.py）。
+#   - 占位符仅展开字符串标量；数值/布尔/枚举字段注入后由 WorkerConfig 强制转换。
+#   - 未定义且无默认值的变量会导致启动失败（仅报告变量名，不泄漏值）。
+#
+# 以下字段【刻意不 ENV 化】，原因见各字段注释：
+#   - *-secret：凭证 secret 间接引用，占位符会把凭证值写进配置。
+#   - 安全白名单（shell 命令/主机/CIDR/权限规则）：保持配置面显式声明，防环境注入绕过。
+#   - extensions.*：代码装配导入路径，编译期绑定，非部署变量。
+#   - 列表结构（abilities/default-names/hooks）：按实际实现显式声明。
+# ============================================================================
+
+# 平台访问地址（REST + 协同 WebSocket）。支持环境变量注入，同一份文件可跨环境复用；
+# 默认值保持集群内服务名不变。
+base-url: ${TAIYIFLOW_BASE_URL:http://taiyiflow-platform:8080}
 # Service-channel base URL for external tool-result backfill (gateway jwt: route).
 # Optional: derived from base-url when unset (trailing /taiyi/composer -> /taiyi/backend).
-# service-base-url: https://gateway.example.com/taiyi/backend
+# service-base-url: ${TAIYIFLOW_SERVICE_BASE_URL:https://gateway.example.com/taiyi/backend}
 # SSO exchange base for persistent tokens (salt + exchange + 401 refresh). Leave unset to
 # use base-url; set it when the gateway exposes /xeai/sso at a different root.
-# auth-base-url: https://gateway.example.com
+# auth-base-url: ${TAIYIFLOW_AUTH_BASE_URL:https://gateway.example.com}
 # Gateway login-page path fragments for the REST login-redirect check (default: /login).
 # A declared list replaces the default; use it when the gateway login page lives elsewhere.
 # login-path-patterns:
@@ -12,83 +29,99 @@ base-url: http://taiyiflow-platform:8080
 # Collaboration handshake client-type: text | agentbot | assistant. Unset derives it from the
 # auth form (principal credential -> assistant, api_key/jwt -> agentbot, persistent_token -> text).
 # A persistent_token worker (human account) cannot self-report assistant or agentbot.
-# collaboration-client-type: agentbot
-workspace: /var/lib/taiyiflow/worker
-state-dir: /var/lib/taiyiflow/state
-client-id: python-worker-1
+# collaboration-client-type: ${TAIYIFLOW_COLLABORATION_CLIENT_TYPE:agentbot}
+workspace: ${TAIYIFLOW_WORKSPACE:/var/lib/taiyiflow/worker}
+state-dir: ${TAIYIFLOW_STATE_DIR:/var/lib/taiyiflow/state}
+client-id: ${TAIYIFLOW_CLIENT_ID:python-worker-1}
 auth:
-  type: api_key
+  # 认证形态：api_key | jwt | persistent_token。支持环境变量注入，默认 api_key。
+  type: ${TAIYIFLOW_AUTH_TYPE:api_key}
   # Name of the environment variable that holds the key, never the key itself.
+  # 【不 ENV 化】此处必须是字面环境变量名，不能用 ${...} 占位符（会泄漏凭证值）。
   token-secret: TAIYIFLOW_API_KEY
   # Name of the environment variable holding a tyac- principal credential (overlay, optional).
   # It only ever travels in the X-Taiyi-Principal-Credential header and cannot call
   # /agents/client/principals/* (todo dispatch, notices, notification policy).
+  # 【不 ENV 化】同上，仅支持 secret 间接引用——内联凭证值会被拒绝。
   # principal-credential-secret: TAIYIFLOW_PRINCIPAL_CREDENTIAL
 identity:
-  worker-id: python-worker-1
-  display-name: Python Digital Worker
+  worker-id: ${TAIYIFLOW_WORKER_ID:python-worker-1}
+  # 展示名称。支持环境变量注入。
+  display-name: ${TAIYIFLOW_DISPLAY_NAME:Python Digital Worker}
   # Collaboration handshake device-name. Unset: the hostname truncated to 64 characters.
-  # device-name: python-worker-1
-  role: collaboration_worker
+  # device-name: ${TAIYIFLOW_DEVICE_NAME:python-worker-1}
+  # 角色：collaboration_worker 等。支持环境变量注入。
+  role: ${TAIYIFLOW_ROLE:collaboration_worker}
   # Declare only abilities implemented by the configured task handler or extensions.
+  # 【不 ENV 化】列表结构，按实际实现显式声明。
   abilities: []
   # Session-ownership principal for chat requests. Unset: a principal-credential or api_key/jwt
   # worker uses the principal_id announced by connection.ready; persistent_token injects none.
-  # principal-id: assistant-principal-1
-recovery-policy: auto
-permission-policy: confirm
+  # principal-id: ${TAIYIFLOW_PRINCIPAL_ID:}
+recovery-policy: ${TAIYIFLOW_RECOVERY_POLICY:auto}
+permission-policy: ${TAIYIFLOW_PERMISSION_POLICY:confirm}
 approval:
-  channel: platform
+  # 审批通道：platform 等。支持环境变量注入。
+  channel: ${TAIYIFLOW_APPROVAL_CHANNEL:platform}
 execution:
-  concurrency: 3
-  connect-timeout: PT15S
+  # 并发任务数。支持环境变量注入。
+  concurrency: ${TAIYIFLOW_EXECUTION_CONCURRENCY:3}
+  connect-timeout: ${TAIYIFLOW_CONNECT_TIMEOUT:PT15S}
   # Keep the container stop grace period and systemd TimeoutStopSec above this value.
-  drain-timeout: PT30S
-  request-timeout: PT30S
-  stream-idle-timeout: PT20M
+  drain-timeout: ${TAIYIFLOW_DRAIN_TIMEOUT:PT30S}
+  request-timeout: ${TAIYIFLOW_REQUEST_TIMEOUT:PT30S}
+  stream-idle-timeout: ${TAIYIFLOW_STREAM_IDLE_TIMEOUT:PT20M}
 outbox:
-  max-entries: 1000
-  max-entry-bytes: 1048576
-  max-total-bytes: 16777216
-  max-retries: 32
+  # Outbox 容量与重试上限。均支持环境变量注入。
+  max-entries: ${TAIYIFLOW_OUTBOX_MAX_ENTRIES:1000}
+  max-entry-bytes: ${TAIYIFLOW_OUTBOX_MAX_ENTRY_BYTES:1048576}
+  max-total-bytes: ${TAIYIFLOW_OUTBOX_MAX_TOTAL_BYTES:16777216}
+  max-retries: ${TAIYIFLOW_OUTBOX_MAX_RETRIES:32}
 request:
-  input-type: chat
-  output-type: chat
-  auto-loop-enabled: false
-  image-generation: auto
+  input-type: ${TAIYIFLOW_INPUT_TYPE:chat}
+  output-type: ${TAIYIFLOW_OUTPUT_TYPE:chat}
+  auto-loop-enabled: ${TAIYIFLOW_AUTO_LOOP_ENABLED:false}
+  image-generation: ${TAIYIFLOW_IMAGE_GENERATION:auto}
   # 派单 payload 缺 flow_id 时的兜底 flow，也是 todo 的跨 flow 绑定 flow
   # 留空则缺 flow_id 的派单直接失败；SERVER_DEFAULT 表示取平台 /config 的 default_flow_id
-  # default-flow-id: my-default-flow
+  # default-flow-id: ${TAIYIFLOW_DEFAULT_FLOW_ID:}
 tools:
-  builtin-tools: false
+  # 内置工具开关。支持环境变量注入。
+  builtin-tools: ${TAIYIFLOW_BUILTIN_TOOLS:false}
+  # 【不 ENV 化】安全白名单（命令前缀），保持配置面显式声明，防环境注入绕过。
   allowed-shell-commands: []
-  media: false
+  # 媒体理解开关。支持环境变量注入。
+  media: ${TAIYIFLOW_MEDIA:false}
   skills:
-    enabled: false
-    platform-enabled: false
+    enabled: ${TAIYIFLOW_SKILLS_ENABLED:false}
+    platform-enabled: ${TAIYIFLOW_SKILLS_PLATFORM_ENABLED:false}
+    # 【不 ENV 化】列表结构，按技能名显式声明。
     default-names: []
-    sync-mode: DISABLED
+    sync-mode: ${TAIYIFLOW_SKILLS_SYNC_MODE:DISABLED}
   browser:
-    mode: DISABLED
+    # 浏览器模式：disabled | headless | remote_cdp。支持环境变量注入。
+    mode: ${TAIYIFLOW_BROWSER_MODE:disabled}
     # Read-only login-page probe after navigate/tabs_create/click; a hit appends a hint that
     # points the model at request_user_action.
-    login-gate-detection: true
+    login-gate-detection: ${TAIYIFLOW_BROWSER_LOGIN_GATE_DETECTION:true}
     # Declared login path fragments; declaring any disables the /login, /signin, /logout fallback.
+    # 【不 ENV 化】列表结构，按参数显式声明。
     login-path-patterns: []
     # SSO login URL. Unset: read once from /config xeai_sso_login_url. A leading / resolves against base-url.
-    # sso-login-url: https://sso.example.com/login
+    # sso-login-url: ${TAIYIFLOW_BROWSER_SSO_LOGIN_URL:https://sso.example.com/login}
   # Opt in to request_user_action (suspends the run until the user confirms). Execution is still
   # gated on the platform's feature_flags.support_suspend; unsupported platforms degrade.
   request-user-action:
-    enabled: false
+    enabled: ${TAIYIFLOW_REQUEST_USER_ACTION_ENABLED:false}
 health_check:
   # Port 0 disables the endpoint. Inside a container the default 127.0.0.1 is not
   # reachable through a published port, so bind all interfaces and restrict exposure
   # in the orchestration layer instead.
-  port: 8081
-  host: 0.0.0.0
+  port: ${TAIYIFLOW_HEALTH_CHECK_PORT:8081}
+  host: ${TAIYIFLOW_HEALTH_CHECK_HOST:0.0.0.0}
 extensions:
   # Python import paths mounted read-only at /extensions (module:attribute or module.attribute).
+  # 【不 ENV 化】代码装配导入路径，编译期绑定，非部署变量。
   identity-validator: worker_extensions:identity_validator
   # task-handler: worker_extensions.tasks:EchoHandler
   # approval-handler: worker_extensions.approvals:PlatformApprovalHandler
@@ -99,6 +132,6 @@ extensions:
 # auth:
 #   type: persistent_token
 #   token-secret: TAIYIFLOW_PERSISTENT_TOKEN
-#   device-id: python-worker-device-1
-#   credential-file: /var/lib/taiyiflow-credentials/credentials.json
-#   key-file: /var/lib/taiyiflow-credentials/encryption.key
+#   device-id: ${TAIYIFLOW_DEVICE_ID:python-worker-device-1}
+#   credential-file: ${TAIYIFLOW_CREDENTIAL_FILE:/var/lib/taiyiflow-credentials/credentials.json}
+#   key-file: ${TAIYIFLOW_KEY_FILE:/var/lib/taiyiflow-credentials/encryption.key}

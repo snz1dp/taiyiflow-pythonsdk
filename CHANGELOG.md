@@ -6,6 +6,16 @@
 
 ## [Unreleased]
 
+### 变更（Worker 部署配置环境变量化，2026-12-15）
+
+`deploy/worker.yml` 全面占位符化（`${ENV:默认值}`），同一份配置文件可跨环境复用：
+
+- **占位符约定**：`${ENV_VAR}` 或 `${ENV_VAR:默认值}`，默认值保证零环境变量时本文件可直接加载。未定义且无默认值的变量会导致启动失败（仅报告变量名，不泄漏值）。`$${...}` 转义为字面 `${...}`。
+- **刻意不 ENV 化的字段**：`*-secret`（凭证 secret 间接引用，占位符会把凭证值写进配置）、安全白名单（shell 命令/主机/CIDR/权限规则，保持配置面显式声明防环境注入绕过）、`extensions.*`（代码装配导入路径，编译期绑定）、列表结构（abilities/default-names/hooks，按实际实现显式声明）。
+- **配套修复**：`_boolean_value`/`_optional_boolean` 此前只接受 YAML 原生布尔值，环境变量注入的字符串 `"true"`/`"false"` 会抛 `ConfigurationError`。新增 `_coerce_bool` 接受 `true`/`false`/`yes`/`no`/`1`/`0`/`on`/`off`（大小写不敏感），对齐 Java SDK Jackson 字符串到布尔的强制转换行为。
+- **新增文件**：`BUILD.yaml`（容器构建描述，声明镜像名、平台、环境变量与数据卷）、`Dockerfile`（多阶段构建，非 root 用户运行）。
+- **联调测试调整**：`test_quotas_probes.py` 从 Dashserv 专用变量（`TAIYIFLOW_IT_DASHSERV_*`）改为通用服务通道 JWT 变量（`TAIYIFLOW_EXTERNAL_JWT`），服务通道地址从 `base_url` 推导。
+
 ### 变更（健康探针改为鉴权调用，2026-12-14）
 
 `PlatformProbeClient.health()`/`health_check()` 此前以匿名请求访问 `/health` 与 `/api/health_check`（**行为变更**）。真实平台联调（2026-12-14，见 `scripts/integration/FINDINGS-localhost-2026-12-13.md` V.2）证实网关对这两个路径的匿名访问返回 302/401，匿名探针在实际部署中不可用。现三个探针端点统一走鉴权 `get`：携带 `Authorization: Bearer` 与凭证头，401 时按既有链路触发一次换牌重试。`RestClient.get_anonymous` 保留为通用匿名能力，不再被探针使用。Java 与 Node SDK 同日做相同修改。
