@@ -428,7 +428,6 @@ async def test_flush_unknown_failure_branch() -> None:
         ("timeout", TaskExecutionState.TIMEOUT),
         ("cancelled", TaskExecutionState.CANCELLED),
         ("running", TaskExecutionState.REPORT_UNKNOWN),
-        ("pending", TaskExecutionState.REPORT_UNKNOWN),
     ],
 )
 async def test_reconcile_creates_execution_from_snapshot(
@@ -437,6 +436,24 @@ async def test_reconcile_creates_execution_from_snapshot(
     executor = TaskExecutor(ImmediateHandler(), RecordingReporter())
     executor.reconcile({"task_id": "task-1", "status": status, "version": 2})
     assert executor.state_of(dispatch()) is expected
+
+
+async def test_reconcile_pending_snapshot_does_not_block_backfill_dispatch() -> None:
+    """pending 快照不得占用注册表，否则排队补投的 dispatch 会被 prepare 拒绝。
+
+    tasks.recent 会先回放同一任务的 pending 快照，紧接着下发 task.dispatch；
+    若 pending 快照在注册表里占了一个非终态记录，dispatch 会被判为重复而丢弃，
+    平台侧任务永远停在 pending（真实平台 2026-12-15 复现）。
+    """
+    handler = ImmediateHandler({"ok": True})
+    executor = TaskExecutor(handler, RecordingReporter())
+
+    executor.reconcile({"task_id": "task-1", "status": "pending", "version": 3})
+    assert executor.state_of(dispatch()) is None
+
+    reservation = executor.prepare(dispatch(version=3))
+    assert reservation.accepted is True
+    assert await executor.execute(reservation) is TaskExecutionState.SUCCESS
 
 
 async def test_reconcile_ignores_unknown_and_stale_snapshots() -> None:

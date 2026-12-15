@@ -6,6 +6,15 @@
 
 ## [Unreleased]
 
+### 修复（排队补投任务被自身 pending 快照挡住，2026-12-15）
+
+离线期间排队（`delivery_policy=queue_until_online`）的协同任务在 Worker 重新上线后始终不执行，平台侧长期停在 `pending`。
+
+- **根因**：重连时 `tasks.recent` 会先回放该任务的 `pending` 快照，紧接着才下发 `task.dispatch`。`TaskExecutor.reconcile()` 把 `pending` 也映射为 `REPORT_UNKNOWN` 并写入执行注册表，而 `pending` 属非终态；随后真正的 dispatch 被 `prepare()` 判为「已有非终态记录」直接拒绝，任务永不执行。
+- **修复**：`reconcile()` 不再为 `status == "pending"` 的快照占位。`pending` 语义是平台尚未把任务交给本终端，本就不该登记为本地执行记录；`dispatched`/`acknowledged`/`running` 的占位语义保持不变（防止重复执行平台已在跑的任务）。
+- **验证**：真实平台闭环复现并修复（派单 → 重连 → `running`/`execute`/`success`，平台终态 `success`）；`tests/unit/test_worker_tasks_coverage.py` 新增回归用例，原参数化用例移除 `pending` 行。
+- **Java 同源**：`taiyiflow-javasdk` 的 `TaskExecutor.reconcile` 存在同一映射（`pending -> REPORT_UNKNOWN`），且**没有兜底**——`DigitalWorker.dispatch()` 在 `reservation.accepted()` 为 false 时直接返回，Java 侧同样受影响。已于 2026-12-15 在 Java 仓按同一方案修复（`reconcile` 对 `pending` 直接返回），补 `TaskExecutorTest.pendingSnapshotDoesNotBlockBackfillDispatch`，worker 模块 282 tests、全仓 839 tests BUILD SUCCESS，两侧语义一致。
+
 ### 变更（Worker 部署配置环境变量化，2026-12-15）
 
 `deploy/worker.yml` 全面占位符化（`${ENV:默认值}`），同一份配置文件可跨环境复用：

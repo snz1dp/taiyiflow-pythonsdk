@@ -207,6 +207,19 @@
 
 ## 9. 实施记录
 
+### Phase 29（2026-12-15，离线修复 + 真实平台闭环）
+
+**排队补投任务不执行（D-QUEUE-BACKFILL）**
+
+- **现象**：离线期间以 `delivery_policy=queue_until_online` 排队的协同任务，Worker 重新上线后永不执行，平台侧长期停在 `pending`（`status=dispatched` 之外不再推进）。
+- **取证**：旁路监听协同 WS 原始帧，确认 SDK 完整收到 `connection.ready`、`tasks.recent`（version=3，含 `command`）、`task.dispatch`（version=4，含 `command`），但自定义 handler 事件为空 → 丢弃发生在 SDK 内部而非网络层。进一步追踪 `_accept_dispatch`/`prepare`，得到 `prepare(...) accepted=False existing=v3,terminal=False`：注册表已被 v3 占用，而 v3 从未执行。
+- **根因**：`TaskExecutor.reconcile()` 把 `tasks.recent` 回放的 `pending` 快照映射为 `REPORT_UNKNOWN` 并写入执行注册表。`pending` 属非终态，随后真正的 `task.dispatch` 在 `prepare()` 中被判为「已有非终态记录」直接拒绝。
+- **修复**：`reconcile()` 对 `status == "pending"` 直接返回，不占位。`pending` 的语义是平台尚未把任务交给本终端，本就不该登记为本地执行记录；`dispatched`/`acknowledged`/`running` 的占位语义保持不变，仍用于防止重复执行平台已在跑的任务。
+- **验证**：修复前真实平台复现（任务永停 `pending`）；修复后同一路径完整执行 `running` → `execute` → `success`，平台终态 `success`，重复的更高版本 dispatch 仍被正确去重。门禁：全量 `pytest` **1617 passed / 49 deselected**，改动文件 Ruff check/format 与 Mypy（81 源码文件）全绿。
+- **测试**：`tests/unit/test_worker_tasks_coverage.py` 新增 `test_reconcile_pending_snapshot_does_not_block_backfill_dispatch`；原参数化用例移除 `pending` 行（该映射已不存在）。
+- **Java 同源**：`taiyiflow-javasdk` 的 `TaskExecutor.reconcile` 存在同一 `pending -> REPORT_UNKNOWN` 映射。初稿曾据 `DigitalWorker` 中的 `handleTaskDispatch` 相关代码推断 Java 有兜底，**经逐行核实该推断不成立**：`DigitalWorker.dispatch()` 在 `taskExecutor.prepare(task)` 返回的 `reservation.accepted()` 为 false 时直接 `return false`，没有任何针对 `pending` 的补偿调用，Java 侧同样受影响。已于 2026-12-15 按同一方案在 Java 仓修复（`reconcile` 对 `pending` 直接返回、`dispatched`/`acknowledged`/`running` 语义不变），补 `TaskExecutorTest.pendingSnapshotDoesNotBlockBackfillDispatch`（缺陷态下 `registrySize()` 返回 1、`execute` 被拒；修复后为 0 并正常执行），worker 模块 282 tests、全仓 839 tests BUILD SUCCESS，`docs/digital-worker.md` 对账表同步，两侧语义一致。
+- **联调登记**：001 的 7.2 #31（已完成）。
+
 ### Phase 28（2026-12-11，离线完成）
 
 各阶段的 `docs/`、`deploy/worker.yml` 与 CHANGELOG 已随 Phase 24–27 同步；001 的 7.2 表登记 #17–#25，AGENTS.md 状态段已更新。本批最终门禁见 Phase 27 记录。

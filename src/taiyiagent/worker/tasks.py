@@ -583,6 +583,14 @@ class TaskExecutor:
         if not task_id and not run_record_id:
             return
         status = snapshot.get("status")
+        # A ``pending`` snapshot must NOT occupy the registry: pending means the
+        # platform has not handed this task to the terminal yet, and
+        # ``tasks.recent`` replays the same task right before ``task.dispatch``.
+        # Registering it here made prepare() reject that very dispatch as a
+        # duplicate of a non-terminal record, so queued backfill tasks were
+        # never executed while the platform kept them pending.
+        if status == "pending":
+            return
         states = {
             "success": TaskExecutionState.SUCCESS,
             "failed": TaskExecutionState.FAILED,
@@ -592,7 +600,6 @@ class TaskExecutor:
             "dispatched": TaskExecutionState.REPORT_UNKNOWN,
             "acknowledged": TaskExecutionState.REPORT_UNKNOWN,
             "running": TaskExecutionState.REPORT_UNKNOWN,
-            "pending": TaskExecutionState.REPORT_UNKNOWN,
         }
         state = states.get(status) if isinstance(status, str) else None
         if state is None:
