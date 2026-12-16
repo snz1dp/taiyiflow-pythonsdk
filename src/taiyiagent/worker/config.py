@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 from collections.abc import Callable, Mapping
@@ -31,6 +32,7 @@ class AuthType(StrEnum):
     API_KEY = "api_key"
     JWT = "jwt"
     PERSISTENT_TOKEN = "persistent_token"  # noqa: S105
+    SSO_TICKET = "sso_ticket"
 
 
 class ApprovalChannel(StrEnum):
@@ -48,6 +50,29 @@ class WorkerAuthConfig:
     # Name of the environment variable holding the optional tyac- principal
     # credential; never the credential itself.
     principal_credential_secret: str = ""
+    # Deployment-provided JSON file (worker.yml ``auth.secrets-file``) holding the
+    # plaintext ``token`` and the optional ``principal-credential``. Only the path
+    # is kept here; the values are read by ``create_auth()`` and never stored on
+    # the config. Mutually exclusive with the two ``*_secret`` names above.
+    secrets_file: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.secrets_file is None:
+            return
+        conflicts = [
+            f"auth.{name}"
+            for name, value in (
+                ("token-secret", self.token_secret),
+                ("principal-credential-secret", self.principal_credential_secret),
+            )
+            if value.strip()
+        ]
+        if conflicts:
+            raise ConfigurationError(
+                "auth.secrets-file cannot be combined with "
+                + " or ".join(conflicts)
+                + f": {self.secrets_file}"
+            )
 
 
 @dataclass(frozen=True)
@@ -436,6 +461,7 @@ class WorkerConfig:
                     credential_file=_path(auth_values.get("credential_file")),
                     key_file=_path(auth_values.get("key_file")),
                     principal_credential_secret=_text(auth_values, "principal_credential_secret"),
+                    secrets_file=_path(auth_values.get("secrets_file")),
                 ),
                 identity=WorkerIdentityConfig(
                     worker_id=_text(identity_values, "worker_id"),
@@ -493,22 +519,44 @@ class WorkerConfig:
         self,
         secrets: Mapping[str, str],
     ) -> WorkerAuth:
-        token = secrets.get(self.auth.token_secret, "") if self.auth.token_secret else ""
-        if self.auth.type is AuthType.PERSISTENT_TOKEN:
+        # Values from auth.secrets-file stay in this call frame and the WorkerAuth;
+        # they are never written back onto the config.
+        file_secrets = (
+            None if self.auth.secrets_file is None else _secrets_file_values(self.auth.secrets_file)
+        )
+        if file_secrets is not None:
+            token = file_secrets[SECRETS_FILE_TOKEN_KEY]
+        else:
+            token = secrets.get(self.auth.token_secret, "") if self.auth.token_secret else ""
+        if self.auth.type in (AuthType.PERSISTENT_TOKEN, AuthType.SSO_TICKET):
             if self.auth.credential_file is None or self.auth.key_file is None:
                 raise ConfigurationError(
-                    "auth.credential-file and auth.key-file are required for persistent tokens"
+                    "auth.credential-file and auth.key-file are required for "
+                    "persistent tokens and SSO tickets"
                 )
             store = EncryptedFileCredentialStore(
                 self.auth.credential_file,
                 self.auth.key_file,
                 workspace=self.workspace,
             )
-            auth = WorkerAuth.persistent_token(
-                token,
-                self.auth.device_id or self.device_id,
-                store,
-            )
+            if self.auth.type is AuthType.SSO_TICKET:
+                if not token.strip():
+                    raise ConfigurationError(
+                        "A deploy ticket is required for sso_ticket: put it in the "
+                        f"{SECRETS_FILE_TOKEN_KEY} key of the secrets file or the environment "
+                        "variable named by auth.token-secret"
+                    )
+                auth = WorkerAuth.sso_ticket(
+                    token,
+                    store,
+                    device_id=self.auth.device_id or self.device_id,
+                )
+            else:
+                auth = WorkerAuth.persistent_token(
+                    token,
+                    self.auth.device_id or self.device_id,
+                    store,
+                )
         else:
             if not token.strip():
                 raise ConfigurationError(
@@ -519,11 +567,18 @@ class WorkerConfig:
                 if self.auth.type is AuthType.API_KEY
                 else WorkerAuth.jwt(token)
             )
-        return self._with_principal_credential(auth, secrets)
+        return self._with_principal_credential(auth, secrets, file_secrets)
 
     def _with_principal_credential(
-        self, auth: WorkerAuth, secrets: Mapping[str, str]
+        self,
+        auth: WorkerAuth,
+        secrets: Mapping[str, str],
+        file_secrets: Mapping[str, str] | None = None,
     ) -> WorkerAuth:
+        if file_secrets is not None:
+            credential = file_secrets.get(SECRETS_FILE_PRINCIPAL_CREDENTIAL_KEY, "")
+            # The key is optional; an absent one leaves the base credential untouched.
+            return auth.with_principal_credential(credential) if credential else auth
         name = self.auth.principal_credential_secret
         if not name:
             return auth
@@ -531,6 +586,43 @@ class WorkerConfig:
         if not credential.strip():
             raise ConfigurationError(f"Secret is missing or blank: {name}")
         return auth.with_principal_credential(credential)
+
+
+SECRETS_FILE_TOKEN_KEY = "token"  # noqa: S105 - JSON key name, not a credential
+SECRETS_FILE_PRINCIPAL_CREDENTIAL_KEY = "principal-credential"
+
+
+def _secrets_file_values(path: Path) -> dict[str, str]:
+    """Read the plaintext secrets referenced by ``auth.secrets-file``.
+
+    Every failure names only the path and the problem kind; the file contents
+    never reach an exception message (the original error is not chained).
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        raise ConfigurationError(f"Unable to read auth.secrets-file: {path}") from None
+    try:
+        raw: object = json.loads(text)
+    except ValueError:
+        raise ConfigurationError(f"auth.secrets-file is not valid JSON: {path}") from None
+    if not isinstance(raw, dict):
+        raise ConfigurationError(f"auth.secrets-file must contain a JSON object: {path}")
+    token = raw.get(SECRETS_FILE_TOKEN_KEY)
+    if not isinstance(token, str) or not token.strip():
+        raise ConfigurationError(f"auth.secrets-file is missing the 'token' key: {path}")
+    credential = raw.get(SECRETS_FILE_PRINCIPAL_CREDENTIAL_KEY)
+    if credential is not None and not isinstance(credential, str):
+        raise ConfigurationError(
+            f"auth.secrets-file has an invalid '{SECRETS_FILE_PRINCIPAL_CREDENTIAL_KEY}' key: "
+            f"{path}"
+        )
+    # Same handling as the env-var path: surrounding whitespace is not part of a
+    # credential, and a whitespace-only principal credential counts as absent.
+    return {
+        SECRETS_FILE_TOKEN_KEY: token.strip(),
+        SECRETS_FILE_PRINCIPAL_CREDENTIAL_KEY: (credential or "").strip(),
+    }
 
 
 E = TypeVar("E", bound=StrEnum)

@@ -224,8 +224,11 @@ sequenceDiagram
 | JWT | `jwt` | 同上 | 否 | `agentbot` | 已有 JWT 签发体系 |
 | persistentToken | `persistent_token` | 初始令牌环境变量 + 加密凭证文件 | 是，401 后换牌一次 | `text` | 以真人账号身份运行 |
 | 接入凭证（可叠加） | 不改变 `auth.type` | `auth.principal-credential-secret` 指向的环境变量 | 否，需更换后重启 | `assistant` | 以助理或智能体主体身份运行 |
+| 部署票据 | `sso_ticket` | 一次性部署票据（环境变量或凭证文件）+ 加密凭证文件 | 是，401 后换牌一次 | `text` | 桌面端导出的部署配置 |
 
-所有配置里写的都是**环境变量名**，不是凭证本身。
+`persistent_token` 可与接入凭证（`tyac-`）叠加。叠加后握手缺省类型为 `assistant`（不是 `text`），`human_account` 判定会让位于主体声明，见[后台数字助理的凭证组合](#后台数字助理的凭证组合)。
+
+所有配置里写的都是**环境变量名**，不是凭证本身；另一种来源是 `auth.secrets-file` 指向的凭证文件，配置里只写它的路径。
 
 ### persistentToken 换牌
 
@@ -246,6 +249,66 @@ auth:
 
 `/xeai/sso` 外部身份服务不在平台后端仓库内，其行为需在部署环境单独确认。
 
+### 部署票据 `sso_ticket`
+
+`sso_ticket` 用于桌面端「导出部署配置」或「部署到后台」生成的实例：桌面端只交出一个一次性部署票据，不交出用户自己的持久令牌。
+
+```yaml
+auth:
+  type: sso_ticket
+  secrets-file: /config/taiyiflow-worker.secrets.json
+  credential-file: /var/lib/taiyiflow-credentials/credentials.enc
+  key-file: /var/lib/taiyiflow-credentials/credentials.key
+```
+
+- 加密凭证文件里已有持久令牌时直接用它换牌，票据不再使用；配置里的票据此时可以为空。
+- 没有保存的凭证时，首次启动向 `/xeai/sso` 提交 `websso_token` 换取会话令牌，再带 `Authorization: Bearer <会话令牌>` 向 `/xeai/logged/persistent_token` 提交 `device_id`，申请这个实例**自己的**持久令牌并写入加密凭证文件；之后启动都走 persistentToken 换牌流程。
+- `device-id` 可省略：留空时取顶层的 `device-id`，仍为空则由 SDK 生成并随持久令牌保存。持久令牌按（用户，设备标识）唯一，实例使用自己的设备标识，不会使桌面端的登录失效。
+- 票据自导出起 30 分钟内有效且只能用一次。票据无效、已用过或已过期时抛出 `AuthenticationError`，消息为「部署票据无效或已过期，请在桌面端重新导出部署配置」；已保存的凭证不会被清除，须在桌面端重新导出部署配置。
+- `credential-file` 与 `key-file` 须放在持久卷上，否则实例重建后保存的持久令牌丢失，只能重新导出部署配置。保存的持久令牌连续 30 天未被使用也会过期，同样须重新导出：此时实例保存的持久令牌被平台拒绝，SDK 清除加密凭证文件，消息为「助理登录凭证已失效，请在桌面端重新导出部署配置」。
+
+### 后台数字助理的凭证组合
+
+后台数字助理以 `persistent_token` 为基础凭证，再叠加一枚 `tyac-` 接入凭证。两段凭证缺一不可：前者是账号凭证，决定 Worker 以谁的账号连接；后者是主体声明，决定握手与请求以哪个助理或智能体主体的身份发出。
+
+```yaml
+auth:
+  type: persistent_token
+  token-secret: TAIYIFLOW_INITIAL_PERSISTENT_TOKEN
+  device-id: worker-device-1
+  credential-file: /secure/worker/credentials.enc
+  key-file: /secure/worker/credentials.key
+  principal-credential-secret: TAIYIFLOW_PRINCIPAL_CREDENTIAL
+identity:
+  worker-id: assistant-principal-1
+```
+
+- `persistent_token` 与 `device_id` 必须成对，且必须是**签发持久令牌时绑定**的设备 ID，不能事后更换；更换后换牌会被拒绝。
+- `auth.device-id` 优先于顶层 `device-id`。两者都未配置时，`persistent_token` 形态无法换牌。
+- 叠加后握手缺省自报 `assistant`（未叠加时为 `text`）；未叠加 `tyac-` 的 persistentToken 是真人账号形态，自报 `assistant` 或 `agentbot` 会报 `ConfigurationError`。
+- 带 `tyac-` 接入凭证的 Worker **不能**调用 `/agents/client/principals/*`（待办、知会、通知策略），这些调用在本地即被拒绝，不发起 HTTP。派发待办需另用账号凭证的 Worker。
+
+#### 凭证文件 `auth.secrets-file`
+
+容器部署推荐用 `token-secret` / `principal-credential-secret` 指向环境变量名。桌面端导出的部署配置不依赖环境变量，而是把两段明文凭证放进一个 JSON 文件，由 `auth.secrets-file` 引用；它用的是上面[部署票据](#部署票据-sso_ticket)形态：
+
+```yaml
+auth:
+  type: sso_ticket
+  secrets-file: /opt/assistant/taiyiflow-worker.secrets.json
+  # 其余键与上面的组合相同：credential-file、key-file
+```
+
+```json
+{"token": "<一次性部署票据>", "principal-credential": "tyac-<接入凭证明文>"}
+```
+
+- 文件是一个 JSON 对象，键名为 `token`（必填，基础凭证明文；`sso_ticket` 形态下是一次性部署票据）与 `principal-credential`（可选，须以 `tyac-` 开头）。
+- `auth.secrets-file` 与 `auth.token-secret`、`auth.principal-credential-secret` **互斥**，同时出现时加载配置报错；报错文案只含字段名与文件路径。
+- 文件不存在、不可读、不是合法 JSON 或缺少 `token` 时启动失败；报错同样只含路径与问题类型，不含文件内容。凭证值不会进入配置对象的 `repr`、日志与异常文本。
+- 路径与其他字符串一样做 `${VAR}` 占位符展开；文件内容不做展开。
+- 它与 `auth.credential-file` 不是一回事：后者是 SDK 自己维护的加密凭证存储（换牌结果），前者是部署方提供的明文凭证。
+
 ### 网关登录重定向识别
 
 凭证失效时，网关可能不返回 401，而是把请求重定向到登录页，或直接以 200 返回登录页。SDK 把以下两种响应按凭证失效处理：状态码为 301/302/303/307/308 且 `Location` 的路径包含登录路径片段；JSON 调用收到 2xx 但响应体不是 JSON 对象或数组。内置的登录路径片段是 `/login`，网关登录页在其他路径时在 `worker.yml` 顶层声明：
@@ -265,7 +328,7 @@ Worker 不内置任何身份治理或审批实现，相关能力通过 `extensio
 
 | 配置 | 需提供的方法 | 是否必填 | 说明 |
 |------|--------------|----------|------|
-| `identity-validator` | `validate(identity, role, abilities)` | 是 | 使用方身份治理。抛出异常即拒绝启动 |
+| `identity-validator` | `validate(identity, role, abilities)` | 是 | 使用方身份治理。抛出异常即拒绝启动；内置下限实现见下方 `ConfiguredIdentityValidator` |
 | `worker-registrar` | `register(request)` | 未固定 `worker-id` 时必填 | 返回 `WorkerRegistrationResult`，其中的 `WorkerIdentity(worker_id, display_name)` |
 | `task-handler` | `execute(task, progress)` | 否 | 自定义任务处理，优先于默认 Flow 路由 |
 | `task-reporter` | `running`/`success`/`failure`/`cancelled`/`timeout` | 否 | 替换平台回报适配；`timeout(task, error, duration_ms=0)` |
@@ -275,6 +338,13 @@ Worker 不内置任何身份治理或审批实现，相关能力通过 `extensio
 | `hooks` | `on_ready` | 否 | `WorkerHook` 列表，用于观察与告警 |
 
 `identity` 包含三项彼此独立的属性：`worker-id` 标识 Worker 本身；`role`（`collaboration_worker` 或 `primary_cli`）与 `abilities` 描述它的角色与能力；认证主体由凭证形态决定（见[会话归属主体](#会话归属主体)）。SDK 只负责把登记结果交给 validator 校验，不提供默认的 validator，也不会自动绕过使用方的身份治理。
+
+SDK 自带一个下限实现 `ConfiguredIdentityValidator`：配置了 `identity.worker-id` 时，身份的 `workerId` 必须与它一致，否则以 `ConfigurationError` 拒绝启动；未配置则放行。CLI 会在实例化后把 `identity.worker-id` 绑定到它上面。它不替代使用方自己的身份治理，需要对接本地身份体系的部署仍应配置自己的实现。
+
+```yaml
+extensions:
+  identity-validator: taiyiagent.worker.identity:ConfiguredIdentityValidator
+```
 
 下面的示例固定 `worker-id`、用环境变量做最小校验，并以自定义 handler 接管全部任务：
 
@@ -411,6 +481,7 @@ auth:
   type: api_key
   token-secret: TAIYIFLOW_API_KEY
   # principal-credential-secret: TAIYIFLOW_PRINCIPAL_CREDENTIAL
+  # secrets-file: ./taiyiflow-worker.secrets.json   # 与上面两个 *-secret 互斥
 identity:
   worker-id: worker-1
   display-name: Python Worker
@@ -503,6 +574,7 @@ outbox:
 | `auth` | `device-id` | 空 | persistentToken 换牌用的设备 ID，优先于顶层 `device-id` |
 | `auth` | `credential-file` / `key-file` | 无 | persistentToken 必填，必须不同且位于 workspace 外 |
 | `auth` | `principal-credential-secret` | 空 | 存放 `tyac-` 接入凭证的环境变量名 |
+| `auth` | `secrets-file` | 无 | 部署方提供的明文凭证 JSON 文件路径（键 `token`、`principal-credential`），与 `token-secret`、`principal-credential-secret` 互斥，见[凭证文件](#凭证文件-auth-secrets-file) |
 | `identity` | `worker-id` / `display-name` | 空 | 固定身份时两者都需要；使用 `worker-registrar` 时只需 `display-name` |
 | `identity` | `role` | `collaboration_worker` | 或 `primary_cli`，此时实例 ID 保存在 `<workspace>/instance-id` |
 | `identity` | `abilities` | `[]` | 能力名列表 |

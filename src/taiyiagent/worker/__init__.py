@@ -18,6 +18,7 @@ from .credentials import EncryptedFileCredentialStore, PersistentCredentials
 from .events import WorkerEvent, WorkerEventKind
 from .identity import (
     Ability,
+    ConfiguredIdentityValidator,
     WorkerIdentity,
     WorkerIdentityValidator,
     WorkerRegistrar,
@@ -54,6 +55,7 @@ __all__ = [
     "ApprovalChannel",
     "AuthType",
     "CancelledStatusSender",
+    "ConfiguredIdentityValidator",
     "DigitalWorker",
     "EncryptedFileCredentialStore",
     "NoticeCreate",

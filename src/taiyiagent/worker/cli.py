@@ -18,7 +18,13 @@ from ..tools import OutboxLimits
 from .approvals import ApprovalAudit
 from .config import WorkerConfig
 from .health import HealthServer
-from .identity import Ability, WorkerIdentity, WorkerIdentityValidator, WorkerRegistrar
+from .identity import (
+    Ability,
+    ConfiguredIdentityValidator,
+    WorkerIdentity,
+    WorkerIdentityValidator,
+    WorkerRegistrar,
+)
 from .subtasks import SubtaskMcpResolver
 from .tasks import TaskReporter, WorkerTaskHandler
 from .worker import DigitalWorker, WorkerHook
@@ -40,6 +46,10 @@ def build_worker(config: WorkerConfig, secrets: Mapping[str, str]) -> DigitalWor
         WorkerIdentityValidator,
         _required(extensions.identity_validator, "identity-validator", "validate"),
     )
+    if isinstance(identity_validator, ConfiguredIdentityValidator):
+        # Every extension is constructed without arguments; the built-in validator
+        # needs the configured worker-id to enforce the match.
+        identity_validator = identity_validator.bind(config.identity.worker_id)
     registrar = cast(WorkerRegistrar | None, _optional(extensions.worker_registrar, "register"))
     approval_handler = cast(
         PermissionHook | None, _optional(extensions.approval_handler, "on_permission")

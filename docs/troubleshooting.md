@@ -380,6 +380,7 @@ async for event in session.chat("把结果写入 notes.md"):
 |------------|------|
 | stderr 打印 `Worker failed: Unsupported LOG_LEVEL: ...` | `LOG_LEVEL` 取值非法 |
 | `Worker failed: Secret is missing or blank: <变量名>` | `auth.token-secret` 或 `principal-credential-secret` 指向的环境变量不存在或为空 |
+| `Worker failed: auth.secrets-file ...: <路径>` | 凭证文件不存在、不是合法 JSON、缺少 `token`，或与 `token-secret` / `principal-credential-secret` 同时配置；报错只含路径，不含文件内容 |
 | `Worker failed: extensions.identity-validator is required` | `worker.yml` 没有配置身份校验扩展 |
 | `Worker failed: Invalid worker configuration` 及后续细节 | YAML 结构或取值不合法 |
 | `Worker failed: timed out connecting to the platform` | 连接就绪超时，见[协同连接就绪超时](#协同连接就绪超时) |
@@ -393,12 +394,13 @@ async for event in session.chat("把结果写入 notes.md"):
 
 **现象**：`AuthenticationError`，消息为下列之一：
 
-- `Persistent credentials were rejected (HTTP 400|401|403|410)`：平台明确拒绝了持久令牌。
+- `Persistent credentials were rejected (HTTP 400|401|403|410)`：平台明确拒绝了持久令牌。`sso_ticket` 形态的实例没有可回退的票据，此时消息为「助理登录凭证已失效，请在桌面端重新导出部署配置 (HTTP <状态码>)」，重新导出部署配置即可。
 - `Persistent credential exchange failed (HTTP <状态码>)` 或 `Persistent credential exchange failed (<异常类名>)`：换牌接口返回了其他错误，或网络、TLS 层失败。
 - `凭证已失效（网关返回登录页）…`：换牌接口被网关的登录页拦截。
 
 **原因与处理**：
 
+- **先核对 `device_id`**：换牌签名由 `device_id` 与盐值计算，平台只接受签发持久令牌时绑定的设备 ID。确认 `auth.device-id`（未配置时取顶层 `device-id`）与签发时绑定的值完全一致；持久令牌签发后不能改用其他设备 ID，换设备需重新签发。
 - 第一种情况下 SDK 会清空本地加密凭证存储（`auth.credential-file`），需要重新获取 `persistentToken` 并更新环境变量后重启。注意 `persistentToken` 是一次性轮换的：如果新令牌已经写入凭证文件而旧的环境变量被再次使用，同样会被拒绝。
 - 后两种情况本地凭证保留，恢复网络或网关后重启即可；网关登录页路径不是 `/login` 时配置 `login-path-patterns`。
 - 换牌接口位于网关根路径（`/xeai/sso/salt`、`/xeai/sso`），网关与业务通道地址不同时通过 `auth-base-url` 指定换牌基址。

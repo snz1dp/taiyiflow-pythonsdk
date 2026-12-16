@@ -65,6 +65,32 @@ class WorkerIdentityValidator(Protocol):
     ) -> Awaitable[None] | None: ...
 
 
+@dataclass(frozen=True)
+class ConfiguredIdentityValidator:
+    """Built-in floor validator bound to ``identity.worker-id``.
+
+    Once bound (the CLI binds ``config.identity.worker-id`` after the no-argument
+    construction every ``extensions.*`` entry goes through), an identity whose
+    ``worker_id`` differs from it is rejected; unbound or blank, everything is
+    allowed. It does not replace deployment-specific identity governance.
+    """
+
+    worker_id: str = ""
+
+    def bind(self, worker_id: str) -> ConfiguredIdentityValidator:
+        return ConfiguredIdentityValidator(worker_id)
+
+    def validate(
+        self,
+        identity: WorkerIdentity,
+        role: WorkerRole,
+        abilities: frozenset[Ability],
+    ) -> None:
+        expected = self.worker_id.strip()
+        if expected and identity.worker_id.strip() != expected:
+            raise ConfigurationError("Worker identity does not match identity.worker-id")
+
+
 class WorkerRegistrar(Protocol):
     def register(
         self,

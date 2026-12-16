@@ -139,7 +139,7 @@ print(taiyiagent.__version__)  # 当前安装版本
 |-----|------|
 | `DigitalWorker` | 常驻数字员工：`start()` / `pause()` / `resume()` / `drain(timeout)` / `wait()` / `aclose()`；只读属性 `state`、`is_connected`、`principal_id`、`active_task_count`；`execute()` 直接执行单个任务 |
 | `WorkerRuntime` / `WorkerState` | 任务运行时与状态：`online` / `busy` / `paused` / `offline` |
-| `WorkerAuth` | 认证基类；`api_key()` / `jwt()` / `persistent_token()` 工厂构造 |
+| `WorkerAuth` | 认证基类；`api_key()` / `jwt()` / `persistent_token()` / `sso_ticket()` 工厂构造 |
 | `WorkerIdentity` / `WorkerRole` / `Ability` | 身份模型、角色（`collaboration_worker` / `primary_cli`）与能力声明 |
 | `WorkerIdentityValidator` / `WorkerRegistrar` | 使用方实现的身份校验与登记接口 |
 | `WorkerHook` / `WorkerEvent` / `WorkerEventKind` | 观察点：`on_ready` / `on_task_start` / `on_task_finish` / `on_task_waiting` / `on_notification` / `on_error` / `on_stop` / `on_event`；事件类别为 `connection` / `task` / `outbox` / `error` |

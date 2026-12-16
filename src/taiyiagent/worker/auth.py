@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import secrets
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
@@ -16,6 +17,9 @@ T = TypeVar("T")
 
 PRINCIPAL_CREDENTIAL_PREFIX = "tyac-"
 PRINCIPAL_CREDENTIAL_HEADER = "X-Taiyi-Principal-Credential"
+BOOTSTRAP_REJECTED_DETAIL = "部署票据无效或已过期，请在桌面端重新导出部署配置"
+# 票据引导的实例没有可回退的票据：自己保存的持久令牌被拒后只能重新导出
+STORED_CREDENTIAL_REJECTED_DETAIL = "助理登录凭证已失效，请在桌面端重新导出部署配置"
 
 
 class WorkerAuth:
@@ -43,6 +47,22 @@ class WorkerAuth:
         http_client: httpx.AsyncClient | None = None,
     ) -> WorkerAuth:
         return PersistentWorkerAuth(token, device_id, store, http_client=http_client)
+
+    @staticmethod
+    def sso_ticket(
+        ticket: str,
+        store: CredentialStore,
+        *,
+        device_id: str = "",
+        http_client: httpx.AsyncClient | None = None,
+    ) -> WorkerAuth:
+        return PersistentWorkerAuth(
+            "",
+            device_id,
+            store,
+            http_client=http_client,
+            bootstrap_ticket=ticket,
+        )
 
     @property
     def generation(self) -> int:
@@ -175,10 +195,10 @@ class PersistentWorkerAuth(WorkerAuth):
         store: CredentialStore,
         *,
         http_client: httpx.AsyncClient | None = None,
+        bootstrap_ticket: str = "",
     ) -> None:
         super().__init__()
         self._store = store
-        self._persistent_token = token.strip() or None
         self._device_id = device_id.strip() or None
         self._access_token: str | None = None
         self._base_url: str | None = None
@@ -187,6 +207,20 @@ class PersistentWorkerAuth(WorkerAuth):
             timeout=httpx.Timeout(10.0, connect=10.0),
             follow_redirects=False,
         )
+        self._bootstrap_ticket = bootstrap_ticket.strip() or None
+        if self._bootstrap_ticket is not None:
+            # 一次性票据只能换一次：已保存的凭证优先，没有才用票据引导
+            self._persistent_token = None
+            stored = store.load()
+            if stored is not None:
+                self._persistent_token = stored.persistent_token
+                self._device_id = stored.device_id
+                self._access_token = stored.access_token
+            elif self._device_id is None:
+                # 票据引导的实例自己生成 device_id，与申请到的持久令牌一起保存
+                self._device_id = secrets.token_hex(16)
+            return
+        self._persistent_token = token.strip() or None
         if self._persistent_token is None:
             stored = store.load()
             if stored is not None:
@@ -222,8 +256,13 @@ class PersistentWorkerAuth(WorkerAuth):
     async def _exchange(self) -> None:
         token = self._persistent_token
         device_id = self._device_id
-        if not token or not device_id or self._base_url is None:
+        if self._base_url is None or not device_id:
             raise AuthenticationError("Persistent token, device_id and base_url are required")
+        if not token:
+            if self._bootstrap_ticket is None:
+                raise AuthenticationError("A deploy ticket or stored credentials are required")
+            await self._bootstrap()
+            return
         try:
             salt_response = await self._client.get(
                 self._base_url + "/xeai/sso/salt",
@@ -258,14 +297,14 @@ class PersistentWorkerAuth(WorkerAuth):
             if status in {400, 401, 403, 410}:
                 self._clear_rejected()
                 raise AuthenticationError(
-                    f"Persistent credentials were rejected (HTTP {status})"
+                    f"{self._rejected_detail()} (HTTP {status})"
                 ) from None
             raise AuthenticationError(
                 f"Persistent credential exchange failed (HTTP {status})"
             ) from None
         except _RejectedCredentials:
             self._clear_rejected()
-            raise AuthenticationError("Persistent credentials were rejected") from None
+            raise AuthenticationError(self._rejected_detail()) from None
         except _LoginPage:
             raise AuthenticationError(LOGIN_PAGE_DETAIL) from None
         except asyncio.CancelledError:
@@ -275,10 +314,60 @@ class PersistentWorkerAuth(WorkerAuth):
                 f"Persistent credential exchange failed ({type(exc).__name__})"
             ) from None
 
+    def _rejected_detail(self) -> str:
+        return (
+            STORED_CREDENTIAL_REJECTED_DETAIL
+            if self._bootstrap_ticket is not None
+            else "Persistent credentials were rejected"
+        )
+
     def _clear_rejected(self) -> None:
         self._persistent_token = None
         self._access_token = None
         self._store.clear()
+
+    async def _bootstrap(self) -> None:
+        """用一次性票据换取会话令牌，再申请这个实例自己的持久化令牌。
+
+        票据用过即失效：之后启动都用保存下来的持久化令牌，票据被拒绝时只能重新导出部署配置。
+        """
+        ticket = self._bootstrap_ticket or ""
+        device_id = self._device_id or ""
+        base_url = self._base_url or ""
+        try:
+            session_data = _successful_data(
+                await self._client.post(
+                    self._base_url + "/xeai/sso", data={"websso_token": ticket}
+                ),
+                base_url,
+            )
+            session_token = _required_text(session_data, "access_token")
+            issued = _successful_data(
+                await self._client.post(
+                    self._base_url + "/xeai/logged/persistent_token",
+                    data={"device_id": device_id},
+                    headers={"Authorization": f"Bearer {session_token}"},
+                ),
+                base_url,
+            )
+            persistent_token = _required_text(issued, "ticket")
+            self._store.save(PersistentCredentials(persistent_token, device_id, session_token))
+            self._persistent_token = persistent_token
+            self._access_token = session_token
+        except _LoginPage:
+            raise AuthenticationError(LOGIN_PAGE_DETAIL) from None
+        except _RejectedCredentials:
+            raise AuthenticationError(BOOTSTRAP_REJECTED_DETAIL) from None
+        except httpx.HTTPStatusError as exc:
+            # 票据无效、已用过或已过期时 xeai 返回非 0 的 code 或 4xx，只能重新导出部署配置
+            status = exc.response.status_code
+            if status in {400, 401, 403, 410}:
+                raise AuthenticationError(BOOTSTRAP_REJECTED_DETAIL) from None
+            raise AuthenticationError(f"SSO ticket exchange failed (HTTP {status})") from None
+        except Exception as exc:
+            raise AuthenticationError(
+                f"SSO ticket exchange failed ({type(exc).__name__})"
+            ) from None
 
     async def aclose(self) -> None:
         if self._owns_client:

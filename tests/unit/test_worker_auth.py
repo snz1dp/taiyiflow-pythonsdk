@@ -104,6 +104,151 @@ async def test_persistent_auth_exchanges_rotates_and_shares_refresh() -> None:
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_sso_ticket_bootstraps_its_own_persistent_token_then_refreshes_with_it() -> None:
+    bootstrap_forms: list[dict[str, list[str]]] = []
+    persistent_forms: list[dict[str, list[str]]] = []
+    issue_forms: list[dict[str, list[str]]] = []
+    issue_auth: list[str] = []
+
+    def sso(request: httpx.Request) -> httpx.Response:
+        form = parse_qs(request.content.decode())
+        if "websso_token" in form:
+            bootstrap_forms.append(form)
+            return httpx.Response(200, json={"code": 0, "data": {"access_token": "session-1"}})
+        persistent_forms.append(form)
+        return httpx.Response(200, json={"code": 0, "data": {"access_token": "access-2"}})
+
+    def issue(request: httpx.Request) -> httpx.Response:
+        issue_forms.append(parse_qs(request.content.decode()))
+        issue_auth.append(request.headers["Authorization"])
+        return httpx.Response(
+            200, json={"code": 0, "data": {"ticket": "issued-persistent", "other": "x"}}
+        )
+
+    respx.post("https://example.test/xeai/sso").mock(side_effect=sso)
+    respx.post("https://example.test/xeai/logged/persistent_token").mock(side_effect=issue)
+    respx.get("https://example.test/xeai/sso/salt").mock(
+        return_value=httpx.Response(
+            200, json={"code": 0, "data": {"ticket": "salt", "value": "salt"}}
+        )
+    )
+    store = MemoryCredentialStore()
+    auth = WorkerAuth.sso_ticket(" one-time-ticket ", store)
+    assert auth.human_account
+    await auth.authenticate("https://example.test")
+    assert bootstrap_forms == [{"websso_token": ["one-time-ticket"]}]
+    assert issue_forms == [{"device_id": [auth.device_id]}]
+    assert auth.device_id is not None
+    assert len(auth.device_id) == 32
+    assert issue_auth == ["Bearer session-1"]
+    assert auth.access_token() == "session-1"
+    assert store.credentials == (
+        PersistentCredentials("issued-persistent", auth.device_id, "session-1")
+    )
+
+    async def rejected_once() -> str:
+        if auth.access_token() == "session-1":
+            raise ApiError(401)
+        return auth.access_token()
+
+    assert await auth.execute_with_retry(rejected_once) == "access-2"
+    digest = hashlib.sha256((auth.device_id + "salt").encode()).digest()
+    expected_sign = base64.b64encode(digest).decode()
+    assert persistent_forms == [
+        {
+            "persistent_token": ["issued-persistent"],
+            "salt_ticket": ["salt"],
+            "sign": [expected_sign],
+            "alg": ["SHA-256"],
+        }
+    ]
+    assert store.credentials == (
+        PersistentCredentials("issued-persistent", auth.device_id, "access-2")
+    )
+    await auth.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_sso_ticket_reuses_stored_credentials_and_never_touches_the_ticket() -> None:
+    respx.post("https://example.test/xeai/sso").mock(
+        return_value=httpx.Response(200, json={"code": 0, "data": {"access_token": "access-2"}})
+    )
+    respx.get("https://example.test/xeai/sso/salt").mock(
+        return_value=httpx.Response(200, json={"code": 0, "data": {"ticket": "t", "value": "v"}})
+    )
+    issue = respx.post("https://example.test/xeai/logged/persistent_token")
+    store = MemoryCredentialStore(PersistentCredentials("stored-persistent", "device-7", "stale"))
+    auth = WorkerAuth.sso_ticket("one-time-ticket", store, device_id="ignored")
+    await auth.authenticate("https://example.test")
+    assert auth.device_id == "device-7"
+    assert auth.access_token() == "access-2"
+    assert not issue.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [
+    httpx.Response(200, json={"code": 500, "data": "无效的Web单点登录令牌"}),
+    httpx.Response(401, json={"code": 401}),
+])
+@respx.mock
+async def test_sso_ticket_rejection_asks_to_export_the_deploy_config_again(
+    response: httpx.Response,
+) -> None:
+    respx.post("https://example.test/xeai/sso").mock(return_value=response)
+    issue = respx.post("https://example.test/xeai/logged/persistent_token")
+    store = MemoryCredentialStore()
+    auth = WorkerAuth.sso_ticket("one-time-ticket", store)
+    with pytest.raises(AuthenticationError, match="重新导出部署配置"):
+        await auth.authenticate("https://example.test")
+    assert store.clear_calls == 0
+    assert not issue.called
+    await auth.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_sso_ticket_bootstrap_failure_keeps_the_ticket_out_of_the_message() -> None:
+    respx.post("https://example.test/xeai/sso").mock(side_effect=httpx.ConnectError("one-time-ticket"))
+    store = MemoryCredentialStore()
+    auth = WorkerAuth.sso_ticket("one-time-ticket", store)
+    with pytest.raises(AuthenticationError, match="SSO ticket exchange failed") as error:
+        await auth.authenticate("https://example.test")
+    assert "one-time-ticket" not in str(error.value)
+    await auth.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [
+    httpx.Response(200, json={"code": 500, "data": "无效的持久登录令牌"}),
+    httpx.Response(401, json={"code": 401}),
+])
+@respx.mock
+async def test_sso_ticket_rejected_persistent_token_asks_to_export_again(
+    response: httpx.Response,
+) -> None:
+    respx.get("https://example.test/xeai/sso/salt").mock(
+        return_value=httpx.Response(200, json={"code": 0, "data": {"ticket": "t", "value": "v"}})
+    )
+    respx.post("https://example.test/xeai/sso").mock(return_value=response)
+    store = MemoryCredentialStore(PersistentCredentials("stored-persistent", "device-7", "stale"))
+    auth = WorkerAuth.sso_ticket("one-time-ticket", store)
+    with pytest.raises(AuthenticationError, match="登录凭证已失效"):
+        await auth.authenticate("https://example.test")
+    assert store.clear_calls == 1
+    await auth.aclose()
+
+
+@pytest.mark.asyncio
+async def test_sso_ticket_without_a_ticket_or_stored_credentials_fails_clearly() -> None:
+    auth = WorkerAuth.sso_ticket("  ", MemoryCredentialStore(), device_id="device-7")
+    with pytest.raises(AuthenticationError, match="deploy ticket or stored credentials"):
+        await auth.authenticate("https://example.test")
+    await auth.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_persistent_auth_rejection_clears_but_server_error_preserves() -> None:
     respx.get("https://example.test/xeai/sso/salt").mock(
         return_value=httpx.Response(

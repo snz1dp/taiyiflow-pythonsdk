@@ -251,7 +251,7 @@ settings = BrowserSettings(
 - **把 `action_timeout` 当作页面加载超时单独调大。** 它同时是单次操作上限、页面默认操作超时与 CDP 连接超时；调大会延长所有失败场景的等待时间，上限 120 秒。
 - **复用上一次的 `element_ref_id`。** 页面变化后引用失效，需要重新调用 `get_element_ref`。
 - **按字典读取 `navigate`、`tabs_create`、`click` 的结果。** 命中登录页时结果是文本，应先判断类型。
-- **在容器里使用默认镜像跑浏览器。** 仓库的 `Dockerfile` 只安装 `worker` extra，不包含 Playwright Chromium；需要浏览器时自行扩展镜像或使用 `REMOTE_CDP`。
+- **在容器里使用默认镜像跑浏览器。** 仓库的 `Dockerfile` 默认只安装 `worker` extra，不包含 Playwright Chromium；需要浏览器时加 `--build-arg INSTALL_CHROMIUM=true` 重新构建（见[部署](deployment.md)），或自行扩展镜像，或使用 `REMOTE_CDP`。
 
 以上行为由离线测试覆盖（含对 Playwright 接口的替身）；真实 Chromium、远程 CDP 服务与真实登录流程下的表现需要在目标环境验证，见[质量验证与验收](verification.md)。
 
