@@ -6,6 +6,7 @@ import hashlib
 import secrets
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -244,10 +245,10 @@ class PersistentWorkerAuth(WorkerAuth):
         return self._access_token or ""
 
     async def _authenticate(self, base_url: str, auth_base_url: str | None = None) -> None:
-        # The SSO exchange lives at the gateway root (/xeai routes), not under
-        # the business channel; auth_base_url points both the first exchange
-        # and later refreshes there.
-        self._base_url = (auth_base_url or base_url).rstrip("/")
+        # auth_base_url is the xeai service's own URL (it ends with /xeai): the
+        # exchange appends only the routes under it, so xeai can be mounted under
+        # any parent path. Unset means xeai sits at the origin of base_url.
+        self._base_url = (auth_base_url or default_auth_base_url(base_url)).rstrip("/")
         await self._exchange()
 
     async def _refresh(self) -> None:
@@ -265,7 +266,7 @@ class PersistentWorkerAuth(WorkerAuth):
             return
         try:
             salt_response = await self._client.get(
-                self._base_url + "/xeai/sso/salt",
+                self._base_url + "/sso/salt",
                 params={"persistent_token": token},
             )
             salt = _successful_data(salt_response, self._base_url or "")
@@ -275,7 +276,7 @@ class PersistentWorkerAuth(WorkerAuth):
                 hashlib.sha256((device_id + value).encode()).digest()
             ).decode()
             token_response = await self._client.post(
-                self._base_url + "/xeai/sso",
+                self._base_url + "/sso",
                 data={
                     "persistent_token": token,
                     "salt_ticket": ticket,
@@ -337,14 +338,14 @@ class PersistentWorkerAuth(WorkerAuth):
         try:
             session_data = _successful_data(
                 await self._client.post(
-                    self._base_url + "/xeai/sso", data={"websso_token": ticket}
+                    self._base_url + "/sso", data={"websso_token": ticket}
                 ),
                 base_url,
             )
             session_token = _required_text(session_data, "access_token")
             issued = _successful_data(
                 await self._client.post(
-                    self._base_url + "/xeai/logged/persistent_token",
+                    self._base_url + "/logged/persistent_token",
                     data={"device_id": device_id},
                     headers={"Authorization": f"Bearer {session_token}"},
                 ),
@@ -380,6 +381,11 @@ class _RejectedCredentials(Exception):
 
 class _LoginPage(Exception):
     pass
+
+
+def default_auth_base_url(base_url: str) -> str:
+    parts = urlsplit(base_url)
+    return urlunsplit((parts.scheme, parts.netloc, "/xeai", "", ""))
 
 
 def _successful_data(response: httpx.Response, base_url: str) -> dict[str, object]:

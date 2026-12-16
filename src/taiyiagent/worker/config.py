@@ -394,7 +394,8 @@ class WorkerConfig:
     # /taiyi/backend); see taiyiagent.transport.resolve_service_base_url.
     service_base_url: str = ""
     # Credential-exchange base URL (worker.yml auth-base-url) for persistent
-    # tokens; empty keeps base_url.
+    # tokens: the xeai service's own URL, ending with /xeai. Empty means
+    # <origin of base_url>/xeai.
     auth_base_url: str = ""
     # Gateway login-page path fragments (worker.yml top-level login-path-patterns).
     # A declared list replaces the built-in "/login"; empty keeps the default.

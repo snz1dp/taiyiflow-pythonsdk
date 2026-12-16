@@ -67,7 +67,7 @@ systemd 样例使用 `Restart=on-failure`，因此退出码 `2` 会在 `RestartS
 |------|------|
 | `base-url` 下的 `/api/v1/*` | REST：认证、`/api/v1/config`、任务与检查点查询、工具结果回填、文件上传 |
 | `base-url` 下的协同 WebSocket（`/api/v1/agents/client/websocket`） | 任务派发、状态回报、通知、恢复指令；连接需保持长连接 |
-| `auth-base-url`（可选） | persistentToken 的 SSO 盐值、交换与 401 换牌；未配置时复用 `base-url` |
+| `auth-base-url`（可选） | persistentToken 的 SSO 盐值、交换与 401 换牌；须写到 `/xeai`（如 `https://gateway.example.com/xeai`），未配置时使用 `base-url` 源站下的 `/xeai` |
 | `service-base-url`（可选） | 外部工具结果回填的服务通道；未配置时由 `base-url` 推导 |
 | 允许访问的公网地址 | 仅当启用浏览器工具时，Chromium 的导航与页面子资源请求 |
 

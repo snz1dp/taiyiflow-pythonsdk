@@ -22,7 +22,7 @@ from taiyiagent.worker import AuthType, WorkerAuth, WorkerConfig
 from .test_collaboration import FakeWebSocket, wait_until
 from .test_worker_auth import MemoryCredentialStore
 
-SSO = "https://sso.example.test/gw"
+SSO = "https://sso.example.test/prefix/xeai"
 BUSINESS = "https://business.example.test"
 
 
@@ -48,9 +48,9 @@ def test_principal_credential_rejects_other_forms_without_echoing(value: str) ->
 @pytest.mark.asyncio
 @respx.mock
 async def test_persistent_auth_exchanges_at_auth_base_url_and_refreshes_there() -> None:
-    """Java authenticate(baseUrl, authBaseUrl): the SSO exchange lives at the
-    gateway root, not under the business channel, for the first exchange and
-    every later refresh."""
+    """auth_base_url is the xeai service's own URL (it ends with /xeai): the
+    exchange appends only the routes under it, for the first exchange and every
+    later refresh."""
     seen_hosts: list[str] = []
 
     def salt(request: httpx.Request) -> httpx.Response:
@@ -61,8 +61,8 @@ async def test_persistent_auth_exchanges_at_auth_base_url_and_refreshes_there() 
         seen_hosts.append(request.url.host + request.url.path)
         return httpx.Response(200, json={"code": 0, "data": {"access_token": "jwt-1"}})
 
-    respx.get(SSO + "/xeai/sso/salt").mock(side_effect=salt)
-    respx.post(SSO + "/xeai/sso").mock(side_effect=sso)
+    respx.get(SSO + "/sso/salt").mock(side_effect=salt)
+    respx.post(SSO + "/sso").mock(side_effect=sso)
     auth = WorkerAuth.persistent_token(
         "pt-1", "device-1", MemoryCredentialStore(), http_client=httpx.AsyncClient()
     )
@@ -70,13 +70,42 @@ async def test_persistent_auth_exchanges_at_auth_base_url_and_refreshes_there() 
         await auth.authenticate(BUSINESS + "/api/", SSO + "/")
         assert auth.access_token() == "jwt-1"
         assert await auth.refresh() is True
-        assert (
-            seen_hosts == ["sso.example.test/gw/xeai/sso/salt", "sso.example.test/gw/xeai/sso"] * 2
-        )
+        assert seen_hosts == [
+            "sso.example.test/prefix/xeai/sso/salt",
+            "sso.example.test/prefix/xeai/sso",
+        ] * 2
         # The signature covers device_id + salt value.
-        body = parse_qs(respx.post(SSO + "/xeai/sso").calls[0].request.content.decode())
+        body = parse_qs(respx.post(SSO + "/sso").calls[0].request.content.decode())
         expected = base64.b64encode(hashlib.sha256(b"device-1salt").digest()).decode()
         assert body["sign"] == [expected]
+    finally:
+        await auth.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_persistent_auth_without_auth_base_url_uses_xeai_at_the_origin() -> None:
+    """Unset auth_base_url means xeai sits at the origin of base_url, not under
+    the business channel's path."""
+    seen_paths: list[str] = []
+
+    def sso(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        return httpx.Response(200, json={"code": 0, "data": {"access_token": "jwt-1"}})
+
+    def salt(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        return httpx.Response(200, json={"code": 0, "data": {"ticket": "t", "value": "salt"}})
+
+    respx.post("https://business.example.test/xeai/sso").mock(side_effect=sso)
+    respx.get("https://business.example.test/xeai/sso/salt").mock(side_effect=salt)
+    auth = WorkerAuth.persistent_token(
+        "pt-1", "device-1", MemoryCredentialStore(), http_client=httpx.AsyncClient()
+    )
+    try:
+        await auth.authenticate(BUSINESS + "/taiyi/composer")
+        assert auth.access_token() == "jwt-1"
+        assert seen_paths == ["/xeai/sso/salt", "/xeai/sso"]
     finally:
         await auth.aclose()
 

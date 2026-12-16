@@ -19,9 +19,11 @@ base-url: ${TAIYIFLOW_BASE_URL:http://taiyiflow-platform:8080}
 # Service-channel base URL for external tool-result backfill (gateway jwt: route).
 # Optional: derived from base-url when unset (trailing /taiyi/composer -> /taiyi/backend).
 # service-base-url: ${TAIYIFLOW_SERVICE_BASE_URL:https://gateway.example.com/taiyi/backend}
-# SSO exchange base for persistent tokens (salt + exchange + 401 refresh). Leave unset to
-# use base-url; set it when the gateway exposes /xeai/sso at a different root.
-# auth-base-url: ${TAIYIFLOW_AUTH_BASE_URL:https://gateway.example.com}
+# SSO exchange base for persistent tokens (salt + exchange + 401 refresh): the xeai service's
+# own URL, ending with /xeai. The SDK appends only /sso, /sso/salt and /logged/persistent_token
+# under it, so xeai can be mounted under any parent path. Leave unset to use
+# <origin of base-url>/xeai.
+# auth-base-url: ${TAIYIFLOW_AUTH_BASE_URL:https://gateway.example.com/xeai}
 # Gateway login-page path fragments for the REST login-redirect check (default: /login).
 # A declared list replaces the default; use it when the gateway login page lives elsewhere.
 # login-path-patterns:

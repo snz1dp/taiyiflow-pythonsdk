@@ -43,7 +43,7 @@ flowchart LR
 | 外部回填结果令牌 | `X-Taiyi-Result-Token` | 仅外部系统回填入口使用，按 `correlation_id` 定位挂起调用 |
 | 网关 JWT | `Authorization: Bearer` | 外部回填走后台 JWT 网关路由时使用，由专用凭证供应器提供 |
 
-persistentToken 换牌：先 `GET /xeai/sso/salt` 取盐，再以表单 `POST /xeai/sso`（字段 `persistent_token`、`salt_ticket`、`sign`、`alg=SHA-256`）换取登录态；换牌基址由 `auth-base-url` 指定（Worker 配置），未指定时使用 `base_url`。该组端点属于外部身份服务。
+persistentToken 换牌：先 `GET /xeai/sso/salt` 取盐，再以表单 `POST /xeai/sso`（字段 `persistent_token`、`salt_ticket`、`sign`、`alg=SHA-256`）换取登录态；换牌基址由 `auth-base-url` 指定（Worker 配置，须写到 `/xeai`，SDK 只在其后拼接上述路径），未指定时使用 `base_url` 源站下的 `/xeai`。该组端点属于外部身份服务。
 
 ### 主要端点
 

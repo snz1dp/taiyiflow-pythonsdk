@@ -241,7 +241,7 @@ auth:
   key-file: /secure/worker/credentials.key
 ```
 
-- 启动时以 `auth-base-url`（未配置时沿用 `base-url`）为基址请求 `/xeai/sso/salt` 取盐，再以设备 ID 与盐值计算 SHA-256 签名请求 `/xeai/sso`，换取 `access_token`；服务端可能同时返回轮换后的 persistentToken。
+- 启动时以 `auth-base-url`（身份服务地址，须写到 `/xeai`；未配置时使用 `base-url` 源站下的 `/xeai`）为基址请求 `/sso/salt` 取盐，再以设备 ID 与盐值计算 SHA-256 签名请求 `/sso`，换取 `access_token`；服务端可能同时返回轮换后的 persistentToken。
 - 换牌结果（persistentToken、设备 ID、accessToken）以 AES-256-GCM 加密写入 `credential-file`，密钥为 `key-file` 中的 32 字节，首次保存时自动生成。凭证文件与密钥文件权限为 `0600`，必须位于 workspace 之外，否则加载配置报错。
 - 已有有效加密凭证时，`token-secret` 指向的环境变量可以为空。
 - REST 调用返回 401 时触发一次换牌后重试；并发的 401 只触发一次换牌。
@@ -470,7 +470,7 @@ await run_worker("worker.yml")
 ```yaml
 base-url: https://your-platform.example.com
 # service-base-url: https://gateway.example.com/taiyi/backend
-# auth-base-url: https://gateway.example.com
+# auth-base-url: https://gateway.example.com/xeai
 # login-path-patterns: [/sso/auth]
 # collaboration-client-type: agentbot
 workspace: ./worker-workspace
@@ -558,7 +558,7 @@ outbox:
 | `state-dir` | 无 | Outbox 落盘目录；不配置时 Outbox 仅在内存中，重启即丢失 |
 | `client-id` / `device-id` | 空 | 终端标识；`client-id` 缺省生成随机 UUID，`device-id` 缺省取认证形态的设备 ID |
 | `service-base-url` | 由 `base-url` 推导 | 外部工具结果回填的服务通道基址。推导规则：尾段 `/taiyi/composer` 替换为 `/taiyi/backend`，其余原样复用 |
-| `auth-base-url` | `base-url` | persistentToken 换牌基址 |
+| `auth-base-url` | `<base-url 源站>/xeai` | persistentToken 换牌基址，须写到 `/xeai` |
 | `login-path-patterns` | `[/login]` | 登录重定向识别用的路径片段 |
 | `collaboration-client-type` | 按认证形态推导 | 协同握手自报的 `text`/`agentbot`/`assistant` |
 | `recovery-policy` | `auto` | 会话恢复策略，`auto`/`manual`，见[执行控制与恢复](execution-control.md#manual-与-auto) |
@@ -632,7 +632,7 @@ outbox:
 顶层 `collaboration-client-type` 可显式指定 `text`/`agentbot`/`assistant`。persistentToken 是人账号，自报 `assistant` 或 `agentbot` 会在认证和连接之前报 `ConfigurationError`。
 
 ```yaml
-auth-base-url: https://gateway.example.com        # 换牌基址，可省略
+auth-base-url: https://gateway.example.com/xeai        # 换牌基址，可省略
 collaboration-client-type: agentbot               # 可省略，按认证形态推导
 auth:
   type: api_key
