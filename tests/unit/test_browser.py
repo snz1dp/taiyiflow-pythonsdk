@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import socket
 from pathlib import Path
 from types import SimpleNamespace
@@ -251,6 +252,49 @@ async def test_browser_identity_comes_only_from_trusted_context() -> None:
         )
         assert not result.success
         assert "trusted flow_id and session_id" in result.error
+    finally:
+        await plugins.aclose()
+
+
+async def test_launch_failure_reports_cause_and_backoff_names_last_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FailingPlaywright:
+        @property
+        def chromium(self) -> Any:
+            raise RuntimeError(
+                "Executable doesn't exist at /opt/pw-browsers/chrome\n"
+                "Looks like Playwright was just installed or updated.\n"
+                "=========================================== log"
+            )
+
+    import taiyiagent.browser.runtime as module
+
+    async def start() -> Any:
+        return FailingPlaywright()
+
+    monkeypatch.setattr(
+        module,
+        "import_module",
+        lambda _: SimpleNamespace(async_playwright=lambda: SimpleNamespace(start=start)),
+    )
+    plugins = PluginManager()
+    browser = runtime()
+    browser.register(plugins)
+    try:
+        failed = await execute(plugins, "tabs_create")
+        assert not failed.success
+        assert failed.error == (
+            "Unable to start fixed local Chromium: "
+            "Executable doesn't exist at /opt/pw-browsers/chrome"
+        )
+        backed = await execute(plugins, "tabs_create")
+        assert not backed.success
+        assert re.fullmatch(
+            r"Browser connection backoff is active, retry in about \d+s; "
+            r"last failure: Executable doesn't exist at /opt/pw-browsers/chrome",
+            backed.error,
+        )
     finally:
         await plugins.aclose()
 

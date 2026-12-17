@@ -92,6 +92,7 @@ class BrowserRuntime:
         self._browser: Any = None
         self._remote_disconnected = False
         self._next_connection_attempt = 0.0
+        self._last_connection_error: str | None = None
         self._closed = False
         self._lock = asyncio.Lock()
 
@@ -771,7 +772,15 @@ class BrowserRuntime:
             return
         now = time.monotonic()
         if now < self._next_connection_attempt:
-            raise RuntimeError("Browser connection backoff is active")
+            retry_in = int(self._next_connection_attempt - now) + 1
+            last = (
+                f"; last failure: {self._last_connection_error}"
+                if self._last_connection_error
+                else ""
+            )
+            raise RuntimeError(
+                f"Browser connection backoff is active, retry in about {retry_in}s{last}"
+            )
         try:
             if self._playwright is None:
                 async_playwright = import_module("playwright.async_api").async_playwright
@@ -798,21 +807,24 @@ class BrowserRuntime:
                     return
                 self._remote_disconnected = self.settings.mode is BrowserMode.REMOTE_CDP
                 self._next_connection_attempt = time.monotonic() + 30
+                self._last_connection_error = "browser disconnected"
                 for session in self._sessions.values():
                     session.valid = False
 
             self._browser.on("disconnected", disconnected)
             self._next_connection_attempt = 0
+            self._last_connection_error = None
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             self._next_connection_attempt = now + 30
+            self._last_connection_error = self._failure_reason(exc)
             message = (
                 "Unable to connect to remote Chromium at " + self.settings.redacted_remote_host()
                 if self.settings.mode is BrowserMode.REMOTE_CDP
                 else "Unable to start fixed local Chromium"
             )
-            raise RuntimeError(message) from exc
+            raise RuntimeError(f"{message}: {self._last_connection_error}") from exc
 
     async def _create_tab(self, session: _SessionPages) -> _Tab:
         page = await session.context.new_page()
@@ -925,6 +937,14 @@ class BrowserRuntime:
         if context.flow_id is None or not context.flow_id.strip() or not context.session_id.strip():
             raise ValueError("Browser tools require trusted flow_id and session_id")
         return context.flow_id + "\0" + context.session_id
+
+    def _failure_reason(self, error: BaseException) -> str:
+        # Playwright reports launch failures as a multi-line call log;
+        # the first line names the cause.
+        for line in self._safe_error(error).splitlines():
+            if line.strip():
+                return _limit(line.strip(), 300)
+        return "unknown error"
 
     def _safe_error(self, error: BaseException) -> str:
         message = str(error) or type(error).__name__
