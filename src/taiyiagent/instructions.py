@@ -85,6 +85,20 @@ def load_client_instructions(directories: Sequence[str | Path]) -> dict[str, Any
     return {"layers": serializable, "merged": "\n\n".join(parts)}
 
 
+def merge_client_instructions(existing: Any, text: str) -> str | dict[str, Any]:
+    """Append one more piece of text to a client_instructions value, which the
+    server may receive as plain text or as the package built above."""
+    if existing is None or (isinstance(existing, str) and not existing.strip()):
+        return text
+    if isinstance(existing, str):
+        return f"{existing.rstrip()}\n\n{text}"
+    if isinstance(existing, dict):
+        merged = existing.get("merged")
+        base = merged.rstrip() if isinstance(merged, str) and merged.strip() else ""
+        return {**existing, "merged": f"{base}\n\n{text}" if base else text}
+    return existing
+
+
 def _discover(
     root: Path, relative_file: str, scope: str, priority: int, position: int
 ) -> _Layer | None:

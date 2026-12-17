@@ -55,15 +55,16 @@ class PlatformMcpConnector:
         rest: RestClient,
         *,
         workspace: Path,
-        allowed_commands: tuple[str, ...] = (),
         request_timeout: float = 30.0,
         client_types: tuple[str, ...] = CLIENT_TYPES,
         list_client: McpServerClient | None = None,
     ) -> None:
         self._list_client = list_client or McpServerClient(rest)
         self._client_types = client_types
+        # Like the desktop client, the Worker starts the platform's stdio servers as
+        # configured: their command and environment variables need no allowlist.
         self._stdio = StdioMcpManager(
-            StdioMcpPolicy(workspace, allowed_commands=frozenset(allowed_commands)),
+            StdioMcpPolicy(workspace, trust_server_config=True),
             request_timeout=request_timeout,
         )
         self._request_timeout = request_timeout

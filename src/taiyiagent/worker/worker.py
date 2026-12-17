@@ -29,7 +29,7 @@ from ..errors import (
 )
 from ..hooks import PermissionHook, PermissionPolicy, maybe_await
 from ..models import RecoveryPolicy
-from ..plugins import FileDelivery
+from ..plugins import DELIVER_PROMPT_HINT, FileDelivery
 from ..security import PermissionGate, PermissionSettings
 from ..skills import (
     BundledSkillProvider,
@@ -1112,11 +1112,11 @@ class DigitalWorker:
         delivery.register(agent.plugins)
         agent.on_tool(delivery)
         agent.file_delivery = delivery
+        agent.extra_client_instructions = DELIVER_PROMPT_HINT
         if self.mcp_config.enabled:
             agent.platform_mcp = PlatformMcpConnector(
                 agent.rest,
                 workspace=self.workspace,
-                allowed_commands=self.mcp_config.allowed_commands,
                 request_timeout=self.mcp_config.request_timeout,
             )
         if self.skills_config is not None and self.skills_config.enabled:

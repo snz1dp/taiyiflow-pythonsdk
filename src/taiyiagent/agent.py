@@ -25,7 +25,7 @@ from .errors import (
     redact,
 )
 from .hooks import PermissionHook, PermissionPolicy, SessionHook, StreamHook, ToolExecutionHook
-from .instructions import load_client_instructions
+from .instructions import load_client_instructions, merge_client_instructions
 from .models import (
     ChatRequest,
     EventType,
@@ -304,6 +304,9 @@ class TaiyiAgent:
         # Worker-only ledger for task output files (plugins.delivery); None for
         # embedded agents, which never report task results.
         self.file_delivery: FileDelivery | None = None
+        # Text appended to every request's client_instructions; the server places
+        # it in the system prompt.
+        self.extra_client_instructions: str | None = None
         self.client_tool_groups: dict[str, list[dict[str, Any]]] = {}
         self.platform_mcp: PlatformMcpConnector | None = None
         media_tools_enabled = (
@@ -683,6 +686,10 @@ class TaiyiAgent:
             session.run_context.skill_diagnostics = list(snapshot.diagnostics)
         if request.client_instructions is None and self.instruction_directories:
             request.client_instructions = load_client_instructions(self.instruction_directories)
+        if self.extra_client_instructions:
+            request.client_instructions = merge_client_instructions(
+                request.client_instructions, self.extra_client_instructions
+            )
         if request.client_skill_packages is not None:
             if not isinstance(request.client_skill_packages, list):
                 raise ValueError("client_skill_packages must be an array")

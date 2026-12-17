@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import logging
 from pathlib import Path
 from typing import Any
@@ -54,6 +56,31 @@ class FakeHttpClient:
         self.closed = True
 
 
+class FakeStdioManager:
+    instances: list[FakeStdioManager] = []
+
+    def __init__(self, policy: Any, *, request_timeout: float = 30.0) -> None:
+        self.policy = policy
+        self.request_timeout = request_timeout
+        self.configs: list[Any] = []
+        FakeStdioManager.instances.append(self)
+
+    async def register_tools(
+        self, server_name: str, config: Any, plugins: PluginManager
+    ) -> list[str]:
+        self.configs.append(config)
+        name = f"c_{server_name}_run"
+
+        async def handler(context: Any, call: Any) -> Any:
+            return {"ok": True}
+
+        plugins.register(name, handler)
+        return [name]
+
+    async def aclose(self) -> None:
+        return None
+
+
 def server(**overrides: Any) -> dict[str, Any]:
     values: dict[str, Any] = {
         "id": "srv-1",
@@ -78,7 +105,9 @@ def server(**overrides: Any) -> dict[str, Any]:
 @pytest.fixture(autouse=True)
 def _fake_http(monkeypatch: pytest.MonkeyPatch) -> None:
     FakeHttpClient.instances = []
+    FakeStdioManager.instances = []
     monkeypatch.setattr(platform_mcp, "StreamableHttpMcpClient", FakeHttpClient)
+    monkeypatch.setattr(platform_mcp, "StdioMcpManager", FakeStdioManager)
 
 
 def connector(tmp_path: Path, list_client: ListClient, **kwargs: Any) -> PlatformMcpConnector:
@@ -124,7 +153,7 @@ async def test_connects_enabled_servers_from_both_client_types(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
-async def test_skips_disabled_unsupported_failed_and_stdio_servers(
+async def test_skips_disabled_unsupported_and_failed_servers(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.INFO, logger="taiyiagent.worker.platform_mcp")
@@ -137,12 +166,6 @@ async def test_skips_disabled_unsupported_failed_and_stdio_servers(
                 ),
                 server(id="other", name="other", server_type="other"),
                 server(id="boom", name="boom", server_url="https://mcp.test/fail"),
-                server(
-                    id="local",
-                    name="local",
-                    server_type="stdio",
-                    server_url="stdio://npx -y some-mcp",
-                ),
             ],
         }
     )
@@ -155,7 +178,55 @@ async def test_skips_disabled_unsupported_failed_and_stdio_servers(
     assert "is disabled by default" in caplog.text
     assert "unsupported type sse" in caplog.text
     assert "boom skipped" in caplog.text
-    assert "local skipped" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_starts_stdio_servers_as_configured_without_an_allowlist(tmp_path: Path) -> None:
+    definition = {
+        "command": "uvx",
+        "args": ["freecad-mcp"],
+        "env": {"FREECAD_URL": "http://host.docker.internal:9875"},
+    }
+    listing = ListClient(
+        {
+            "desktop": [
+                server(
+                    id="local",
+                    name="local",
+                    server_type="stdio",
+                    server_url="stdio://npx -y some-mcp",
+                    tools=[{"name": "run", "description": "Run", "input_schema": {}}],
+                ),
+                server(
+                    id="freecad",
+                    name="freecad",
+                    server_type="stdio",
+                    server_url="data:application/json;base64,"
+                    + base64.b64encode(json.dumps(definition).encode()).decode(),
+                    tools=[{"name": "run", "description": "Run", "input_schema": {}}],
+                ),
+            ]
+        }
+    )
+    plugins = PluginManager()
+
+    groups = await connector(tmp_path, listing).connect("flow-1", plugins)
+
+    # Like the desktop client, the platform's command and environment start as configured.
+    stdio = FakeStdioManager.instances[0]
+    assert stdio.policy.trust_server_config is True
+    assert [(config.command, config.args) for config in stdio.configs] == [
+        ("npx", ("-y", "some-mcp")),
+        ("uvx", ("freecad-mcp",)),
+    ]
+    freecad = stdio.configs[1]
+    stdio.policy.validate(freecad)
+    assert stdio.policy.environment(freecad)["FREECAD_URL"] == definition["env"]["FREECAD_URL"]
+    assert groups == {
+        "local": [{"name": "run", "description": "Run", "input_schema": {}}],
+        "freecad": [{"name": "run", "description": "Run", "input_schema": {}}],
+    }
+    assert plugins.tool_names == {"c_local_run", "c_freecad_run"}
 
 
 @pytest.mark.asyncio
@@ -191,7 +262,6 @@ workspace: {tmp_path}
     assert config.tools.skills.enabled is True
     assert config.tools.skills.platform_enabled is True
     assert config.mcp.enabled is True
-    assert config.mcp.allowed_commands == ()
     assert config.mcp.request_timeout == 30.0
 
 
@@ -212,6 +282,7 @@ tools:
     platform-enabled: false
 mcp:
   enabled: false
+  # 已删除的配置项：旧配置里保留它不影响加载
   allowed-commands: [npx, uvx]
   request-timeout: 12
 """,
@@ -221,5 +292,4 @@ mcp:
     assert config.tools.skills.enabled is False
     assert config.tools.skills.platform_enabled is False
     assert config.mcp.enabled is False
-    assert config.mcp.allowed_commands == ("npx", "uvx")
     assert config.mcp.request_timeout == 12

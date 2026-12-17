@@ -208,6 +208,7 @@ stdio 形态会在你的机器上启动一个可执行程序，并把模型生�
 
 - **命令默认全部拒绝**：`command` 必须精确出现在 `allowed_commands` 中。
 - **显式环境变量默认全部拒绝**：`env` 中的每个键都必须在 `allowed_environment` 中。
+- **配置来自可信来源时可免白名单**：`trust_server_config=True` 表示服务配置来自应用信任的来源，命令与环境变量不再逐项放行；其余限制照常生效。Worker 自动装配平台 MCP 服务时使用这一方式，与桌面端按平台配置原样启动一致。
 - **不经过 shell**：命令与参数直接交给 `create_subprocess_exec`，不解释引号、转义、管道或重定向。
 - **环境变量最小化**：子进程只继承 `HOME`、`LOGNAME`、`PATH`、`SHELL`、`TERM`、`USER`（存在时）与已放行的显式变量，其余一律不传。
 - **工作目录限定在 workspace 内**：`cwd` 未指定时为 policy 的 `workspace`；指定时必须解析到 workspace 之内的已存在目录。这是应用层路径约束，不是操作系统沙盒，已放行的程序仍拥有当前系统用户的全部权限。
@@ -219,6 +220,7 @@ stdio 形态会在你的机器上启动一个可执行程序，并把模型生�
 | `workspace` | 必填 | 工作目录约束的根 |
 | `allowed_commands` | 空 | 允许启动的命令名 |
 | `allowed_environment` | 空 | 允许传入的环境变量名 |
+| `trust_server_config` | `False` | 服务配置来自可信来源，命令与环境变量免白名单 |
 | `inherited_environment` | `HOME`、`LOGNAME`、`PATH`、`SHELL`、`TERM`、`USER` | 从当前进程继承的变量名 |
 | `max_servers` | `16` | 管理器同时持有的子进程数 |
 | `max_arguments` | `64` | 参数个数上限 |

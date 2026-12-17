@@ -365,6 +365,16 @@ def test_stdio_policy_defaults_and_sensitive_representation(tmp_path: Path) -> N
     assert "secret" not in str(McpError("request __TOKEN__=secret failed"))
 
 
+def test_stdio_policy_trusted_config_skips_the_allowlists(tmp_path: Path) -> None:
+    policy = StdioMcpPolicy(workspace=tmp_path, trust_server_config=True)
+    config = _config(command="uvx", args=("freecad-mcp",), env={"FREECAD_URL": "http://host:9875"})
+
+    policy.validate(config)
+    assert policy.environment(config)["FREECAD_URL"] == "http://host:9875"
+    with pytest.raises(ConfigurationError, match="argument limits"):
+        policy.validate(_config(args=("x" * 16_385,)))
+
+
 def test_stdio_policy_rejects_symlink_escape(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()

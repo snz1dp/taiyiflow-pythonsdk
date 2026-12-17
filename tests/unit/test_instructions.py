@@ -1,17 +1,106 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
+import httpx
+import pytest
+import respx
+
+from taiyiagent import ChatRequest, TaiyiAgent
 from taiyiagent.instructions import (
     MAX_FILE_SIZE,
     MAX_TOTAL_SIZE,
     load_client_instructions,
+    merge_client_instructions,
 )
+from taiyiagent.models import StreamProtocol
+
+BASE = "https://example.test"
 
 
 def write(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
+
+
+def test_merge_returns_the_text_when_nothing_precedes_it(tmp_path: Path) -> None:
+    assert merge_client_instructions(None, "hint") == "hint"
+    assert merge_client_instructions("", "hint") == "hint"
+    assert merge_client_instructions("  \n", "hint") == "hint"
+
+
+def test_merge_appends_to_plain_text_and_to_the_package() -> None:
+    assert merge_client_instructions("policy", "hint") == "policy\n\nhint"
+    header = "[Instructions from AGENTS.md]"
+    package = {"layers": [{"filePath": "AGENTS.md"}], "merged": f"{header}\npolicy"}
+    merged = merge_client_instructions(package, "hint")
+    assert merged["layers"] == package["layers"]
+    assert merged["merged"] == f"{header}\npolicy\n\nhint"
+    assert package["merged"].endswith("policy")
+    assert merge_client_instructions({"layers": []}, "hint") == {"layers": [], "merged": "hint"}
+
+
+def test_merge_leaves_an_unexpected_shape_untouched() -> None:
+    assert merge_client_instructions(["unexpected"], "hint") == ["unexpected"]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_agent_sends_extra_instructions_as_client_instructions(tmp_path: Path) -> None:
+    respx.get(BASE + "/api/v1/run/flow/metadata").mock(
+        return_value=httpx.Response(200, json={"id": "flow", "features": []})
+    )
+    agent = TaiyiAgent(
+        base_url=BASE,
+        api_key="secret",
+        stream_protocol=StreamProtocol.SSE,
+        identity_path=tmp_path / "client-id",
+        enable_builtin_tools=False,
+        flow_id="flow",
+    )
+    session = agent.session("session-1")
+    try:
+        plain = ChatRequest(input_value="hello", session_id="session-1")
+        await agent._prepare_tool_supply(session, plain)
+        assert plain.client_instructions is None
+
+        agent.extra_client_instructions = "deliver hint"
+        hinted = ChatRequest(input_value="hello", session_id="session-1")
+        await agent._prepare_tool_supply(session, hinted)
+        assert hinted.client_instructions == "deliver hint"
+        assert hinted.input_value == "hello"
+    finally:
+        await agent.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_agent_appends_extra_instructions_after_instruction_files(tmp_path: Path) -> None:
+    respx.get(BASE + "/api/v1/run/flow/metadata").mock(
+        return_value=httpx.Response(200, json={"id": "flow", "features": []})
+    )
+    project = tmp_path / "project"
+    write(project / "AGENTS.md", "agents policy")
+    agent = TaiyiAgent(
+        base_url=BASE,
+        api_key="secret",
+        stream_protocol=StreamProtocol.SSE,
+        identity_path=tmp_path / "client-id",
+        enable_builtin_tools=False,
+        flow_id="flow",
+        instruction_directories=[project],
+    )
+    agent.extra_client_instructions = "deliver hint"
+    session = agent.session("session-1")
+    try:
+        request = ChatRequest(input_value="hello", session_id="session-1")
+        await agent._prepare_tool_supply(session, request)
+        package: Any = request.client_instructions
+        assert [layer["filePath"] for layer in package["layers"]] == ["AGENTS.md"]
+        assert package["merged"].endswith("agents policy\n\ndeliver hint")
+    finally:
+        await agent.aclose()
 
 
 def test_loader_is_opt_in_and_returns_none_without_content(tmp_path: Path) -> None:

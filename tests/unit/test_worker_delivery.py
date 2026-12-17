@@ -200,7 +200,7 @@ async def test_deliver_file_rejects_invalid_arguments(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_todo_result_carries_files_and_the_prompt_hint(tmp_path: Path) -> None:
+async def test_todo_result_carries_files_and_leaves_the_input_untouched(tmp_path: Path) -> None:
     report = tmp_path / "report.md"
     report.write_text("done", encoding="utf-8")
     uploads = Recorder()
@@ -229,7 +229,8 @@ async def test_todo_result_carries_files_and_the_prompt_hint(tmp_path: Path) -> 
     handler = AgentSessionTaskHandlerFor(agent)
     result = await run(handler, todo())
     assert result["files"] == [{"file_path": "/remote/report.md", "name": "report.md", "size": 4}]
-    assert session.requests[0].input_value.endswith(DELIVER_PROMPT_HINT)
+    # The delivery hint travels in client_instructions, never in the user's message.
+    assert DELIVER_PROMPT_HINT not in session.requests[0].input_value
     await handler.aclose()
 
 

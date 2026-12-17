@@ -294,9 +294,6 @@ class WorkerSkillsConfig:
 @dataclass(frozen=True)
 class WorkerMcpConfig:
     enabled: bool = True
-    # Stdio servers are user-created via-client configuration, so the Worker
-    # only launches commands named here; everything else is skipped with a log.
-    allowed_commands: tuple[str, ...] = ()
     request_timeout: float = 30.0
 
     def __post_init__(self) -> None:
@@ -844,7 +841,6 @@ def _mcp(values: dict[str, object]) -> WorkerMcpConfig:
     section = _section(values, "mcp")
     return WorkerMcpConfig(
         enabled=_boolean_value(section.get("enabled"), True),
-        allowed_commands=_strings(section.get("allowed_commands")),
         request_timeout=_number(section, "request_timeout", 30.0),
     )
 

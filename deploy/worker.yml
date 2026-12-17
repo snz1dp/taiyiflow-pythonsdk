@@ -120,9 +120,7 @@ tools:
 # 支持 stdio 与 streamable HTTP，SSE/other 类型跳过）。支持环境变量注入。
 mcp:
   enabled: ${TAIYIFLOW_MCP_ENABLED:true}
-  # 【不 ENV 化】安全白名单：stdio 服务由用户在平台自建，Worker 只启动命令名在此列表内的服务，
-  # 其余 stdio 服务跳过并记日志；留空表示不启动任何 stdio 服务。
-  allowed-commands: []
+  # stdio 服务按平台上的配置原样启动（与桌面端一致），不另设命令白名单。
   request-timeout: ${TAIYIFLOW_MCP_REQUEST_TIMEOUT:30}
 health_check:
   # Port 0 disables the endpoint. Inside a container the default 127.0.0.1 is not

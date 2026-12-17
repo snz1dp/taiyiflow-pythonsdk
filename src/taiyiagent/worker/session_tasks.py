@@ -13,7 +13,7 @@ from ..collaboration import ResumeRequest, TaskDispatch
 from ..errors import ConfigurationError, SessionConflictError, ToolExecutionError, redact
 from ..hooks import StreamHook, maybe_await
 from ..models import ChatRequest, ResumableCheckpoint, SessionState, StreamEvent, ToolCall
-from ..plugins import DELIVER_PROMPT_HINT, ToolExecutionContext
+from ..plugins import ToolExecutionContext
 from ..session import EXECUTING_STATES, AgentSession, SessionStream
 from ..tools import InMemoryReportOutbox, OutboxType
 from ..transport import JsonObject, JsonValue
@@ -1174,11 +1174,7 @@ class AgentSessionTaskHandler:
         read-only same-owner probe; the user form carries a raw userid and is
         never forwarded. A failed or inconclusive probe never blocks the task.
         """
-        # The deliver_file tool exists only where the Worker attached a FileDelivery.
-        input_value = task.input_value
-        if getattr(self.agent_for(task.flow_id), "file_delivery", None) is not None:
-            input_value = f"{input_value}\n\n{DELIVER_PROMPT_HINT}"
-        request = ChatRequest(input_value=input_value)
+        request = ChatRequest(input_value=task.input_value)
         if task.files:
             request.input_files = list(task.files)
         mode = task.request_mode.strip()

@@ -122,6 +122,9 @@ class StdioMcpPolicy:
     workspace: Path
     allowed_commands: frozenset[str] = frozenset()
     allowed_environment: frozenset[str] = frozenset()
+    # The configuration comes from a source the application trusts (the platform's
+    # own server definitions), so its command and environment variables need no allowlist.
+    trust_server_config: bool = False
     inherited_environment: frozenset[str] = frozenset(
         {"HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER"}
     )
@@ -148,13 +151,15 @@ class StdioMcpPolicy:
             raise ConfigurationError("Stdio MCP stop_timeout must not be negative")
 
     def validate(self, config: StdioMcpServerConfig) -> None:
-        if config.command not in self.allowed_commands:
+        if not self.trust_server_config and config.command not in self.allowed_commands:
             raise ConfigurationError("Stdio MCP command is not allowed")
         if len(config.args) > self.max_arguments or any(
             len(value) > self.max_argument_chars for value in config.args
         ):
             raise ConfigurationError("Stdio MCP argument limits exceeded")
-        if any(name not in self.allowed_environment for name in config.env):
+        if not self.trust_server_config and any(
+            name not in self.allowed_environment for name in config.env
+        ):
             raise ConfigurationError("Stdio MCP environment variable is not allowed")
         self.working_directory(config)
 
@@ -175,7 +180,9 @@ class StdioMcpPolicy:
             name: os.environ[name] for name in self.inherited_environment if name in os.environ
         }
         environment.update(
-            (name, value) for name, value in config.env.items() if name in self.allowed_environment
+            (name, value)
+            for name, value in config.env.items()
+            if self.trust_server_config or name in self.allowed_environment
         )
         return environment
 
