@@ -67,4 +67,4 @@ USER taiyiflow
 EXPOSE 8081
 VOLUME ["/var/lib/taiyiflow/worker", "/var/lib/taiyiflow/state"]
 STOPSIGNAL SIGTERM
-ENTRYPOINT ["taiyiflow-worker"]
+ENTRYPOINT ["taiyiagent-worker"]
