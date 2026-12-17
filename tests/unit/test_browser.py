@@ -16,7 +16,7 @@ from taiyiagent.browser import (
     BrowserSettings,
     register_browser_tools,
 )
-from taiyiagent.browser.runtime import DOM_GENERATION_SCRIPT
+from taiyiagent.browser.runtime import BROWSER_RUNTIME_MISSING, DOM_GENERATION_SCRIPT
 from taiyiagent.models import ToolCall
 from taiyiagent.plugins import PluginManager, ToolExecutionContext
 from taiyiagent.transport import RestClient
@@ -295,6 +295,27 @@ async def test_launch_failure_reports_cause_and_backoff_names_last_failure(
             r"last failure: Executable doesn't exist at /opt/pw-browsers/chrome",
             backed.error,
         )
+    finally:
+        await plugins.aclose()
+
+
+async def test_missing_playwright_names_the_rebuild_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    def missing(name: str) -> Any:
+        raise ModuleNotFoundError("No module named 'playwright'", name="playwright")
+
+    import taiyiagent.browser.runtime as module
+
+    monkeypatch.setattr(module, "import_module", missing)
+    plugins = PluginManager()
+    browser = runtime()
+    browser.register(plugins)
+    try:
+        failed = await execute(plugins, "tabs_create")
+        assert not failed.success
+        assert failed.error == BROWSER_RUNTIME_MISSING
+        assert "--build-arg INSTALL_CHROMIUM=true" in failed.error
+        backed = await execute(plugins, "tabs_create")
+        assert backed.error.endswith("last failure: " + BROWSER_RUNTIME_MISSING)
     finally:
         await plugins.aclose()
 

@@ -31,6 +31,10 @@ LOGIN_GATE_HINT = (
     "说明原因并附上该页面地址，等用户完成后再继续。"
 )
 SSO_LOGIN_URL_RETRY_SECONDS = 30.0
+BROWSER_RUNTIME_MISSING = (
+    "Worker 镜像未安装浏览器依赖（缺少 playwright 包）：请加 "
+    "--build-arg INSTALL_CHROMIUM=true 重新构建 Worker 镜像，再重新部署"
+)
 
 PREFIX = "taiyiflow-in-chrome__"
 DOM_GENERATION_SCRIPT = """(()=>{if(!window.__taiyiflowDomGeneration){
@@ -816,6 +820,15 @@ class BrowserRuntime:
             self._last_connection_error = None
         except asyncio.CancelledError:
             raise
+        except ModuleNotFoundError as exc:
+            self._next_connection_attempt = now + 30
+            if exc.name and exc.name.partition(".")[0] == "playwright":
+                self._last_connection_error = BROWSER_RUNTIME_MISSING
+                raise RuntimeError(BROWSER_RUNTIME_MISSING) from exc
+            self._last_connection_error = self._failure_reason(exc)
+            raise RuntimeError(
+                "Unable to start fixed local Chromium: " + self._last_connection_error
+            ) from exc
         except Exception as exc:
             self._next_connection_attempt = now + 30
             self._last_connection_error = self._failure_reason(exc)
