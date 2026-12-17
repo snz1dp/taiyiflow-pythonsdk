@@ -114,6 +114,7 @@ def build_worker(config: WorkerConfig, secrets: Mapping[str, str]) -> DigitalWor
         subtask_max_parallelism=config.tools.subtask.max_parallelism,
         subtask_timeout=config.tools.subtask.timeout,
         skills=config.tools.skills,
+        mcp=config.mcp,
         browser_settings=config.tools.browser.create_settings(secrets),
         request_defaults=config.request.create_defaults(),
         instruction_directories=config.request.instruction_directories,

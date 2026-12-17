@@ -116,6 +116,82 @@ async def test_todo_without_request_mode_keeps_the_agent_default() -> None:
 
 
 @pytest.mark.asyncio
+async def test_todo_run_options_are_applied_to_the_chat_request() -> None:
+    session = ScriptedSession([event("message", chunk="ok"), event("close", reason="done")])
+    handler = AgentSessionTaskHandler(lambda flow_id: agent_for(session))
+    options = {
+        "reasoning": True,
+        "thinking_effort": "high",
+        "model": " gpt-x ",
+        "internet_search": True,
+        "knowledge_scopes": ["kb-1"],
+        "knowledge_docs": [],
+    }
+    # The backend flattens the options onto command_payload itself (no run_options sub-object).
+    command: dict[str, object] = {
+        "schema_version": 1,
+        "prompt": "整理会议纪要",
+        "request_mode": "agent",
+        "flow_id": "flow-1",
+    }
+    command.update(options)
+    await run(handler, todo(command_payload=command))
+    request = session.requests[0]
+    assert request.reasoning_enabled is True
+    assert request.thinking_effort == "high"
+    assert request.model_key == "gpt-x"
+    assert request.internet_search is True
+    assert request.knowledge_scopes == ["kb-1"]
+    assert request.knowledge_docs is None
+    wire = request.to_wire()
+    assert wire["thinking_effort"] == "high"
+    assert wire["model"] == "gpt-x"
+    await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_todo_run_options_ignore_invalid_values() -> None:
+    session = ScriptedSession([event("message", chunk="ok"), event("close", reason="done")])
+    handler = AgentSessionTaskHandler(lambda flow_id: agent_for(session))
+    options = {
+        "reasoning": "yes",
+        "thinking_effort": "extreme",
+        "model": "  ",
+        "internet_search": 1,
+    }
+    await run(handler, todo(command_payload=options))
+    request = session.requests[0]
+    assert request.reasoning_enabled is None
+    assert request.thinking_effort is None
+    assert request.model_key is None
+    assert request.internet_search is None
+    await handler.aclose()
+
+
+def test_todo_run_options_are_parsed_from_the_payload() -> None:
+    # The options ride as top-level keys of the dispatch, next to the other dispatch fields.
+    task = todo(
+        command_payload={
+            "schema_version": 1,
+            "prompt": "整理会议纪要",
+            "request_mode": "agent",
+            "reasoning": True,
+            "model": "gpt-x",
+            "knowledge_scopes": ["kb-1", ""],
+            "knowledge_docs": "doc-1",
+        }
+    )
+    # Blank scope entries and a string where a list is expected are both dropped; dispatch
+    # fields that are not run options are ignored.
+    assert task.run_options == {"reasoning": True, "model": "gpt-x"}
+    assert todo().run_options == {}
+    assert todo(command_payload={"prompt": "x"}).run_options == {}
+    assert todo(
+        command_payload={"internet_search": False, "knowledge_docs": ["doc-1"]}
+    ).run_options == {"internet_search": False, "knowledge_docs": ["doc-1"]}
+
+
+@pytest.mark.asyncio
 async def test_todo_rejects_an_unsupported_request_mode_before_any_stream() -> None:
     session = ScriptedSession([event("message", chunk="ok"), event("close", reason="done")])
     handler = AgentSessionTaskHandler(lambda flow_id: agent_for(session))

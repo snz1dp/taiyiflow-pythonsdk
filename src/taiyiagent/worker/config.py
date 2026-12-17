@@ -276,8 +276,8 @@ class WorkerOutboxConfig:
 
 @dataclass(frozen=True)
 class WorkerSkillsConfig:
-    enabled: bool = False
-    platform_enabled: bool = False
+    enabled: bool = True
+    platform_enabled: bool = True
     workspace_dir: Path | None = None
     user_dir: Path | None = None
     compat_dir: Path | None = None
@@ -289,6 +289,19 @@ class WorkerSkillsConfig:
     def __post_init__(self) -> None:
         if self.sync_mode is not SkillSyncMode.DISABLED:
             raise ConfigurationError("Only skills.sync-mode=DISABLED is supported by the runtime")
+
+
+@dataclass(frozen=True)
+class WorkerMcpConfig:
+    enabled: bool = True
+    # Stdio servers are user-created via-client configuration, so the Worker
+    # only launches commands named here; everything else is skipped with a log.
+    allowed_commands: tuple[str, ...] = ()
+    request_timeout: float = 30.0
+
+    def __post_init__(self) -> None:
+        if self.request_timeout <= 0:
+            raise ConfigurationError("mcp.request-timeout must be positive")
 
 
 @dataclass(frozen=True)
@@ -416,6 +429,7 @@ class WorkerConfig:
     state_dir: Path | None = None
     outbox: WorkerOutboxConfig = field(default_factory=WorkerOutboxConfig)
     tools: WorkerToolsConfig = field(default_factory=WorkerToolsConfig)
+    mcp: WorkerMcpConfig = field(default_factory=WorkerMcpConfig)
 
     def __post_init__(self) -> None:
         if not self.base_url.strip():
@@ -510,6 +524,7 @@ class WorkerConfig:
                 state_dir=_path(values.get("state_dir")),
                 outbox=_outbox(values),
                 tools=_tools(values),
+                mcp=_mcp(values),
             )
         except (TypeError, ValueError) as exc:
             if isinstance(exc, ConfigurationError):
@@ -825,6 +840,15 @@ def _outbox(values: dict[str, object]) -> WorkerOutboxConfig:
     )
 
 
+def _mcp(values: dict[str, object]) -> WorkerMcpConfig:
+    section = _section(values, "mcp")
+    return WorkerMcpConfig(
+        enabled=_boolean_value(section.get("enabled"), True),
+        allowed_commands=_strings(section.get("allowed_commands")),
+        request_timeout=_number(section, "request_timeout", 30.0),
+    )
+
+
 def _tools(values: dict[str, object]) -> WorkerToolsConfig:
     section = _section(values, "tools")
     skills = _section(section, "skills")
@@ -846,8 +870,8 @@ def _tools(values: dict[str, object]) -> WorkerToolsConfig:
             enabled=_boolean_value(request_user_action.get("enabled"), False)
         ),
         skills=WorkerSkillsConfig(
-            enabled=_boolean_value(skills.get("enabled"), False),
-            platform_enabled=_boolean_value(skills.get("platform_enabled"), False),
+            enabled=_boolean_value(skills.get("enabled"), True),
+            platform_enabled=_boolean_value(skills.get("platform_enabled"), True),
             workspace_dir=_path(skills.get("workspace_dir")),
             user_dir=_path(skills.get("user_dir")),
             compat_dir=_path(skills.get("compat_dir")),

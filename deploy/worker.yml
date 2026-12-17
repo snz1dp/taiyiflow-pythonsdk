@@ -95,8 +95,9 @@ tools:
   # 媒体理解开关。支持环境变量注入。
   media: ${TAIYIFLOW_MEDIA:false}
   skills:
-    enabled: ${TAIYIFLOW_SKILLS_ENABLED:false}
-    platform-enabled: ${TAIYIFLOW_SKILLS_PLATFORM_ENABLED:false}
+    # Worker 自动装配服务端技能（派发对话不携带技能信息）。支持环境变量注入。
+    enabled: ${TAIYIFLOW_SKILLS_ENABLED:true}
+    platform-enabled: ${TAIYIFLOW_SKILLS_PLATFORM_ENABLED:true}
     # 【不 ENV 化】列表结构，按技能名显式声明。
     default-names: []
     sync-mode: ${TAIYIFLOW_SKILLS_SYNC_MODE:DISABLED}
@@ -115,6 +116,14 @@ tools:
   # gated on the platform's feature_flags.support_suspend; unsupported platforms degrade.
   request-user-action:
     enabled: ${TAIYIFLOW_REQUEST_USER_ACTION_ENABLED:false}
+# 平台 MCP 自动装配（Worker 取代桌面端，会话建立时按服务端配置连接 via_client 服务；
+# 支持 stdio 与 streamable HTTP，SSE/other 类型跳过）。支持环境变量注入。
+mcp:
+  enabled: ${TAIYIFLOW_MCP_ENABLED:true}
+  # 【不 ENV 化】安全白名单：stdio 服务由用户在平台自建，Worker 只启动命令名在此列表内的服务，
+  # 其余 stdio 服务跳过并记日志；留空表示不启动任何 stdio 服务。
+  allowed-commands: []
+  request-timeout: ${TAIYIFLOW_MCP_REQUEST_TIMEOUT:30}
 health_check:
   # Port 0 disables the endpoint. Inside a container the default 127.0.0.1 is not
   # reachable through a published port, so bind all interfaces and restrict exposure

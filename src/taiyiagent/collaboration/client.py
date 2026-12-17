@@ -103,6 +103,7 @@ class CollaborationPlugin:
         client_type: str = "text",
         device_name: str = "",
         rest_poster: RestPoster | None = None,
+        on_unauthorized: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         if device_name and not device_name.strip():
             raise ConfigurationError("device_name must not be blank when provided")
@@ -136,6 +137,7 @@ class CollaborationPlugin:
         self._last_connection_error: str | None = None
         self._read_sync_seen = False
         self._credential_headers = dict(credential_headers or {})
+        self._on_unauthorized = on_unauthorized
         self._heartbeat_interval = heartbeat_interval
         self._inbound_silence_timeout = inbound_silence_timeout
         self._reconnect_delay = reconnect_delay
@@ -600,6 +602,7 @@ class CollaborationPlugin:
                 if self._running:
                     log.warning("Collaboration connection failed: %s", redact(exc))
                     self._last_connection_error = connection_error_summary(exc)
+                    await self._refresh_rejected_handshake(exc)
             finally:
                 was_connected = self._connected
                 self._connected = False
@@ -616,6 +619,18 @@ class CollaborationPlugin:
                 delay = self.reconnect_delay_seconds(self._reconnect_attempts)
                 self._reconnect_attempts += 1
                 await asyncio.sleep(delay)
+
+    async def _refresh_rejected_handshake(self, error: BaseException) -> None:
+        """握手被 401 拒绝说明令牌已过期，先换牌再重连；否则空闲的 Worker 没有别的触发点。"""
+        response = getattr(error, "response", None)
+        if self._on_unauthorized is None or getattr(response, "status_code", None) != 401:
+            return
+        try:
+            await self._on_unauthorized()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("Collaboration credential refresh failed: %s", redact(exc))
 
     async def _heartbeat_loop(self) -> None:
         while self._running:

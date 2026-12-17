@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 
 from ..transport.capabilities import JsonObject
 
@@ -32,6 +33,9 @@ class TaskDispatch:
     source_principal_id: str = ""
     # Dispatch attachments (command_payload.files), passed through to input_files.
     files: tuple[str, ...] | None = None
+    # Dispatch run options (reasoning, thinking_effort, model, internet_search,
+    # knowledge_scopes) keyed like the chat request; empty when none were sent.
+    run_options: JsonObject = field(default_factory=dict)
 
     @classmethod
     def from_payload(cls, payload: JsonObject, task_type: str) -> TaskDispatch:
@@ -66,6 +70,7 @@ class TaskDispatch:
             source_principal_type=_text(payload, "source_principal_type"),
             source_principal_id=_text(payload, "source_principal_id"),
             files=_files(command.get("files")),
+            run_options=_run_options(command),
         )
 
 
@@ -159,6 +164,36 @@ def _files(value: object) -> tuple[str, ...] | None:
         return None
     files = tuple(item.strip() for item in value if isinstance(item, str) and item.strip())
     return files or None
+
+
+_RUN_OPTION_KEYS = (
+    "reasoning",
+    "thinking_effort",
+    "model",
+    "internet_search",
+    "knowledge_scopes",
+    "knowledge_docs",
+)
+
+
+def _run_options(value: object) -> JsonObject:
+    if not isinstance(value, Mapping):
+        return {}
+    options: JsonObject = {}
+    for key in _RUN_OPTION_KEYS:
+        item = value.get(key)
+        if key in ("reasoning", "internet_search") and isinstance(item, bool):
+            options[key] = item
+        elif key in ("thinking_effort", "model") and isinstance(item, str) and item.strip():
+            options[key] = item
+        elif (
+            key in ("knowledge_scopes", "knowledge_docs")
+            and isinstance(item, list)
+            and item
+            and all(isinstance(entry, str) and entry.strip() for entry in item)
+        ):
+            options[key] = list(item)
+    return options
 
 
 def _text(payload: JsonObject, field: str) -> str:

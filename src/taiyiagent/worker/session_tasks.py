@@ -10,10 +10,10 @@ from typing import Literal, cast
 
 from ..agent import TaiyiAgent
 from ..collaboration import ResumeRequest, TaskDispatch
-from ..errors import ConfigurationError, SessionConflictError, ToolExecutionError
+from ..errors import ConfigurationError, SessionConflictError, ToolExecutionError, redact
 from ..hooks import StreamHook, maybe_await
 from ..models import ChatRequest, ResumableCheckpoint, SessionState, StreamEvent, ToolCall
-from ..plugins import ToolExecutionContext
+from ..plugins import DELIVER_PROMPT_HINT, ToolExecutionContext
 from ..session import EXECUTING_STATES, AgentSession, SessionStream
 from ..tools import InMemoryReportOutbox, OutboxType
 from ..transport import JsonObject, JsonValue
@@ -181,6 +181,26 @@ def _strip_think(text: str) -> str:
             break
         cursor = close_index + len(_THINK_CLOSE_TAG)
     return "\n\n".join(visible)
+
+
+def _apply_run_options(request: ChatRequest, options: Mapping[str, object]) -> None:
+    """Copy dispatch run options onto the chat request; absent keys keep defaults."""
+    reasoning = options.get("reasoning")
+    if isinstance(reasoning, bool):
+        request.reasoning_enabled = reasoning
+    effort = options.get("thinking_effort")
+    if isinstance(effort, str) and effort.strip() in {"low", "medium", "high"}:
+        request.thinking_effort = cast(Literal["low", "medium", "high"], effort.strip())
+    model = options.get("model")
+    if isinstance(model, str) and model.strip():
+        request.model_key = model.strip()
+    internet_search = options.get("internet_search")
+    if isinstance(internet_search, bool):
+        request.internet_search = internet_search
+    for key in ("knowledge_scopes", "knowledge_docs"):
+        values = options.get(key)
+        if isinstance(values, list) and values and all(isinstance(item, str) for item in values):
+            setattr(request, key, list(values))
 
 
 def _schedule_summary(text: str) -> str:
@@ -794,6 +814,17 @@ class AgentSessionTaskHandler:
         except Exception:
             log.warning("Failed to title schedule session %s", session_id, exc_info=True)
 
+    async def _connect_platform_mcp(self, agent: TaiyiAgent, flow_id: str) -> None:
+        connector = getattr(agent, "platform_mcp", None)
+        if connector is None:
+            return
+        try:
+            agent.client_tool_groups = await connector.connect(flow_id, agent.plugins)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("Platform MCP assembly skipped: %s", redact(exc))
+
     async def _run(
         self,
         execution: _SessionExecution,
@@ -809,14 +840,22 @@ class AgentSessionTaskHandler:
         segments = _TextSegments()
         stream: SessionStream | None = None
         waiting_notified = False
+        agent = self.agent_for(task.flow_id)
+        delivery = getattr(agent, "file_delivery", None) if task.task_kind == "todo" else None
+        delivery_started = False
         try:
             # Registration replays a pending cancel; re-check before opening the stream
             # so a cancel that arrived during preparation is never lost.
             if control.cancel_requested:
                 raise TaskCancelledError
+            await self._connect_platform_mcp(agent, task.flow_id)
             request = await self._chat_request(task, request_type=request_type)
             stream = session.chat(request)
             while True:
+                if delivery is not None and not delivery_started and session.session_id:
+                    delivery_started = True
+                    workspace = agent.workspace_for(task.flow_id, session.session_id)
+                    delivery.begin(session.session_id, task.flow_id, workspace)
                 if control.cancel_requested:
                     # Covers a cancel that slipped between the pre-start check and chat().
                     if session.state in _ACTIVE_STATES:
@@ -891,13 +930,21 @@ class AgentSessionTaskHandler:
                         f"Agent session ended in state {session.state.value}"
                         + (f": {detail}" if detail else "")
                     )
-                return {
+                result: JsonValue = {
                     "session_id": session.session_id,
                     "run_id": session.run_context.run_id,
                     "text": _strip_think(segments.full_text),
                     "last_text": segments.last_text,
                 }
+                if delivery is not None and delivery_started:
+                    files = await delivery.flush(session.session_id)
+                    delivery_started = False
+                    if files:
+                        result["files"] = files
+                return result
         finally:
+            if delivery is not None and delivery_started:
+                delivery.discard(session.session_id)
             control.invalidate()
             if stream is not None and not control.detached:
                 # A detached run keeps its server-side state untouched;
@@ -1118,7 +1165,11 @@ class AgentSessionTaskHandler:
         read-only same-owner probe; the user form carries a raw userid and is
         never forwarded. A failed or inconclusive probe never blocks the task.
         """
-        request = ChatRequest(input_value=task.input_value)
+        # The deliver_file tool exists only where the Worker attached a FileDelivery.
+        input_value = task.input_value
+        if getattr(self.agent_for(task.flow_id), "file_delivery", None) is not None:
+            input_value = f"{input_value}\n\n{DELIVER_PROMPT_HINT}"
+        request = ChatRequest(input_value=input_value)
         if task.files:
             request.input_files = list(task.files)
         mode = task.request_mode.strip()
@@ -1128,6 +1179,7 @@ class AgentSessionTaskHandler:
             request.request_type = cast(Literal["ask", "plan", "agent"], mode)
         if task.child_run_id.strip():
             request.run_id = task.child_run_id
+        _apply_run_options(request, task.run_options)
         actor = task.source_principal_id.strip()
         own = self._session_principal_id() if self._session_principal_id is not None else None
         if task.source_principal_type == "agent" and actor and actor != (own or ""):

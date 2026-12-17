@@ -3,6 +3,7 @@ from pathlib import Path
 
 from ..transport.config import FlowMetadata
 from ..transport.rest import RestClient
+from .delivery import DELIVER_FILE_TOOL, DELIVER_PROMPT_HINT, FileDelivery
 from .files import FilePlugin
 from .interaction import RequestUserActionPlugin
 from .manager import PluginManager, ToolDefinition, ToolExecutionContext, ToolHandler
@@ -59,6 +60,9 @@ def register_builtin_plugins(
 
 __all__ = [
     "AskUserPlugin",
+    "DELIVER_FILE_TOOL",
+    "DELIVER_PROMPT_HINT",
+    "FileDelivery",
     "FilePlugin",
     "ImageUnderstandingService",
     "InteractionImage",

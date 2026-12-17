@@ -309,6 +309,7 @@ class ChatRequest(WireModel):
     request_type: Literal["ask", "agent", "plan"] | None = None
     parent_id: str | None = None
     reasoning_enabled: bool | None = Field(default=None, alias="reasoning")
+    thinking_effort: Literal["low", "medium", "high"] | None = None
     internet_search: bool | None = None
     knowledge_scopes: list[str] | str | None = None
     knowledge_docs: list[str] | str | None = None
@@ -366,6 +367,7 @@ _REQUEST_OPTION_FIELDS = (
     "output_type",
     "model_key",
     "reasoning_enabled",
+    "thinking_effort",
     "internet_search",
     "knowledge_scopes",
     "knowledge_docs",

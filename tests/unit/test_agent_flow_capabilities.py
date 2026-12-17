@@ -100,6 +100,51 @@ async def test_tool_supply_filters_and_recovery_reuses_snapshot(tmp_path: Path) 
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_platform_mcp_groups_bind_alongside_local_tools(tmp_path: Path) -> None:
+    # D9: the Worker registers platform MCP tools as c_{server}_{tool} handlers;
+    # their definitions ride in client_mcp_servers[server] next to "local".
+    respx.get(BASE + "/api/v1/run/flow/metadata").mock(
+        return_value=httpx.Response(200, json={"id": "flow", "features": []})
+    )
+    agent = make_agent(tmp_path, flow_id="flow")
+    read = ToolDefinition("read_file", "Read", {"type": "object"})
+    agent.register_tool("read_file", noop_handler, definition=read)
+    agent.register_tool("c_weather_lookup", noop_handler)
+    weather = [{"name": "lookup", "description": "Weather", "input_schema": {"type": "object"}}]
+    agent.client_tool_groups = {"weather": weather, "empty": []}
+    session = agent.session("session-1")
+    request = ChatRequest(input_value="hello", session_id="session-1")
+    try:
+        await agent._prepare_tool_supply(session, request)
+        assert request.client_mcp_servers == {"local": [read.to_json()], "weather": weather}
+        assert request.available_tools == ["c_local_read_file"]
+        assert session.run_context.client_mcp_servers == {
+            "local": [read.to_json()],
+            "weather": weather,
+        }
+    finally:
+        await agent.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_platform_mcp_groups_bind_without_local_tools(tmp_path: Path) -> None:
+    respx.get(BASE + "/api/v1/run/flow/metadata").mock(
+        return_value=httpx.Response(200, json={"id": "flow", "features": []})
+    )
+    agent = make_agent(tmp_path, flow_id="flow")
+    agent.client_tool_groups = {"weather": [{"name": "lookup", "input_schema": {"type": "object"}}]}
+    session = agent.session("session-1")
+    request = ChatRequest(input_value="hello", session_id="session-1")
+    try:
+        await agent._prepare_tool_supply(session, request)
+        assert list(request.client_mcp_servers) == ["weather"]
+    finally:
+        await agent.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_readonly_tool_supply_and_explicit_external_candidates(tmp_path: Path) -> None:
     respx.get(BASE + "/api/v1/run/flow/metadata").mock(
         return_value=httpx.Response(200, json={"id": "flow", "features": []})

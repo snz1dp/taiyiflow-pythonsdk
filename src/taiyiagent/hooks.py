@@ -161,6 +161,7 @@ MUTATING_TOOLS = {
 # (terminal_capture/terminal_read/get_sso_token) are intentionally not included.
 READONLY_TOOLS = frozenset(
     {
+        "deliver_file",
         "read_file",
         "glob_files",
         "search_files",

@@ -36,6 +36,7 @@ from .models import (
     ToolCall,
 )
 from .plugins import (
+    FileDelivery,
     MediaUnderstandingPlugin,
     PluginManager,
     RequestUserActionPlugin,
@@ -103,6 +104,7 @@ from .watchdog import StreamIdleWatchdog
 
 if TYPE_CHECKING:
     from .otel import OtelIntegration
+    from .worker.platform_mcp import PlatformMcpConnector
 
 log = logging.getLogger(__name__)
 
@@ -299,6 +301,11 @@ class TaiyiAgent:
         self.plugins = PluginManager()
         self.skill_supplier = skill_supplier
         self.default_skill_names = tuple(default_skill_names)
+        # Worker-only ledger for task output files (plugins.delivery); None for
+        # embedded agents, which never report task results.
+        self.file_delivery: FileDelivery | None = None
+        self.client_tool_groups: dict[str, list[dict[str, Any]]] = {}
+        self.platform_mcp: PlatformMcpConnector | None = None
         media_tools_enabled = (
             enable_builtin_tools if enable_media_tools is None else enable_media_tools
         )
@@ -620,7 +627,7 @@ class TaiyiAgent:
         # available_tools alone is a server-side MCP tool-ID selector and the
         # backend silently drops definition objects there (Java ToolCatalog
         # parity: {local: [definitions]} + c_local_{name} client-form names).
-        if request.client_mcp_servers is None and supply:
+        if request.client_mcp_servers is None and (supply or self.client_tool_groups):
             local_names = self.plugins.tool_names
             definitions = [
                 deepcopy(item)
@@ -629,8 +636,11 @@ class TaiyiAgent:
                 and isinstance(item.get("name"), str)
                 and item["name"] in local_names
             ]
+            servers: dict[str, Any] = {
+                name: deepcopy(group) for name, group in self.client_tool_groups.items() if group
+            }
             if definitions:
-                request.client_mcp_servers = {"local": definitions}
+                servers["local"] = definitions
                 defined = {str(item["name"]) for item in definitions}
                 passthrough = [
                     deepcopy(item)
@@ -647,6 +657,8 @@ class TaiyiAgent:
                     else f"c_local_{item['name']}"
                     for item in definitions
                 ] + passthrough
+            if servers:
+                request.client_mcp_servers = servers
         # Snapshot the finalized binding after the start-path preparation so
         # attach/resume/retry/repeat replay it verbatim (Java RunContext.begin
         # parity). The backend resume path restores client_mcp_servers from the

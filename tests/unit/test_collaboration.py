@@ -1257,6 +1257,63 @@ def test_connection_error_summary_reads_the_status_attribute_without_a_message()
 
 
 @pytest.mark.asyncio
+async def test_handshake_401_refreshes_credentials_before_reconnecting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Rejected(Exception):
+        def __init__(self) -> None:
+            super().__init__("server rejected WebSocket connection: HTTP 401")
+            self.response = SimpleNamespace(status_code=401)
+
+    tokens: list[str | None] = []
+    refreshes = 0
+
+    async def connect(url: str, **kwargs: Any) -> FakeWebSocket:
+        nonlocal refreshes
+        tokens.append(kwargs["additional_headers"].get("Authorization"))
+        if len(tokens) == 1:
+            raise Rejected()
+        assert refreshes == 1
+        return FakeWebSocket()
+
+    async def refresh() -> None:
+        nonlocal refreshes
+        refreshes += 1
+        state["token"] = "token-2"
+
+    state: dict[str, str] = {"token": "token-1"}
+    monkeypatch.setattr("taiyiagent.collaboration.client.connect", connect)
+    plugin = _plugin(access_token=lambda: state["token"], on_unauthorized=refresh)
+    await plugin.start()
+    await wait_until(lambda: refreshes == 1 and len(tokens) == 2)
+    assert tokens == ["Bearer token-1", "Bearer token-2"]
+    await plugin.aclose()
+
+
+@pytest.mark.asyncio
+async def test_handshake_401_without_a_refresh_hook_keeps_retrying(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Rejected(Exception):
+        def __init__(self) -> None:
+            super().__init__("server rejected WebSocket connection: HTTP 401")
+            self.response = SimpleNamespace(status_code=401)
+
+    attempts = 0
+
+    async def connect(url: str, **kwargs: Any) -> FakeWebSocket:
+        nonlocal attempts
+        attempts += 1
+        raise Rejected()
+
+    monkeypatch.setattr("taiyiagent.collaboration.client.connect", connect)
+    plugin = _plugin()
+    await plugin.start()
+    await wait_until(lambda: attempts >= 2)
+    await plugin.aclose()
+
+
+@pytest.mark.asyncio
 async def test_connect_failure_records_a_sanitized_summary(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

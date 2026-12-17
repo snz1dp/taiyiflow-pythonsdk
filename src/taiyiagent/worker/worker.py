@@ -29,6 +29,7 @@ from ..errors import (
 )
 from ..hooks import PermissionHook, PermissionPolicy, maybe_await
 from ..models import RecoveryPolicy
+from ..plugins import FileDelivery
 from ..security import PermissionGate, PermissionSettings
 from ..skills import (
     BundledSkillProvider,
@@ -70,7 +71,7 @@ from ..transport import (
 )
 from .approvals import ApprovalAudit, DesktopApprovalForwarder, WorkerApprovalHook
 from .auth import WorkerAuth
-from .config import ApprovalChannel, WorkerSkillsConfig
+from .config import ApprovalChannel, WorkerMcpConfig, WorkerSkillsConfig
 from .events import WorkerEvent, WorkerEventKind
 from .identity import (
     Ability,
@@ -80,6 +81,7 @@ from .identity import (
     WorkerRegistrationRequest,
     WorkerRole,
 )
+from .platform_mcp import PlatformMcpConnector
 from .reconcile import TaskResultReconciler, TodoDispatchRegistry
 from .session_tasks import AgentSessionTaskHandler
 from .subtasks import SubtaskMcpResolver, SubtaskOrchestrator, SubtaskTask
@@ -297,6 +299,7 @@ class DigitalWorker:
         subtask_max_parallelism: int = 4,
         subtask_timeout: float = 3600.0,
         skills: WorkerSkillsConfig | None = None,
+        mcp: WorkerMcpConfig | None = None,
         browser_settings: BrowserSettings | None = None,
         request_defaults: RequestDefaults | None = None,
         instruction_directories: Sequence[str | Path] = (),
@@ -333,6 +336,7 @@ class DigitalWorker:
         if subtask_max_tasks <= 0 or subtask_max_parallelism <= 0 or subtask_timeout <= 0:
             raise ConfigurationError("Subtask limits must be positive")
         self.skills_config = skills
+        self.mcp_config = mcp or WorkerMcpConfig()
         self.browser_settings = browser_settings
         if client_type not in {"web", "device", "cli", "desktop"}:
             raise ConfigurationError("Unsupported client_type")
@@ -529,6 +533,9 @@ class DigitalWorker:
                     connect_timeout=self.connect_timeout,
                     client_type=client_type,
                     rest_poster=self._rest.post,
+                    on_unauthorized=(
+                        self._refresh_after_unauthorized if self.auth.supports_refresh else None
+                    ),
                 )
             self._collaboration.on_task_dispatch(self._dispatch)
             self._collaboration.on_task_snapshot(self._task_snapshot)
@@ -1099,6 +1106,19 @@ class DigitalWorker:
             client_type=self.client_type,
             principal_id_supplier=self._session_principal_id,
         )
+        # Task output files (dispatch deliverables): the ledger observes file-writing
+        # tool results and the deliver_file tool uploads on demand.
+        delivery = FileDelivery(self._upload_task_file)
+        delivery.register(agent.plugins)
+        agent.on_tool(delivery)
+        agent.file_delivery = delivery
+        if self.mcp_config.enabled:
+            agent.platform_mcp = PlatformMcpConnector(
+                agent.rest,
+                workspace=self.workspace,
+                allowed_commands=self.mcp_config.allowed_commands,
+                request_timeout=self.mcp_config.request_timeout,
+            )
         if self.skills_config is not None and self.skills_config.enabled:
             config = self.skills_config
             workspace_skills = config.workspace_dir or self.workspace / ".snz1dp/skills"
@@ -1148,6 +1168,10 @@ class DigitalWorker:
     def _access_token(self) -> str:
         self._observed_auth_generation = self.auth.generation
         return self.auth.access_token()
+
+    async def _upload_task_file(self, flow_id: str, session_id: str, path: Path) -> UploadedFile:
+        limits = await ConfigClient(self._rest).get_service_config()
+        return await self.files.upload(flow_id, session_id, path, limits=limits)
 
     async def _refresh_after_unauthorized(self) -> None:
         await self.auth.refresh_after_unauthorized(self._observed_auth_generation)

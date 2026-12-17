@@ -59,7 +59,10 @@ async def test_build_worker_loads_extension_without_exposing_secret(tmp_path: Pa
         agent = worker._new_agent("flow-a")
         assert "read_file" not in agent.plugins.tool_names
         assert "image_understanding" not in agent.plugins.tool_names
-        assert "skill_list" not in agent.plugins.tool_names
+        # Server-side skills and platform MCP assemble by default (no skills/mcp section).
+        assert "skill_list" in agent.plugins.tool_names
+        assert "deliver_file" in agent.plugins.tool_names
+        assert agent.platform_mcp is not None
         assert agent.browser_runtime is None
         await agent.aclose()
         await worker.aclose()
