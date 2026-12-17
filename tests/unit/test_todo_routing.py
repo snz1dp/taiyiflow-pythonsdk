@@ -168,6 +168,19 @@ async def test_todo_run_options_ignore_invalid_values() -> None:
     await handler.aclose()
 
 
+@pytest.mark.asyncio
+async def test_todo_run_options_drop_a_custom_model() -> None:
+    """A custom model may need the user's desktop tunnel; a background Worker keeps the default."""
+    session = ScriptedSession([event("message", chunk="ok"), event("close", reason="done")])
+    handler = AgentSessionTaskHandler(lambda flow_id: agent_for(session))
+    await run(handler, todo(command_payload={"model": "custom:abc123", "reasoning": True}))
+    request = session.requests[0]
+    assert request.model_key is None
+    assert "model" not in request.to_wire()
+    assert request.reasoning_enabled is True
+    await handler.aclose()
+
+
 def test_todo_run_options_are_parsed_from_the_payload() -> None:
     # The options ride as top-level keys of the dispatch, next to the other dispatch fields.
     task = todo(

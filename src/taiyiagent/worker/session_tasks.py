@@ -191,9 +191,10 @@ def _apply_run_options(request: ChatRequest, options: Mapping[str, object]) -> N
     effort = options.get("thinking_effort")
     if isinstance(effort, str) and effort.strip() in {"low", "medium", "high"}:
         request.thinking_effort = cast(Literal["low", "medium", "high"], effort.strip())
-    model = options.get("model")
-    if isinstance(model, str) and model.strip():
-        request.model_key = model.strip()
+    # A custom model may need the user's desktop tunnel; a background Worker has no client network.
+    model = str(options.get("model") or "").strip()
+    if model and not model.startswith("custom:"):
+        request.model_key = model
     internet_search = options.get("internet_search")
     if isinstance(internet_search, bool):
         request.internet_search = internet_search
@@ -281,7 +282,7 @@ class _SessionExecution:
     resume_task: asyncio.Task[None] | None = None
     # Adopted-task terminal watch (Phase 17.7, TS-7c): text/error observed on
     # the platform-driven resume stream after restart re-adoption.
-    adopted_text: list[str] = field(default_factory=list)
+    adopted_segments: _TextSegments = field(default_factory=_TextSegments)
     adopted_error: str | None = None
     adopted_watch: asyncio.Task[None] | None = None
     # One parked resume waiter per execution; redeliveries while parked are absorbed.
@@ -911,12 +912,12 @@ class AgentSessionTaskHandler:
                     # D3 (Java fd540d3): a dropped connection is not a task
                     # failure. Keep the task RUNNING until a reconnect recovery
                     # round resumes the session, then judge the terminal state.
-                    marker = len(execution.adopted_text)
+                    marker = len(execution.adopted_segments.chunks)
                     owner = await self._await_disconnect_recovery(execution, control)
                     if owner is not None:
                         # The recovery resume consumes the new queue itself.
                         await asyncio.wait({owner})
-                        for text in execution.adopted_text[marker:]:
+                        for text in execution.adopted_segments.chunks[marker:]:
                             segments.add(text)
                         stream = None
                     continue
@@ -930,12 +931,17 @@ class AgentSessionTaskHandler:
                         f"Agent session ended in state {session.state.value}"
                         + (f": {detail}" if detail else "")
                     )
+                # A todo result is the final AI message; earlier rounds only narrate tool calls.
+                text = _strip_think(segments.full_text)
+                if task.task_kind == "todo":
+                    text = _strip_think(segments.last_text) or text
                 result: JsonValue = {
                     "session_id": session.session_id,
                     "run_id": session.run_context.run_id,
-                    "text": _strip_think(segments.full_text),
-                    "last_text": segments.last_text,
+                    "text": text,
                 }
+                if task.task_type == "schedule":
+                    result["last_text"] = segments.last_text
                 if delivery is not None and delivery_started:
                     files = await delivery.flush(session.session_id)
                     delivery_started = False
@@ -1081,10 +1087,13 @@ class AgentSessionTaskHandler:
                     # Platform-side cancel already reconciles the task.
                     return
                 if state is SessionState.DONE and execution.adopted_error is None:
+                    text = _strip_think(execution.adopted_segments.full_text)
+                    if task.task_kind == "todo":
+                        text = _strip_think(execution.adopted_segments.last_text) or text
                     result: JsonObject = {
                         "session_id": session.session_id,
                         "run_id": session.run_context.run_id,
-                        "text": _strip_think("".join(execution.adopted_text)),
+                        "text": text,
                     }
                     if self._on_adopted_success is not None:
                         await maybe_await(self._on_adopted_success(task, result))
@@ -1331,8 +1340,10 @@ class AgentSessionTaskHandler:
                 if execution is not None:
                     # Adopted-task watch inputs (TS-7c): text and protocol
                     # error observed on the platform-driven resume stream.
+                    if event.is_split_assistant_message:
+                        execution.adopted_segments.split()
                     if event.message_text is not None:
-                        execution.adopted_text.append(event.message_text)
+                        execution.adopted_segments.add(event.message_text)
                     if event.is_error:
                         execution.adopted_error = event.error_message or "unknown error"
         except asyncio.CancelledError:

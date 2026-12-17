@@ -462,6 +462,35 @@ async def test_schedule_pure_thinking_tail_keeps_previous_visible_segment() -> N
 
 
 @pytest.mark.asyncio
+async def test_todo_result_text_is_the_last_ai_message() -> None:
+    """A todo reports the final AI message, not the narration of earlier tool rounds."""
+    todo = TaskDispatch.from_payload(
+        {
+            "task_id": "todo-1",
+            "task_kind": "todo",
+            "version": 1,
+            "flow_id": "flow-1",
+            "prompt": "打开 snz1.cn 并截图",
+            "request_mode": "agent",
+            "source_principal_type": "user",
+            "source_principal_id": "user-1",
+        },
+        "task",
+    )
+    session = ScriptedSession(
+        [
+            event("message", chunk="让我先检查浏览器状态"),
+            event("message", split_assistant_message=True),
+            event("message", chunk="截图成功，已发送给您"),
+        ]
+    )
+    handler = AgentSessionTaskHandler(lambda flow_id: scripted_agent(session))
+    result = await handler.execute(todo, noop_progress)
+    assert result["text"] == "截图成功，已发送给您"
+    assert result["session_id"] == "session-1"
+
+
+@pytest.mark.asyncio
 async def test_schedule_new_session_gets_title() -> None:
     """S-13: a freshly created session is titled after the schedule name."""
     session = ScriptedSession([event("message", chunk="ok")])

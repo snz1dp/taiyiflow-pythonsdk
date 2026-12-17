@@ -135,7 +135,7 @@ async def test_task_stays_running_across_disconnect_and_finishes_after_recovery(
     session.state = SessionState.STREAMING
 
     async def drain() -> None:
-        execution.adopted_text.append("answer")
+        execution.adopted_segments.add("answer")
         session.state = SessionState.DONE
 
     execution.resume_task = asyncio.create_task(drain())
