@@ -120,7 +120,7 @@ systemd 样例使用 `Restart=on-failure`，因此退出码 `2` 会在 `RestartS
 `Dockerfile` 是两阶段构建：
 
 1. **构建阶段**：在 `python:3.12-slim` 中执行 `python -m build --wheel`，从 `pyproject.toml` 与 `src/` 生成 wheel。
-2. **运行阶段**：新的 `python:3.12-slim`，创建系统用户 `taiyiflow`（uid/gid 10001，无登录 shell），只安装 `taiyiflow-sdk[worker]`，把 `deploy/worker.yml` 放到 `/config/worker.yml`，`STOPSIGNAL` 为 `SIGTERM`，入口为 `taiyiagent-worker`。
+2. **运行阶段**：新的 `python:3.12-slim`，创建系统用户 `taiyiflow`（uid/gid 10001，无登录 shell），安装 `taiyiflow-sdk[worker,browser]`、`uv`、`git`、`ripgrep` 与 node 22，把 `deploy/worker.yml` 放到 `/config/worker.yml`，`STOPSIGNAL` 为 `SIGTERM`，入口为 `taiyiagent-worker`。
 
 `.dockerignore` 是白名单：只有 `pyproject.toml`、`README.md`、`LICENSE`、`src/` 与 `deploy/worker.yml` 进入构建上下文。`.dockerignore`、`.git`、`deploy/worker.env`、`dist/` 等都不会被发送到守护进程，因此不会意外打进镜像。
 
@@ -139,18 +139,21 @@ systemd 样例使用 `Restart=on-failure`，因此退出码 `2` 会在 `RestartS
 | 参数 | 默认值 | 用途 |
 |------|--------|------|
 | `BASE_IMAGE` | `docker.m.daocloud.io/library/python:3.12-slim` | 基础镜像；境外可改为 `python:3.12-slim` |
+| `NODE_IMAGE` | `docker.m.daocloud.io/library/node:22-bookworm-slim` | 提供 node 22 二进制；境外可改为 `node:22-bookworm-slim` |
 | `PIP_INDEX_URL` | `https://pypi.tuna.tsinghua.edu.cn/simple` | pip 安装依赖的包索引 |
 | `APT_MIRROR` | `mirrors.tuna.tsinghua.edu.cn` | apt 换源用的主机名，须同时提供 Debian 与 Debian security 两个仓库 |
 | `PLAYWRIGHT_DOWNLOAD_HOST` | `https://cdn.npmmirror.com/binaries/playwright` | Chromium 下载源；境外可改为 `https://playwright.azureedge.net` |
-| `INSTALL_CHROMIUM` | `false` | 设为 `true` 时安装 `browser` extra 与 Chromium（见下文） |
+| `INSTALL_CHROMIUM` | `true` | 设为 `false` 时不安装 `browser` extra 与 Chromium（见下文） |
 
-默认构建参数 `INSTALL_CHROMIUM=false`，镜像**不包含** Playwright Chromium，体积更小。需要无头浏览器（`tools.browser.mode: HEADLESS`）时，构建时显式安装（与 Java SDK 一致）：
+镜像默认自带与桌面端一致的常用工具：`git`、`node` 22、`python` 3.12、`rg`、`uv`（含 `uvx`），后台助理在容器里可以直接使用。默认构建参数 `INSTALL_CHROMIUM=true`，镜像同时自带 Playwright Chromium（与 Java、Node SDK 一致），`tools.browser.mode: HEADLESS` 开箱可用。
+
+不需要浏览器时，构建时显式去掉以缩小镜像：
 
 ```bash
-docker build --build-arg INSTALL_CHROMIUM=true -t taiyiflow-worker:chromium .
+docker build --build-arg INSTALL_CHROMIUM=false -t taiyiflow-worker:slim .
 ```
 
-该变体会安装 `taiyiflow-sdk[worker,browser]` 和 Playwright 自带的 Chromium，版本与 Java SDK 的 Playwright 1.49.0 匹配。浏览器固定安装在 `PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers`，运行期不会联网下载。也可以自行扩展镜像安装 `taiyiflow-sdk[worker,browser]` 与 Chromium 运行依赖，或使用 `REMOTE_CDP` 模式连接外部浏览器（见[浏览器工具](browser.md)）。
+默认构建会安装 `taiyiflow-sdk[worker,browser]` 和 Playwright 自带的 Chromium，版本与 Java SDK 的 Playwright 1.49.0 匹配。浏览器固定安装在 `PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers`，运行期不会联网下载。也可以自行扩展镜像安装 `taiyiflow-sdk[worker,browser]` 与 Chromium 运行依赖，或使用 `REMOTE_CDP` 模式连接外部浏览器（见[浏览器工具](browser.md)）。
 
 ## 健康检查
 
