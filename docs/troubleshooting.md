@@ -328,9 +328,9 @@ async for event in session.chat("把结果写入 notes.md"):
 - `Permission check failed: Approval handler must return ALLOW or DENY`
 - `Permission check failed: Permission policy evaluation timed out after 30s`
 
-**原因**：Worker 的审批通道默认是平台通道，但无论哪种通道，策略返回 `ASK` 后都必须有一个审批处理器来给出最终裁决；没有处理器、本地通道缺少审计适配器、处理器又返回 `ASK`，都会让写工具失败关闭。这是设计行为：Worker 没有人在场，不能无限等待。
+**原因**：Worker 的审批通道默认是平台通道，但无论哪种通道，策略返回 `ASK` 后都必须有人给出最终裁决。平台通道下没有配置审批处理器时，只要平台支持挂起（`feature_flags.support_suspend` 为 true），Worker 会把这次调用挂起并出现在桌面端审批面板，而不是报错；只有在平台不支持挂起、本地通道缺少审计适配器、或处理器又返回 `ASK` 时，才会让写工具失败关闭。
 
-**处理方式**：按[数字员工](/digital-worker#审批通道)配置 `extensions.approval-handler`（实现 `PermissionHook`，内部对接平台审批）；`approval.channel=local` 时还必须同时配置 `extensions.approval-audit`。自定义的策略实现必须在 30 秒内返回，否则同样失败关闭。
+**处理方式**：想让后台助理的操作交给人在桌面端审批时，不需要额外配置，确认平台 `/api/v1/config` 返回 `feature_flags.support_suspend: true` 即可；需要自建审批流程时，按[数字员工](/digital-worker#审批通道)配置 `extensions.approval-handler`（实现 `PermissionHook`，内部对接平台审批）；`approval.channel=local` 时还必须同时配置 `extensions.approval-audit`。自定义的策略实现必须在 30 秒内返回，否则同样失败关闭。
 
 ### 文件与搜索工具报路径越界
 

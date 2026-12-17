@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from typing import Any
 
 from ..hooks import PermissionDecision
 
@@ -10,6 +11,16 @@ from ..hooks import PermissionDecision
 class Approval:
     decision: PermissionDecision
     reason: str | None = None
+
+
+class ApprovalSuspended(Exception):
+    """权限钩子抛出它表示：审批在进程外进行（桌面端审批面板），本次调用以挂起结果上报而不是失败。"""
+
+    def __init__(self, *, response: str, result: Any = None, deadline: str | None = None) -> None:
+        super().__init__(response)
+        self.response = response
+        self.result = result
+        self.deadline = deadline
 
 
 class ApprovalBroker:

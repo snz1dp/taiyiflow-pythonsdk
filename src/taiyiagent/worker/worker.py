@@ -68,7 +68,7 @@ from ..transport import (
     ToolCallRecordClient,
     UploadedFile,
 )
-from .approvals import ApprovalAudit, WorkerApprovalHook
+from .approvals import ApprovalAudit, DesktopApprovalForwarder, WorkerApprovalHook
 from .auth import WorkerAuth
 from .config import ApprovalChannel, WorkerSkillsConfig
 from .events import WorkerEvent, WorkerEventKind
@@ -382,12 +382,6 @@ class DigitalWorker:
             **auth.principal_credential_headers(),
             **dict(credential_headers or {}),
         }
-        self._approval_hook = WorkerApprovalHook(
-            self.permission_gate,
-            approval_channel,
-            approval_handler=approval_handler,
-            approval_audit=approval_audit,
-        )
         self._subtask_mcp_resolver = subtask_mcp_resolver
         self._observed_auth_generation = auth.generation
         self._hooks = list(worker_hooks or [])
@@ -401,6 +395,15 @@ class DigitalWorker:
                 self._refresh_after_unauthorized if self.auth.supports_refresh else None
             ),
             login_path_patterns=self._login_path_patterns,
+        )
+        self._approval_hook = WorkerApprovalHook(
+            self.permission_gate,
+            approval_channel,
+            approval_handler=approval_handler,
+            approval_audit=approval_audit,
+            approval_forwarder=DesktopApprovalForwarder(
+                self._support_suspend, SuspendedToolCallClient(self._rest)
+            ),
         )
         self.principals = PrincipalClient(self._rest)
         self.memories = MemoryClient(self._rest)
@@ -1054,6 +1057,15 @@ class DigitalWorker:
                     "对话与任务执行将被拒绝，请联系厂商核对授权"
                 ),
             )
+
+    async def _support_suspend(self) -> bool:
+        try:
+            return (await ConfigClient(self._rest).get_service_config()).support_suspend()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("Unable to load /api/v1/config: %s", redact(exc))
+            return False
 
     def _new_agent(self, flow_id: str) -> TaiyiAgent:
         agent = TaiyiAgent(

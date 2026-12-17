@@ -16,7 +16,7 @@ from ..hooks import (
 )
 from ..models import ToolCall, ToolResult
 from ..plugins.manager import PluginManager, ToolExecutionContext
-from .approval import Approval, ApprovalBroker
+from .approval import Approval, ApprovalBroker, ApprovalSuspended
 
 if TYPE_CHECKING:
     from ..otel import OtelIntegration
@@ -89,7 +89,15 @@ class ToolDispatcher:
                 call.id, f"Mutating tools are disabled in {context.request_mode} mode"
             )
 
-        decision = await self._check_permission(context.session_id, call, permission_hooks)
+        try:
+            decision = await self._check_permission(context.session_id, call, permission_hooks)
+        except ApprovalSuspended as suspended:
+            return ToolResult.suspended(
+                call.id,
+                result=suspended.result,
+                response=suspended.response,
+                deadline=suspended.deadline,
+            )
         if decision.decision is PermissionDecision.DENY:
             return ToolResult.fail(call.id, decision.reason or "Permission denied")
 
@@ -148,6 +156,8 @@ class ToolDispatcher:
                     PermissionDecision.DENY,
                     _confirmation_timeout_message(call.name, self.permission_timeout),
                 )
+            except ApprovalSuspended:
+                raise
             except Exception as exc:
                 return Approval(PermissionDecision.DENY, f"Permission check failed: {redact(exc)}")
             approval = await self._apply_decision(session_id, call, decision)

@@ -430,9 +430,9 @@ extensions:
 Worker 把审批接到 Agent 的策略级权限入口上，工具分派时依次经过：策略评估 → 策略判定为需要确认（ASK）时进入审批 → 本地裁决写审计。
 
 - **策略评估**：`permission-policy`（`readonly`/`confirm`/`auto`，默认 `confirm`）给出基础判定，`permission:` 段提供细粒度规则，两者与构造层 `PermissionSettings` 是同一能力的两层入口，见 [Hook 与权限审批](hooks.md#细粒度配置-permissionsettings)。策略评估超过 30 秒未返回按失败关闭。
-- **平台通道**（`approval.channel: platform`，默认）：策略判定为 ASK 时交给 `approval-handler`，它应当把审批请求登记到平台并等待平台裁决。SDK 不提供该 handler 的实现。
+- **平台通道**（`approval.channel: platform`，默认）：策略判定为 ASK 时交给 `approval-handler`，它应当把审批请求登记到平台并等待平台裁决。SDK 不提供该 handler 的实现。没有配置 handler 时，只要平台支持挂起（服务配置 `feature_flags.support_suspend` 为 true），Worker 会把这次工具调用挂起，出现在桌面端的审批面板里；用户批准后平台续跑，模型重新发起同一个工具调用时放行一次，驳回则按新的申请再次挂起。
 - **本地通道**（`approval.channel: local`）：同样交给 `approval-handler`，但额外要求 `approval-audit`，每次裁决都先写入平台审计。
-- 审批 handler 必须返回允许或拒绝，仍返回 ASK 视为失败；缺少 handler 或审计时写工具失败关闭，不会静默放行。
+- 审批 handler 必须返回允许或拒绝，仍返回 ASK 视为失败；缺少 handler 且平台不支持挂起、或缺少审计时写工具失败关闭，不会静默放行。
 
 ## 运行 Worker
 
