@@ -169,6 +169,8 @@ sequenceDiagram
 
 - **必须具备 `flow_id` 与 `input_value`**。派单 payload 缺 `flow_id` 时按 `request.default-flow-id` 处理：留空则任务直接失败；填具体 flow 则用它回填；填 `SERVER_DEFAULT` 则取平台 `/config` 的默认 flow。payload 自带 `flow_id` 时永远以 payload 为准。
 - **todo**：有 `child_session_id` 时以它作为会话；`files` 原样进入 `input_files`，不下载也不做本地校验；`request_mode` 为空沿用 Agent 默认值，非空必须是 `ask`/`plan`/`agent`。配置了 `request.default-flow-id` 时，todo 的 `flow_id` 必须与之一致，否则拒绝执行。
+- **todo 的执行选项**：派单命令里的 `reasoning`、`thinking_effort`（`low`/`medium`/`high`）、`model`、`internet_search`、`knowledge_scopes`、`knowledge_docs` 原样应用到本次对话请求，非法值被忽略，未下发的键沿用 Agent 默认值。例外是 `model`：以 `custom:` 开头的自定义模型不发送，对话使用默认模型——自定义模型可能需要经派活人的桌面客户端转发请求，后台 Worker 没有这条网络通道。SDK 作为发起方派发时（`dispatch_todo`）目前不能指定这些选项，需要时直接调用接口。
+- **todo 的结果文本**：待办结果里的 `text` 是最后一条 AI 回复（去掉思考内容），前面轮次叙述工具调用的文本不包含在内；没有任何可见回复时回落为完整文本。定时任务的结果不受影响，`text` 仍是完整文本，`summary` 取最后一条回复。
 - **dialogue_subtask**：必须带 `child_run_id`、`child_session_id`、`source_run_id`，见[受控子任务](#受控子任务)。
 - **schedule**：走专用的定时运行分支，见[协同插件](collaboration.md#定时任务)。
 - **执行中断连**：会话进入断连后任务保持 `running`，等待重连后的恢复轮续跑，不立即回报失败。等待上限 300 秒，期间任务被取消或本地脱离时按取消收尾。
@@ -678,6 +680,7 @@ await worker.update_notification_policy("principal-b", NotificationPolicy(("desk
 ```
 
 - 端点为 `POST /api/v1/agents/client/principals/todos`、`POST .../notices`、`GET|PUT .../{principal_id}/notification-policy`。未设置的可选参数不发送，由后端取默认值。
+- 接口还接受执行选项（`reasoning`、`thinking_effort`、`model`、`internet_search`、`knowledge_scopes`）与 `session_id`（在执行主体名下的已有会话上继续）。`TodoCreate` 目前没有这些字段，需要时直接调用接口。
 - `dispatch_todo` 返回的待办 id 进入有界内存注册表（1000 条，重启后丢失）；之后该待办的 `task_result` 通知只更新 `worker.dispatched_todo_status(task_id)`，不触发对账查询。
 - 知会没有任务生命周期，不登记任何本地状态。
 

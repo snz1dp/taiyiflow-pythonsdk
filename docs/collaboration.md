@@ -507,7 +507,7 @@ await worker.update_notification_policy("principal-b", NotificationPolicy(("desk
 - 接口为 `POST /api/v1/agents/client/principals/todos`、`POST .../notices` 与 `GET|PUT .../{principal_id}/notification-policy`。
 - `dispatch_todo` 返回的待办 ID 进入有界的内存登记表（1000 条，重启后丢失），之后该待办的结果通知只更新 `worker.dispatched_todo_status(task_id)`。知会不登记任何本地状态。
 - **带 `tyac-` 接入凭证时这些调用在本地被拒绝**（抛 `ConfigurationError`，不发起请求），因为该接口不在后端对接入凭证开放的范围内。请使用账号凭证的 Worker 发起。
-- 纯粹的 `CollaborationPlugin` 不提供这些方法；接收 `todo` 派单则与接收其他协同任务相同（`task_kind="todo"`）。
+- 纯粹的 `CollaborationPlugin` 不提供这些方法；接收 `todo` 派单则与接收其他协同任务相同（`task_kind="todo"`）。随待办下发的执行选项如何生效、结果文本取哪一段，见[数字员工](digital-worker.md#任务路由)。
 
 ## 限制与安全注意
 
