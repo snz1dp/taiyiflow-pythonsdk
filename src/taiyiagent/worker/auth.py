@@ -297,15 +297,18 @@ class PersistentWorkerAuth(WorkerAuth):
             status = exc.response.status_code
             if status in {400, 401, 403, 410}:
                 self._clear_rejected()
+                reason = _RejectedCredentials.from_response(exc.response).detail
                 raise AuthenticationError(
-                    f"{self._rejected_detail()} (HTTP {status})"
+                    self._rejected_detail() + _rejection_suffix(reason, token)
                 ) from None
             raise AuthenticationError(
                 f"Persistent credential exchange failed (HTTP {status})"
             ) from None
-        except _RejectedCredentials:
+        except _RejectedCredentials as exc:
             self._clear_rejected()
-            raise AuthenticationError(self._rejected_detail()) from None
+            raise AuthenticationError(
+                self._rejected_detail() + _rejection_suffix(exc.detail, token)
+            ) from None
         except _LoginPage:
             raise AuthenticationError(LOGIN_PAGE_DETAIL) from None
         except asyncio.CancelledError:
@@ -357,13 +360,17 @@ class PersistentWorkerAuth(WorkerAuth):
             self._access_token = session_token
         except _LoginPage:
             raise AuthenticationError(LOGIN_PAGE_DETAIL) from None
-        except _RejectedCredentials:
-            raise AuthenticationError(BOOTSTRAP_REJECTED_DETAIL) from None
+        except _RejectedCredentials as exc:
+            reason = BOOTSTRAP_REJECTED_DETAIL + _rejection_suffix(exc.detail, ticket)
+            raise AuthenticationError(reason) from None
         except httpx.HTTPStatusError as exc:
             # 票据无效、已用过或已过期时 xeai 返回非 0 的 code 或 4xx，只能重新导出部署配置
             status = exc.response.status_code
             if status in {400, 401, 403, 410}:
-                raise AuthenticationError(BOOTSTRAP_REJECTED_DETAIL) from None
+                reason = _RejectedCredentials.from_response(exc.response).detail
+                raise AuthenticationError(
+                    BOOTSTRAP_REJECTED_DETAIL + _rejection_suffix(reason, ticket)
+                ) from None
             raise AuthenticationError(f"SSO ticket exchange failed (HTTP {status})") from None
         except Exception as exc:
             raise AuthenticationError(
@@ -376,7 +383,33 @@ class PersistentWorkerAuth(WorkerAuth):
 
 
 class _RejectedCredentials(Exception):
-    pass
+    """xeai 返回了非 0 的 code 或 4xx；detail 带上游原因，便于区分票据过期、用错身份服务等。"""
+
+    def __init__(self, detail: str = "") -> None:
+        super().__init__(detail)
+        self.detail = detail
+
+    @classmethod
+    def from_response(cls, response: httpx.Response) -> _RejectedCredentials:
+        parts = [f"HTTP {response.status_code}"] if response.status_code >= 300 else []
+        try:
+            value = response.json()
+        except ValueError:
+            value = None
+        if isinstance(value, dict):
+            code = value.get("code")
+            if code is not None and code != 0:
+                parts.append(f"code={code}")
+            message = value.get("msg") or value.get("message") or value.get("data")
+            if isinstance(message, str) and message.strip():
+                parts.append(" ".join(message.split())[:200])
+        return cls("，".join(parts))
+
+
+def _rejection_suffix(reason: str, secret: str) -> str:
+    # xeai 的拒绝原因可能回显票据，不能原样带进日志和对话
+    detail = reason.replace(secret, "***") if secret else reason
+    return f"（拒绝原因：{detail}）" if detail else ""
 
 
 class _LoginPage(Exception):
@@ -394,7 +427,7 @@ def _successful_data(response: httpx.Response, base_url: str) -> dict[str, objec
     response.raise_for_status()
     value = response.json()
     if not isinstance(value, dict) or value.get("code") != 0:
-        raise _RejectedCredentials
+        raise _RejectedCredentials.from_response(response)
     data = value.get("data")
     if not isinstance(data, dict):
         raise TransportError("Authentication response did not contain data")

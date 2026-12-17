@@ -207,6 +207,36 @@ async def test_sso_ticket_rejection_asks_to_export_the_deploy_config_again(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response", "reason"),
+    [
+        (
+            httpx.Response(
+                200, json={"code": 500, "data": "无效的Web单点登录令牌(ticket=one-time-ticket)"}
+            ),
+            "拒绝原因：code=500，无效的Web单点登录令牌(ticket=***)",
+        ),
+        (
+            httpx.Response(403, json={"code": 403, "message": "forbidden"}),
+            "拒绝原因：HTTP 403，code=403，forbidden",
+        ),
+        (httpx.Response(401, text="<html>denied</html>"), "拒绝原因：HTTP 401"),
+    ],
+)
+@respx.mock
+async def test_sso_ticket_rejection_reports_the_upstream_reason_with_the_ticket_masked(
+    response: httpx.Response, reason: str
+) -> None:
+    respx.post("https://example.test/xeai/sso").mock(return_value=response)
+    auth = WorkerAuth.sso_ticket("one-time-ticket", MemoryCredentialStore())
+    with pytest.raises(AuthenticationError, match="重新导出部署配置") as error:
+        await auth.authenticate("https://example.test")
+    assert str(error.value) == f"部署票据无效或已过期，请在桌面端重新导出部署配置（{reason}）"
+    assert "one-time-ticket" not in str(error.value)
+    await auth.aclose()
+
+
+@pytest.mark.asyncio
 @respx.mock
 async def test_sso_ticket_bootstrap_failure_keeps_the_ticket_out_of_the_message() -> None:
     respx.post("https://example.test/xeai/sso").mock(side_effect=httpx.ConnectError("one-time-ticket"))
