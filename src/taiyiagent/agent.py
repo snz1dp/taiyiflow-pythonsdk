@@ -15,6 +15,7 @@ import httpx
 
 from .browser import BrowserRuntime, BrowserSettings, register_browser_tools
 from .defaults import RequestDefaults
+from .environment import apply_environment_hint
 from .errors import (
     ApiError,
     ConfigurationError,
@@ -155,6 +156,7 @@ class TaiyiAgent:
         device_id: str | None = None,
         identity_path: str | Path | None = None,
         client_type: Literal["web", "device", "cli", "desktop"] = "device",
+        client_kind: str = "",
         request_defaults: RequestDefaults | None = None,
         flow_adapter: Callable[[ChatRequest], ChatRequest | None] | None = None,
         principal_id_supplier: Callable[[], str | None] | None = None,
@@ -215,6 +217,9 @@ class TaiyiAgent:
         self.client_id = client_id or _load_or_create_client_id(identity_path)
         self.device_id = device_id or self.client_id
         self.client_type = client_type
+        if client_kind not in {"", "assistant", "agentbot", "text"}:
+            raise ConfigurationError("Unsupported client_kind")
+        self.client_kind = client_kind
         self.max_session_concurrency = max_session_concurrency
         self.request_defaults = request_defaults or RequestDefaults()
         # Read at request assembly time so a worker picks up the principal the
@@ -675,6 +680,9 @@ class TaiyiAgent:
         )
         session.run_context.client_skill_packages = deepcopy(packages)
         session.run_context.requested_skill_names = list(request.requested_skill_names or [])
+        await apply_environment_hint(
+            request, self.workspace_for(flow_id, session.session_id), self.client_kind
+        )
         session.run_context.last_request = request.model_copy(deep=True)
 
     def _new_stream_watchdog(self) -> StreamIdleWatchdog:

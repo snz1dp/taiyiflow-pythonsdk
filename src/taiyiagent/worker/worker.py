@@ -1083,6 +1083,7 @@ class DigitalWorker:
             browser_settings=self.browser_settings,
             request_defaults=self.request_defaults,
             instruction_directories=self.instruction_directories,
+            client_kind=self._resolve_collaboration_client_type(),
             client_type=self.client_type,
             principal_id_supplier=self._session_principal_id,
         )

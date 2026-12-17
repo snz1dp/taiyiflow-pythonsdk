@@ -219,6 +219,8 @@ agent = TaiyiAgent(..., flow_adapter=adapter)
 - 披露的 `filePath` 是相对配置目录的路径，不包含本机绝对路径。
 - 调用方显式传入 `client_instructions` 时不覆盖；`attach()`/`resume()` 不加载。
 
+每次新发起对话时，SDK 还会以 `tweaks.taiyiflow_environment` 随首帧发送「客户端环境」（操作系统、CPU 架构、会话工作目录、`执行目标: client`，以及进程内探测一次的 PATH 上的 node、python3、rg、uv 版本），格式与桌面端一致；`client_kind`（`assistant` / `agentbot` / `text`）给出时追加 `客户端类型` 一行，Worker 按凭证形态自动传入（主体凭证为 `assistant`，人类账号为 `text`，其余为 `agentbot`，可用 `collaboration_client_type` 覆盖）。调用方自带的同名键会被覆盖，`attach()`/`resume()` 不发送。
+
 ## 一次对话的内部时序
 
 `session.chat()` 是同步方法，它只完成请求装配并返回 `SessionStream`；真正的连接、读取与状态迁移在一个后台生产任务里进行，调用方通过 `async for` 从队列取事件。
