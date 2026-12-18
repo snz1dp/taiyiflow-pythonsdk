@@ -83,6 +83,7 @@ from .identity import (
 )
 from .platform_mcp import PlatformMcpConnector
 from .reconcile import TaskResultReconciler, TodoDispatchRegistry
+from .session_owners import SessionOwnerStore
 from .session_tasks import AgentSessionTaskHandler
 from .subtasks import SubtaskMcpResolver, SubtaskOrchestrator, SubtaskTask
 from .tasks import (
@@ -344,6 +345,7 @@ class DigitalWorker:
         self.instruction_directories = tuple(Path(item) for item in instruction_directories)
         self.client_type = client_type
         self.state_dir = Path(state_dir) if state_dir is not None else None
+        self._session_owner_store = SessionOwnerStore(self.state_dir)
         self.outbox_limits = outbox_limits
         self._outbox = (
             FileReportOutbox(self.state_dir, self.outbox_limits)
@@ -443,6 +445,8 @@ class DigitalWorker:
             bound_flow_id=default_flow_id,
             session_principal_id=self._session_principal_id,
             same_owner_probe=self._same_owner_probe,
+            session_owner=session_workspace_owner,
+            session_owner_store=self._session_owner_store,
         )
         self._adopt_tasks: set[asyncio.Task[None]] = set()
         self._custom_handler = task_handler
@@ -1074,6 +1078,15 @@ class DigitalWorker:
             log.warning("Unable to load /api/v1/config: %s", redact(exc))
             return False
 
+    def _agent_instruction_files(self) -> tuple[Path, ...]:
+        # 机器人的 AGENTS.md 只读主工作区根下的这一个文件，排在配置的指令目录之前；
+        # 主工作区本身已配置为指令目录时不重复读取
+        workspace = self.workspace.resolve()
+        if workspace in {Path(item).resolve() for item in self.instruction_directories}:
+            return ()
+        workspace_file = workspace / AGENTS_MD_FILENAME
+        return (workspace_file,) if workspace_file.is_file() else ()
+
     def _new_agent(self, flow_id: str) -> TaiyiAgent:
         agent = TaiyiAgent(
             base_url=self.base_url,
@@ -1101,10 +1114,11 @@ class DigitalWorker:
             enable_request_user_action=self.enable_request_user_action,
             browser_settings=self.browser_settings,
             request_defaults=self.request_defaults,
-            instruction_directories=self.instruction_directories,
             client_kind=self._resolve_collaboration_client_type(),
             client_type=self.client_type,
             principal_id_supplier=self._session_principal_id,
+            instruction_directories=tuple(Path(item) for item in self.instruction_directories),
+            instruction_files=self._agent_instruction_files(),
         )
         # Task output files (dispatch deliverables): the ledger observes file-writing
         # tool results and the deliver_file tool uploads on demand.
@@ -1254,6 +1268,36 @@ def _is_agent_session_task(task: TaskDispatch) -> bool:
 _READY_TIMEOUT_MESSAGE = "Collaboration connection was not ready before timeout"
 _DEFAULT_DEVICE_NAME = "python-worker"
 _MAX_DEVICE_NAME_CHARS = 64
+AGENTS_MD_FILENAME = "AGENTS.md"
+# 机器人自己发起的任务没有来源用户，共用这一个归属
+WORKER_OWNED_SESSION_OWNER = "worker"
+
+
+def session_workspace_owner(task: TaskDispatch) -> str:
+    """Workspace owner of a task's sessions: one per source user (D10).
+
+    The owner is keyed by source principal type and id, never by a user
+    account literal, so directory names do not disclose who the user is.
+    """
+    kind = task.source_principal_type.strip()
+    identity = task.source_principal_id.strip()
+    if kind in {"", "worker"} or not identity:
+        return WORKER_OWNED_SESSION_OWNER
+    return f"{kind}\0{identity}"
+
+
+def install_workspace_instructions(config_dir: Path | None, workspace: Path) -> bool:
+    """Copy the AGENTS.md shipped next to worker.yml over the workspace root copy."""
+    if config_dir is None:
+        return False
+    source = config_dir / AGENTS_MD_FILENAME
+    if not source.is_file():
+        return False
+    workspace.mkdir(parents=True, exist_ok=True)
+    temporary = workspace / f".{AGENTS_MD_FILENAME}.{uuid.uuid4().hex}.tmp"
+    temporary.write_bytes(source.read_bytes())
+    temporary.replace(workspace / AGENTS_MD_FILENAME)
+    return True
 
 
 def default_device_name() -> str:

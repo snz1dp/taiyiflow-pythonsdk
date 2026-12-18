@@ -166,6 +166,7 @@ agent.register_tool("business_lookup", business_lookup, max_execution_time=120.0
 | `request_defaults` | `RequestDefaults` | `RequestDefaults()` | Agent 级首帧请求默认值，只填充请求中为空的字段 |
 | `flow_adapter` | `Callable[[ChatRequest], ChatRequest \| None]` | `None`（关闭） | 新执行请求的定制回调，见下文 |
 | `instruction_directories` | 目录序列 | 空（关闭） | 显式目录列表，启用后从目录加载项目指令文件 |
+| `instruction_files` | 文件序列 | 空（关闭） | 逐个读取的指令文件（如工作区根的 `AGENTS.md`），排在 `instruction_directories` 的文件之前；只读给出的文件本身 |
 
 `RequestDefaults` 覆盖 `request_type`、`input_type`/`output_type`（默认 `chat`）、`model`、`reasoning`、`internet_search`、`knowledge_scopes`/`knowledge_docs`、`auto_loop_enabled`（默认 `False`）、`auto_loop_max_rounds`、`image_generation`、`group_id`、`relation_sessions`、`agent_app_id`/`agent_app_owner_id`、`client_context_dir`、`long_term_memory_enabled`、`cross_session_memory_enabled`：
 

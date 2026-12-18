@@ -11,6 +11,8 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 from taiyiagent import ToolCall, ToolExecutionContext, ToolResult
 from taiyiagent.errors import ConfigurationError
@@ -22,6 +24,7 @@ from taiyiagent.worker import (
     WorkerIdentityConfig,
     WorkerRole,
 )
+from taiyiagent.worker.auth import PrivateKeyWorkerAuth
 from taiyiagent.worker.cli import build_worker
 from taiyiagent.worker.identity import Ability, ConfiguredIdentityValidator
 
@@ -104,6 +107,9 @@ def test_secrets_file_path_is_expanded_but_contents_are_not(
             "auth.principal-credential-secret",
             id="principal-credential-secret",
         ),
+        pytest.param(
+            "  private-key-secret: TAIYI_PRIVATE_KEY\n", "auth.private-key-secret", id="private-key"
+        ),
     ],
 )
 def test_secrets_file_is_exclusive_with_secret_names(
@@ -128,6 +134,11 @@ def test_secrets_file_is_exclusive_with_secret_names(
         pytest.param('["token-secret-value"]', "JSON object", id="not-an-object"),
         pytest.param({"principal-credential": PRINCIPAL}, "'token'", id="missing-token"),
         pytest.param({"token": "   "}, "'token'", id="blank-token"),
+        pytest.param(
+            {"token": TOKEN, "private-key": 123456789},
+            "'private-key'",
+            id="private-key-not-a-string",
+        ),
     ],
 )
 def test_secrets_file_failures_report_only_the_path(
@@ -190,6 +201,63 @@ def test_secrets_file_principal_credential_must_be_a_string(tmp_path: Path) -> N
     assert "987654321" not in message
     assert TOKEN not in message
     assert raised.value.__cause__ is None
+
+
+def _private_key() -> str:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode()
+
+
+def test_secrets_file_supplies_the_private_key_for_rs256_private_key_auth(tmp_path: Path) -> None:
+    private_key = _private_key()
+    secrets_path = _write_secrets(tmp_path, {"token": TOKEN, "private-key": private_key})
+    config = _load(tmp_path, f"  secrets-file: {secrets_path}\n", "rs256_private_key")
+    assert config.auth.type is AuthType.RS256_PRIVATE_KEY
+
+    auth = config.create_auth({})
+
+    assert isinstance(auth, PrivateKeyWorkerAuth)
+    assert auth.access_token().count(".") == 2
+    assert "PRIVATE KEY" not in repr(config)
+    assert auth.principal_credential is None
+
+
+def test_private_key_env_secrets_build_rs256_private_key_auth(tmp_path: Path) -> None:
+    private_key = _private_key()
+    config = _load(
+        tmp_path,
+        "  token-secret: TAIYI_APP_TOKEN\n  private-key-secret: TAIYI_PRIVATE_KEY\n",
+        auth_type="RS256_PRIVATE_KEY",
+    )
+
+    auth = config.create_auth({"TAIYI_APP_TOKEN": TOKEN, "TAIYI_PRIVATE_KEY": private_key})
+
+    assert isinstance(auth, PrivateKeyWorkerAuth)
+    with pytest.raises(
+        ConfigurationError, match="Secret is missing or blank: TAIYI_PRIVATE_KEY"
+    ) as raised:
+        config.create_auth({"TAIYI_APP_TOKEN": TOKEN, "TAIYI_PRIVATE_KEY": " "})
+    assert "Secret is missing or blank: TAIYI_PRIVATE_KEY" in str(raised.value)
+    with pytest.raises(ConfigurationError, match="Secret is missing or blank: TAIYI_APP_TOKEN"):
+        config.create_auth({"TAIYI_PRIVATE_KEY": private_key})
+    # 未声明私钥环境变量名时同样给出明确报错
+    unnamed = _load(tmp_path, "  token-secret: TAIYI_APP_TOKEN\n", auth_type="RS256_PRIVATE_KEY")
+    with pytest.raises(ConfigurationError, match="Secret is missing or blank: <unset>"):
+        unnamed.create_auth({"TAIYI_APP_TOKEN": TOKEN})
+
+
+def test_rs256_private_key_auth_rejects_a_missing_key_in_the_secrets_file(tmp_path: Path) -> None:
+    secrets_path = _write_secrets(tmp_path, {"token": TOKEN})
+    config = _load(tmp_path, f"  secrets-file: {secrets_path}\n", "rs256_private_key")
+    with pytest.raises(
+        ConfigurationError,
+        match="Secret is missing or blank: 'private-key' key of auth.secrets-file",
+    ):
+        config.create_auth({})
 
 
 # --- ConfiguredIdentityValidator ---------------------------------------------

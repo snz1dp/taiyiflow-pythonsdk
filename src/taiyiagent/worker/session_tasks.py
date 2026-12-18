@@ -17,6 +17,7 @@ from ..plugins import ToolExecutionContext
 from ..session import EXECUTING_STATES, AgentSession, SessionStream
 from ..tools import InMemoryReportOutbox, OutboxType
 from ..transport import JsonObject, JsonValue
+from .session_owners import SessionOwnerStore
 from .subtasks import SubtaskCapabilitySnapshot, SubtaskMcpResolver
 from .tasks import ProgressReporter, TaskCancelledError, TaskDetachedError, TaskTimeoutError
 
@@ -383,8 +384,14 @@ class AgentSessionTaskHandler:
         session_principal_id: Callable[[], str | None] | None = None,
         same_owner_probe: Callable[[TaskDispatch], Awaitable[bool | None] | bool | None]
         | None = None,
+        session_owner: Callable[[TaskDispatch], str] | None = None,
+        session_owner_store: SessionOwnerStore | None = None,
     ) -> None:
         self._agent_factory = agent_factory
+        # Sessions of one source user share a workspace (D10); None keeps one
+        # directory per session.
+        self._session_owner = session_owner
+        self._session_owner_store = session_owner_store
         # PN-C: a todo whose payload flow_id differs from the worker's binding
         # is refused instead of silently switching flows. An unset binding (or
         # SERVER_DEFAULT before /config resolves) disables the check.
@@ -416,6 +423,8 @@ class AgentSessionTaskHandler:
         agent = self._agents.get(flow_id)
         if agent is None:
             agent = self._agent_factory(flow_id)
+            if self._session_owner_store is not None:
+                self._session_owner_store.restore(agent, flow_id)
             self._agents[flow_id] = agent
         return agent
 
@@ -483,6 +492,7 @@ class AgentSessionTaskHandler:
             # The platform-issued child session identifies the run's owner side.
             task = replace(task, session_id=task.child_session_id)
         agent = self.agent_for(task.flow_id)
+        self._bind_session_owner(agent, task, task.session_id)
         if task.session_id:
             key = f"{task.flow_id}\0{task.session_id}"
             execution = self._sessions.get(key)
@@ -493,6 +503,13 @@ class AgentSessionTaskHandler:
             execution = _new_execution(agent)
         async with execution.lock:
             return await self._run(execution, task)
+
+    def _bind_session_owner(self, agent: TaiyiAgent, task: TaskDispatch, session_id: str) -> None:
+        if self._session_owner is not None:
+            owner = self._session_owner(task)
+            agent.bind_session_owner(task.flow_id, session_id, owner)
+            if self._session_owner_store is not None:
+                self._session_owner_store.bind(task.flow_id, session_id, owner)
 
     async def _run_schedule(self, task: TaskDispatch) -> JsonValue:
         """Schedule dispatch execution (Phase 20.3/20.4/20.5, Java S-8~S-11).
@@ -569,6 +586,7 @@ class AgentSessionTaskHandler:
         else:
             execution = _new_execution(agent)
             new_session = True
+        self._bind_session_owner(agent, task, execution.session.session_id)
         budget = _schedule_budget_seconds(task)
         started = time.monotonic()
         async with execution.lock:
@@ -1026,6 +1044,7 @@ class AgentSessionTaskHandler:
                 return
             try:
                 agent = self.agent_for(task.flow_id)
+                self._bind_session_owner(agent, task, task.session_id)
                 waiting_calls = [
                     call
                     for call in await agent.suspended_tools.list_waiting(limit=200)

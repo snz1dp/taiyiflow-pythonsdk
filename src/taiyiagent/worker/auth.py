@@ -4,11 +4,16 @@ import asyncio
 import base64
 import hashlib
 import secrets
+import threading
+import time
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
+import jwt
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 from ..errors import ApiError, AuthenticationError, ConfigurationError, TransportError
 from ..transport.rest import LOGIN_PAGE_DETAIL, is_login_page
@@ -38,6 +43,10 @@ class WorkerAuth:
     @staticmethod
     def jwt(token: str) -> WorkerAuth:
         return StaticWorkerAuth(token)
+
+    @staticmethod
+    def rs256_private_key(token: str, private_key: str) -> WorkerAuth:
+        return PrivateKeyWorkerAuth(token, private_key)
 
     @staticmethod
     def persistent_token(
@@ -186,6 +195,90 @@ class StaticWorkerAuth(WorkerAuth):
 
     async def _authenticate(self, base_url: str, auth_base_url: str | None = None) -> None:
         return None
+
+
+# 自签令牌的有效期固定 5 分钟；剩余不足 60 秒时重签，避免请求在路上过期
+PRIVATE_KEY_JWT_LIFETIME_SECONDS = 300
+PRIVATE_KEY_JWT_REFRESH_MARGIN_SECONDS = 60
+_PRIVATE_KEY_ERROR = (
+    "Invalid private key for rs256_private_key: expected an RSA private key in PEM form"
+)
+
+
+class PrivateKeyWorkerAuth(WorkerAuth):
+    """Worker 用 RSA 私钥自签短时效的 RS256 令牌，与网关 ApiHelper 的令牌构成相同。
+
+    令牌只带 ``iss``（应用 token）与 ``exp``；签一次后复用，取用时发现剩余有效期不足
+    就重签，收到 401 时按现有的刷新流程立即重签。
+    """
+
+    def __init__(self, token: str, private_key: str) -> None:
+        super().__init__()
+        if not token.strip():
+            raise ConfigurationError("Authentication token is required")
+        self._token = token
+        try:
+            self._key = _load_private_key(private_key)
+        except Exception as exc:
+            raise ConfigurationError(_PRIVATE_KEY_ERROR) from exc
+        self._access_token: str | None = None
+        self._expires_at = 0.0
+        self._sign_lock = threading.Lock()
+
+    @property
+    def supports_refresh(self) -> bool:
+        return True
+
+    def access_token(self) -> str:
+        with self._sign_lock:
+            if (
+                self._access_token is None
+                or self._expires_at - time.time() < PRIVATE_KEY_JWT_REFRESH_MARGIN_SECONDS
+            ):
+                self._sign()
+            return self._access_token or ""
+
+    async def _authenticate(self, base_url: str, auth_base_url: str | None = None) -> None:
+        self.access_token()
+
+    async def _refresh(self) -> None:
+        with self._sign_lock:
+            self._sign()
+
+    def _sign(self) -> None:
+        now = int(time.time())
+        self._access_token = jwt.encode(
+            {"iss": self._token, "exp": now + PRIVATE_KEY_JWT_LIFETIME_SECONDS},
+            self._key,
+            algorithm="RS256",
+        )
+        self._expires_at = now + PRIVATE_KEY_JWT_LIFETIME_SECONDS
+
+
+def _load_private_key(private_key: str) -> rsa.RSAPrivateKey:
+    # 与 Java/Node SDK 的输入形式一致：PKCS#8 或 PKCS#1 的 PEM、带字面 \n 转义的 PEM，
+    # 以及不带头尾的裸 base64（PKCS#8 或 PKCS#1 的 DER）
+    text = private_key.replace("\\n", "\n").strip()
+    if "-----BEGIN" in text:
+        key = serialization.load_pem_private_key(text.encode("utf-8"), password=None)
+    else:
+        key = _load_bare_private_key(text)
+    if not isinstance(key, rsa.RSAPrivateKey):
+        raise ValueError("not an RSA key")
+    return key
+
+
+def _load_bare_private_key(body: str) -> object:
+    for begin, end in (
+        ("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----"),
+        ("-----BEGIN RSA PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----"),
+    ):
+        try:
+            pem = f"{begin}\n{body}\n{end}"
+            return serialization.load_pem_private_key(pem.encode(), password=None)
+        except ValueError:
+            continue
+    raise ValueError("unrecognised private key body")
 
 
 class PersistentWorkerAuth(WorkerAuth):

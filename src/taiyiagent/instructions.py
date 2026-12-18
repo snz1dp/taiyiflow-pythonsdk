@@ -26,14 +26,25 @@ class _Layer:
     position: int
 
 
-def load_client_instructions(directories: Sequence[str | Path]) -> dict[str, Any] | None:
+def load_client_instructions(
+    directories: Sequence[str | Path], *, files: Sequence[str | Path] = ()
+) -> dict[str, Any] | None:
     """Build the client_instructions package from explicitly configured directories
     only; no managed/user/home discovery. Paths are disclosed relative to their
-    configured directory, never as absolute local paths."""
-    if not directories:
+    configured directory, never as absolute local paths.
+
+    ``files`` are read one by one (``project`` scope, disclosed by file name) ahead
+    of the directories, so a caller can pin a single file such as an ``AGENTS.md``.
+    """
+    if not directories and not files:
         return None
     layers: list[_Layer] = []
     position = 0
+    for file in files:
+        layer = _read_layer(Path(file), _PROJECT_PRIORITY, position)
+        if layer is not None:
+            layers.append(layer)
+            position += 1
     for directory in directories:
         # Resolve symlinks in the configured root itself so containment checks
         # compare real paths (Q13/M4); a root that cannot be resolved is skipped.
@@ -120,6 +131,19 @@ def _discover(
     if not content:
         return None
     return _Layer(scope, relative_file, content, priority, position)
+
+
+def _read_layer(file: Path, priority: int, position: int) -> _Layer | None:
+    try:
+        resolved = file.resolve(strict=True)
+        if not resolved.is_file() or resolved.stat().st_size > MAX_FILE_SIZE:
+            return None
+        content = resolved.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return None
+    if not content:
+        return None
+    return _Layer("project", resolved.name, content, priority, position)
 
 
 def _local_variant(known_file: str) -> str:

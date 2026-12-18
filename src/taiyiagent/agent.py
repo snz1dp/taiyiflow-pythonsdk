@@ -163,6 +163,7 @@ class TaiyiAgent:
         flow_adapter: Callable[[ChatRequest], ChatRequest | None] | None = None,
         principal_id_supplier: Callable[[], str | None] | None = None,
         instruction_directories: Sequence[str | Path] = (),
+        instruction_files: Sequence[str | Path] = (),
         http_client: httpx.AsyncClient | None = None,
         on_unauthorized: Callable[[], Awaitable[None]] | None = None,
         stream_hooks: list[StreamHook] | None = None,
@@ -234,6 +235,8 @@ class TaiyiAgent:
         # None keeps the (possibly mutated) original. attach/resume never invoke it.
         self.flow_adapter = flow_adapter
         self.instruction_directories = tuple(Path(item) for item in instruction_directories)
+        self.instruction_files = tuple(Path(item) for item in instruction_files)
+        self._session_owners: dict[str, str] = {}
         self._credential_headers = dict(credential_headers or {})
         self._access_token = access_token or (lambda: api_key or "")
         self._stream_hooks = list(stream_hooks or [])
@@ -579,8 +582,17 @@ class TaiyiAgent:
             self._flow_metadata[flow_id] = metadata
             return metadata
 
+    def bind_session_owner(self, flow_id: str, session_id: str, owner: str) -> None:
+        """Make a session share the workspace of every session bound to ``owner``.
+
+        Unbound sessions keep one directory per session.
+        """
+        if session_id and owner.strip():
+            self._session_owners[f"{flow_id}\0{session_id}"] = owner.strip()
+
     def workspace_for(self, flow_id: str, session_id: str) -> Path:
-        identity = f"{flow_id}\0{session_id}".encode()
+        owner = self._session_owners.get(f"{flow_id}\0{session_id}")
+        identity = f"{flow_id}\0{owner or session_id}".encode()
         digest = bytearray(hashlib.md5(identity, usedforsecurity=False).digest())
         directory = str(uuid.UUID(bytes=bytes(digest), version=3))
         root = self.workspace.resolve()
@@ -684,8 +696,12 @@ class TaiyiAgent:
             request.client_skill_packages = snapshot.as_wire()
             request.requested_skill_names = list(snapshot.requested_skill_names)
             session.run_context.skill_diagnostics = list(snapshot.diagnostics)
-        if request.client_instructions is None and self.instruction_directories:
-            request.client_instructions = load_client_instructions(self.instruction_directories)
+        if request.client_instructions is None and (
+            self.instruction_directories or self.instruction_files
+        ):
+            request.client_instructions = load_client_instructions(
+                self.instruction_directories, files=self.instruction_files
+            )
         if self.extra_client_instructions:
             request.client_instructions = merge_client_instructions(
                 request.client_instructions, self.extra_client_instructions

@@ -3,12 +3,19 @@ import base64
 import hashlib
 import os
 import socket
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs
 
 import httpx
+import jwt
 import pytest
 import respx
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from taiyiagent.errors import ApiError, AuthenticationError, ConfigurationError
 from taiyiagent.models import RecoveryPolicy
@@ -24,6 +31,7 @@ from taiyiagent.worker import (
     WorkerIdentity,
     WorkerRole,
 )
+from taiyiagent.worker import auth as auth_module
 from taiyiagent.worker.worker import default_device_name
 
 
@@ -187,10 +195,13 @@ async def test_sso_ticket_reuses_stored_credentials_and_never_touches_the_ticket
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("response", [
-    httpx.Response(200, json={"code": 500, "data": "无效的Web单点登录令牌"}),
-    httpx.Response(401, json={"code": 401}),
-])
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(200, json={"code": 500, "data": "无效的Web单点登录令牌"}),
+        httpx.Response(401, json={"code": 401}),
+    ],
+)
 @respx.mock
 async def test_sso_ticket_rejection_asks_to_export_the_deploy_config_again(
     response: httpx.Response,
@@ -239,7 +250,9 @@ async def test_sso_ticket_rejection_reports_the_upstream_reason_with_the_ticket_
 @pytest.mark.asyncio
 @respx.mock
 async def test_sso_ticket_bootstrap_failure_keeps_the_ticket_out_of_the_message() -> None:
-    respx.post("https://example.test/xeai/sso").mock(side_effect=httpx.ConnectError("one-time-ticket"))
+    respx.post("https://example.test/xeai/sso").mock(
+        side_effect=httpx.ConnectError("one-time-ticket")
+    )
     store = MemoryCredentialStore()
     auth = WorkerAuth.sso_ticket("one-time-ticket", store)
     with pytest.raises(AuthenticationError, match="SSO ticket exchange failed") as error:
@@ -249,10 +262,13 @@ async def test_sso_ticket_bootstrap_failure_keeps_the_ticket_out_of_the_message(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("response", [
-    httpx.Response(200, json={"code": 500, "data": "无效的持久登录令牌"}),
-    httpx.Response(401, json={"code": 401}),
-])
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(200, json={"code": 500, "data": "无效的持久登录令牌"}),
+        httpx.Response(401, json={"code": 401}),
+    ],
+)
 @respx.mock
 async def test_sso_ticket_rejected_persistent_token_asks_to_export_again(
     response: httpx.Response,
@@ -607,3 +623,341 @@ async def test_abnormal_exchange_response_is_an_authentication_error(
     assert salt.call_count == 1
     assert store.clear_calls == 0
     await auth.aclose()
+
+
+# --- rs256_private_key: worker signs its own 5-minute gateway token ----------
+
+_PRIVATE_KEY_APP_TOKEN = "app-token-1"
+
+
+def _rsa_private_key(
+    fmt: serialization.PrivateFormat = serialization.PrivateFormat.PKCS8,
+) -> tuple[str, rsa.RSAPublicKey]:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(serialization.Encoding.PEM, fmt, serialization.NoEncryption())
+    return pem.decode(), key.public_key()
+
+
+def _freeze_auth_clock(monkeypatch: pytest.MonkeyPatch) -> dict[str, float]:
+    clock = {"now": 1_900_000_000.0}
+    monkeypatch.setattr(auth_module, "time", SimpleNamespace(time=lambda: clock["now"]))
+    return clock
+
+
+@pytest.mark.asyncio
+async def test_private_key_auth_signs_a_five_minute_rs256_token_and_reuses_it() -> None:
+    private_key, public_key = _rsa_private_key()
+    auth = WorkerAuth.rs256_private_key(_PRIVATE_KEY_APP_TOKEN, private_key)
+    await auth.authenticate("https://example.test")
+
+    first = auth.access_token()
+    claims = jwt.decode(first, public_key, algorithms=["RS256"])
+    assert claims["iss"] == _PRIVATE_KEY_APP_TOKEN
+    assert 0 < claims["exp"] - time.time() <= auth_module.PRIVATE_KEY_JWT_LIFETIME_SECONDS
+    assert set(claims) == {"iss", "exp"}
+    # 签一次后复用，不会每次取用都重签
+    assert auth.access_token() == first
+    assert private_key not in first
+    # 私钥原文不进入任何实例属性（只保留解析后的密钥对象）
+    assert private_key.strip() not in repr(vars(auth))
+
+
+def test_private_key_auth_re_signs_when_less_than_a_minute_remains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _freeze_auth_clock(monkeypatch)
+    private_key, public_key = _rsa_private_key()
+    auth = WorkerAuth.rs256_private_key(_PRIVATE_KEY_APP_TOKEN, private_key)
+    before = auth.access_token()
+    # 同一秒内重签得到的是相同的令牌，所以把时钟拨到余量之内再验证重签
+    clock["now"] += auth_module.PRIVATE_KEY_JWT_LIFETIME_SECONDS - 1
+    assert auth._expires_at - clock["now"] < auth_module.PRIVATE_KEY_JWT_REFRESH_MARGIN_SECONDS
+
+    after = auth.access_token()
+
+    assert after != before
+    claims = jwt.decode(after, public_key, algorithms=["RS256"])
+    assert claims["exp"] == int(clock["now"]) + auth_module.PRIVATE_KEY_JWT_LIFETIME_SECONDS
+    # 余量之内仍然复用
+    assert auth.access_token() == after
+
+
+@pytest.mark.asyncio
+async def test_private_key_auth_re_signs_once_and_retries_after_a_401(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _freeze_auth_clock(monkeypatch)
+    private_key, _ = _rsa_private_key()
+    auth = WorkerAuth.rs256_private_key(_PRIVATE_KEY_APP_TOKEN, private_key)
+    stale = auth.access_token()
+    clock["now"] += 1
+    release = asyncio.Event()
+    rejected: list[str] = []
+    accepted: list[str] = []
+
+    async def operation() -> str:
+        token = auth.access_token()
+        if token == stale:
+            rejected.append(token)
+            await release.wait()
+            raise ApiError(401)
+        accepted.append(token)
+        return token
+
+    pending = [asyncio.create_task(auth.execute_with_retry(operation)) for _ in range(8)]
+    await asyncio.sleep(0)
+    release.set()
+
+    assert await asyncio.gather(*pending) == [accepted[0]] * 8
+    assert rejected == [stale] * 8
+    assert len(set(accepted)) == 1 and accepted[0] != stale
+    # 8 个并发请求只触发一次重签
+    assert auth.generation == 1
+
+
+def test_private_key_auth_signs_concurrently_without_losing_the_lock() -> None:
+    private_key, public_key = _rsa_private_key()
+    auth = WorkerAuth.rs256_private_key(_PRIVATE_KEY_APP_TOKEN, private_key)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        tokens = list(pool.map(lambda _: auth.access_token(), range(32)))
+    assert len(set(tokens)) == 1
+    jwt.decode(tokens[0], public_key, algorithms=["RS256"])
+
+
+@pytest.mark.parametrize(
+    ("form", "encoding", "key_format"),
+    [
+        pytest.param(
+            "pem", serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, id="pkcs8-pem"
+        ),
+        pytest.param(
+            "pem",
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            id="pkcs1-pem",
+        ),
+        pytest.param(
+            "escaped",
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            id="literal-backslash-n",
+        ),
+        pytest.param(
+            "bare",
+            serialization.Encoding.DER,
+            serialization.PrivateFormat.PKCS8,
+            id="bare-pkcs8-der",
+        ),
+        pytest.param(
+            "bare",
+            serialization.Encoding.DER,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            id="bare-pkcs1-der",
+        ),
+    ],
+)
+def test_private_key_auth_accepts_the_java_and_node_key_input_forms(
+    form: str, encoding: serialization.Encoding, key_format: serialization.PrivateFormat
+) -> None:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    material = key.private_bytes(encoding, key_format, serialization.NoEncryption())
+    if form == "escaped":
+        private_key = material.decode().replace("\n", "\\n")
+    else:
+        private_key = base64.b64encode(material).decode() if form == "bare" else material.decode()
+
+    auth = WorkerAuth.rs256_private_key(_PRIVATE_KEY_APP_TOKEN, private_key)
+
+    claims = jwt.decode(auth.access_token(), key.public_key(), algorithms=["RS256"])
+    assert claims["iss"] == _PRIVATE_KEY_APP_TOKEN
+
+
+@pytest.mark.parametrize(
+    "private_key",
+    [
+        pytest.param("not a key", id="garbage"),
+        pytest.param(
+            "-----BEGIN PRIVATE KEY-----\nnot a key\n-----END PRIVATE KEY-----", id="pem-garbage"
+        ),
+        pytest.param(
+            Ed25519PrivateKey.generate()
+            .private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+            .decode(),
+            id="ed25519-pem",
+        ),
+        pytest.param(
+            base64.b64encode(
+                Ed25519PrivateKey.generate().private_bytes(
+                    serialization.Encoding.DER,
+                    serialization.PrivateFormat.PKCS8,
+                    serialization.NoEncryption(),
+                )
+            ).decode(),
+            id="ed25519-bare-der",
+        ),
+    ],
+)
+def test_private_key_auth_rejects_non_rsa_keys_and_garbage_without_echoing_them(
+    private_key: str,
+) -> None:
+    with pytest.raises(ConfigurationError) as excinfo:
+        WorkerAuth.rs256_private_key(_PRIVATE_KEY_APP_TOKEN, private_key)
+
+    message = str(excinfo.value)
+    assert message.startswith("Invalid private key for rs256_private_key")
+    assert "PRIVATE KEY" not in message
+    for line in private_key.replace("\\n", "\n").splitlines():
+        body = "".join(line.split())
+        if body and not body.startswith("-----"):
+            assert body not in message
+
+
+@pytest.mark.parametrize(
+    "private_key",
+    [
+        pytest.param("", id="blank"),
+        pytest.param("not a key", id="garbage"),
+        pytest.param(
+            Ed25519PrivateKey.generate()
+            .private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+            .decode(),
+            id="ed25519",
+        ),
+    ],
+)
+def test_private_key_auth_rejects_unusable_private_keys(private_key: str) -> None:
+    with pytest.raises(ConfigurationError, match="Invalid private key for rs256_private_key"):
+        WorkerAuth.rs256_private_key(_PRIVATE_KEY_APP_TOKEN, private_key)
+    with pytest.raises(ConfigurationError, match="Authentication token is required"):
+        WorkerAuth.rs256_private_key("  ", private_key or "unused")
+
+
+# --- 401 retry through the real RestClient, wired like DigitalWorker --------------
+
+
+class _StaleTokenGate:
+    """401 for the stale token, 200 otherwise; records every Authorization header.
+
+    A frozen clock would make the re-signed token identical to the stale one, so a
+    rejection also advances the clock by a second before the client re-signs.
+    """
+
+    def __init__(self, stale: str, clock: dict[str, float], *, always: bool = False) -> None:
+        self._stale = f"Bearer {stale}"
+        self._clock = clock
+        self._always = always
+        self.tokens: list[str | None] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.tokens.append(request.headers.get("Authorization"))
+        if self._always or self.tokens[-1] == self._stale:
+            self._clock["now"] += 1
+            return httpx.Response(401, json={"detail": "stale token"})
+        return httpx.Response(200, json={"ok": True})
+
+
+def _worker_wired_rest_client(
+    worker: DigitalWorker, gate: _StaleTokenGate
+) -> tuple[RestClient, httpx.AsyncClient]:
+    """The RestClient DigitalWorker builds, with its on_unauthorized wiring, on a local
+    transport."""
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(gate))
+    rest = RestClient(
+        worker.base_url,
+        access_token=worker._access_token,
+        timeout=worker.request_timeout,
+        credential_headers=worker._credential_headers,
+        client=http_client,
+        on_unauthorized=(
+            worker._refresh_after_unauthorized if worker.auth.supports_refresh else None
+        ),
+        login_path_patterns=worker._login_path_patterns,
+    )
+    return rest, http_client
+
+
+def _private_key_worker(tmp_path: Path) -> tuple[DigitalWorker, str]:
+    private_key, _ = _rsa_private_key()
+    worker = DigitalWorker(
+        base_url="https://example.test",
+        auth=WorkerAuth.rs256_private_key(_PRIVATE_KEY_APP_TOKEN, private_key),
+        workspace=tmp_path,
+        identity=WorkerIdentity("worker-1", "Worker"),
+        identity_validator=SimpleNamespace(validate=lambda *args: None),
+    )
+    return worker, worker.auth.access_token()
+
+
+@pytest.mark.asyncio
+async def test_real_rest_client_recovers_from_a_transient_401_with_one_re_sign(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    clock = _freeze_auth_clock(monkeypatch)
+    worker, stale = _private_key_worker(tmp_path)
+    gate = _StaleTokenGate(stale, clock)
+    rest, http_client = _worker_wired_rest_client(worker, gate)
+    try:
+        result = await worker.auth.execute_with_retry(lambda: rest.get("/api/v1/thing"))
+
+        assert result == {"ok": True}
+        assert gate.tokens == [f"Bearer {stale}", f"Bearer {worker.auth.access_token()}"]
+        assert worker.auth.access_token() != stale
+        assert worker.auth.generation == 1
+    finally:
+        await rest.aclose()
+        await http_client.aclose()
+        await worker.aclose()
+
+
+@pytest.mark.asyncio
+async def test_real_rest_client_bounds_the_requests_for_a_permanently_rejected_token(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    clock = _freeze_auth_clock(monkeypatch)
+    worker, stale = _private_key_worker(tmp_path)
+    # RestClient 重试一次，execute_with_retry 再重试一次：共 4 个请求、2 次重签
+    gate = _StaleTokenGate(stale, clock, always=True)
+    rest, http_client = _worker_wired_rest_client(worker, gate)
+    try:
+        with pytest.raises(ApiError) as excinfo:
+            await worker.auth.execute_with_retry(lambda: rest.get("/api/v1/thing"))
+
+        assert excinfo.value.status_code == 401
+        assert len(gate.tokens) == 4
+        assert worker.auth.generation == 2
+    finally:
+        await rest.aclose()
+        await http_client.aclose()
+        await worker.aclose()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_401s_through_the_real_rest_client_re_sign_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    clock = _freeze_auth_clock(monkeypatch)
+    worker, stale = _private_key_worker(tmp_path)
+    gate = _StaleTokenGate(stale, clock)
+    rest, http_client = _worker_wired_rest_client(worker, gate)
+    try:
+        results = await asyncio.gather(
+            *(worker.auth.execute_with_retry(lambda: rest.get("/api/v1/thing")) for _ in range(8))
+        )
+
+        assert results == [{"ok": True}] * 8
+        assert f"Bearer {stale}" in gate.tokens
+        assert gate.tokens[-1] != f"Bearer {stale}"
+        assert worker.auth.generation == 1
+        assert len(gate.tokens) <= 16
+    finally:
+        await rest.aclose()
+        await http_client.aclose()
+        await worker.aclose()

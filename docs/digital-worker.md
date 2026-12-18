@@ -605,6 +605,7 @@ outbox:
 - `relation-sessions` 条目不得为空白，去重后最多 5 个。
 - `client-type` 留空时对话请求使用 `device`；它只影响对话请求，不影响协同握手。
 - `default-flow-id` 只在派单 payload 缺 `flow_id` 时使用，不进入对话请求。
+- 机器人自身的指令只读取主工作区根目录下的 `AGENTS.md`（即随 `worker.yml` 下发的那份）；放在同一目录的 `CLAUDE.md`、`AGENTS.local.md` 不会被读取。`request.instruction-directories` 配置的目录仍按各自规则加载 `CLAUDE.md`、`AGENTS.md`、`.github/copilot-instructions.md` 及对应的 `.local.md` 变体，排在主工作区 `AGENTS.md` 之后。
 
 `permission.rules` 的每条规则包含 `action`、`tool-name`、`command-prefix`，`permission.categories` 是「工具类别 → 策略」的映射。浏览器权限模式在 `tools.browser.permission-mode`（`ask`/`follow_a_plan`/`skip_all_permission_checks`，缺省 `ask`），浏览器其余键（网络策略、远程端点、登录页探测）见[浏览器工具](browser.md)。
 

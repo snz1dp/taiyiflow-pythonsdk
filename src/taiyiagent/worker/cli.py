@@ -27,7 +27,7 @@ from .identity import (
 )
 from .subtasks import SubtaskMcpResolver
 from .tasks import TaskReporter, WorkerTaskHandler
-from .worker import DigitalWorker, WorkerHook
+from .worker import DigitalWorker, WorkerHook, install_workspace_instructions
 
 log = logging.getLogger("taiyiagent.worker")
 
@@ -61,6 +61,10 @@ def build_worker(config: WorkerConfig, secrets: Mapping[str, str]) -> DigitalWor
         SubtaskMcpResolver | None, _optional(extensions.subtask_mcp_resolver, "resolve")
     )
     hooks = [cast(WorkerHook, _instance(path, "on_ready")) for path in extensions.hooks]
+    install_workspace_instructions(
+        config.config_path.parent if config.config_path is not None else None,
+        config.workspace,
+    )
     identity = (
         WorkerIdentity(config.identity.worker_id, config.identity.display_name)
         if config.identity.worker_id.strip()

@@ -33,6 +33,8 @@ class AuthType(StrEnum):
     JWT = "jwt"
     PERSISTENT_TOKEN = "persistent_token"  # noqa: S105
     SSO_TICKET = "sso_ticket"
+    # Worker 用 RSA 私钥自签短时效的 RS256 令牌；token 是签发方标识
+    RS256_PRIVATE_KEY = "rs256_private_key"  # noqa: S105
 
 
 class ApprovalChannel(StrEnum):
@@ -50,10 +52,14 @@ class WorkerAuthConfig:
     # Name of the environment variable holding the optional tyac- principal
     # credential; never the credential itself.
     principal_credential_secret: str = ""
+    # Name of the environment variable holding the RSA private key for
+    # ``rs256_private_key``; never the key itself.
+    private_key_secret: str = ""
     # Deployment-provided JSON file (worker.yml ``auth.secrets-file``) holding the
-    # plaintext ``token`` and the optional ``principal-credential``. Only the path
-    # is kept here; the values are read by ``create_auth()`` and never stored on
-    # the config. Mutually exclusive with the two ``*_secret`` names above.
+    # plaintext ``token``, the optional ``private-key`` and the optional
+    # ``principal-credential``. Only the path is kept here; the values are read by
+    # ``create_auth()`` and never stored on the config. Mutually exclusive with
+    # the ``*_secret`` names above.
     secrets_file: Path | None = None
 
     def __post_init__(self) -> None:
@@ -64,6 +70,7 @@ class WorkerAuthConfig:
             for name, value in (
                 ("token-secret", self.token_secret),
                 ("principal-credential-secret", self.principal_credential_secret),
+                ("private-key-secret", self.private_key_secret),
             )
             if value.strip()
         ]
@@ -424,6 +431,8 @@ class WorkerConfig:
     extensions: WorkerExtensionsConfig = field(default_factory=WorkerExtensionsConfig)
     health_check: WorkerHealthCheckConfig = field(default_factory=WorkerHealthCheckConfig)
     state_dir: Path | None = None
+    # The loaded YAML file; the AGENTS.md beside it is installed into the workspace.
+    config_path: Path | None = None
     outbox: WorkerOutboxConfig = field(default_factory=WorkerOutboxConfig)
     tools: WorkerToolsConfig = field(default_factory=WorkerToolsConfig)
     mcp: WorkerMcpConfig = field(default_factory=WorkerMcpConfig)
@@ -473,6 +482,7 @@ class WorkerConfig:
                     credential_file=_path(auth_values.get("credential_file")),
                     key_file=_path(auth_values.get("key_file")),
                     principal_credential_secret=_text(auth_values, "principal_credential_secret"),
+                    private_key_secret=_text(auth_values, "private_key_secret"),
                     secrets_file=_path(auth_values.get("secrets_file")),
                 ),
                 identity=WorkerIdentityConfig(
@@ -519,6 +529,7 @@ class WorkerConfig:
                 extensions=_extensions(values),
                 health_check=_health_check(values),
                 state_dir=_path(values.get("state_dir")),
+                config_path=config_path,
                 outbox=_outbox(values),
                 tools=_tools(values),
                 mcp=_mcp(values),
@@ -539,9 +550,27 @@ class WorkerConfig:
         )
         if file_secrets is not None:
             token = file_secrets[SECRETS_FILE_TOKEN_KEY]
+            private_key = file_secrets.get(SECRETS_FILE_PRIVATE_KEY_KEY, "")
         else:
             token = secrets.get(self.auth.token_secret, "") if self.auth.token_secret else ""
-        if self.auth.type in (AuthType.PERSISTENT_TOKEN, AuthType.SSO_TICKET):
+            if self.auth.private_key_secret:
+                private_key = secrets.get(self.auth.private_key_secret, "")
+            else:
+                private_key = ""
+        if self.auth.type is AuthType.RS256_PRIVATE_KEY:
+            if not token.strip():
+                raise ConfigurationError(
+                    f"Secret is missing or blank: {self.auth.token_secret or '<unset>'}"
+                )
+            if not private_key.strip():
+                source = (
+                    f"'{SECRETS_FILE_PRIVATE_KEY_KEY}' key of auth.secrets-file"
+                    if file_secrets is not None
+                    else self.auth.private_key_secret or "<unset>"
+                )
+                raise ConfigurationError(f"Secret is missing or blank: {source}")
+            auth = WorkerAuth.rs256_private_key(token, private_key)
+        elif self.auth.type in (AuthType.PERSISTENT_TOKEN, AuthType.SSO_TICKET):
             if self.auth.credential_file is None or self.auth.key_file is None:
                 raise ConfigurationError(
                     "auth.credential-file and auth.key-file are required for "
@@ -603,6 +632,7 @@ class WorkerConfig:
 
 SECRETS_FILE_TOKEN_KEY = "token"  # noqa: S105 - JSON key name, not a credential
 SECRETS_FILE_PRINCIPAL_CREDENTIAL_KEY = "principal-credential"
+SECRETS_FILE_PRIVATE_KEY_KEY = "private-key"
 
 
 def _secrets_file_values(path: Path) -> dict[str, str]:
@@ -624,6 +654,11 @@ def _secrets_file_values(path: Path) -> dict[str, str]:
     token = raw.get(SECRETS_FILE_TOKEN_KEY)
     if not isinstance(token, str) or not token.strip():
         raise ConfigurationError(f"auth.secrets-file is missing the 'token' key: {path}")
+    private_key = raw.get(SECRETS_FILE_PRIVATE_KEY_KEY)
+    if private_key is not None and not isinstance(private_key, str):
+        raise ConfigurationError(
+            f"auth.secrets-file has an invalid '{SECRETS_FILE_PRIVATE_KEY_KEY}' key: {path}"
+        )
     credential = raw.get(SECRETS_FILE_PRINCIPAL_CREDENTIAL_KEY)
     if credential is not None and not isinstance(credential, str):
         raise ConfigurationError(
@@ -635,6 +670,7 @@ def _secrets_file_values(path: Path) -> dict[str, str]:
     return {
         SECRETS_FILE_TOKEN_KEY: token.strip(),
         SECRETS_FILE_PRINCIPAL_CREDENTIAL_KEY: (credential or "").strip(),
+        SECRETS_FILE_PRIVATE_KEY_KEY: (private_key or "").strip(),
     }
 
 

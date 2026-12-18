@@ -81,15 +81,16 @@ systemd 样例使用 `Restart=on-failure`，因此退出码 `2` 会在 `RestartS
 |----|--------|------|
 | `base-url` | 必填 | 平台地址 |
 | `workspace` | 必填 | 会话工作区根目录；文件、Shell、截图与技能都在其下 |
-| `state-dir` | 无 | Outbox 落盘目录；不配置时 Outbox 仅在内存中，进程重启即丢失待补传记录 |
+| `state-dir` | 无 | Outbox 落盘目录，同时保存会话工作区归属（`session-owners.json`，重启后恢复的会话仍落在来源用户共用的工作区）；不配置时两者都只在内存中，进程重启即丢失 |
 | `service-base-url` / `auth-base-url` | 空 | 见上节 |
 | `login-path-patterns` | 空 | REST 登录重定向判定使用的登录路径片段；声明后替换内置的 `/login` |
 | `collaboration-client-type` | 按认证形态推导 | 协同握手类型：`text` / `agentbot` / `assistant` |
 | `client-id` / `device-id` | 自动生成 | 终端标识；留空时 `client-id` 取随机 UUID，`device-id` 取认证的设备标识 |
 | `recovery-policy` | `auto` | 任务会话断连后的恢复策略 |
 | `permission-policy` | `confirm` | 工具权限总策略 |
-| `auth.type` | 必填 | `api_key` / `jwt` / `persistent_token` / `sso_ticket` |
-| `auth.token-secret` | 空 | **环境变量名**，其值才是令牌；YAML 不保存令牌本身 |
+| `auth.type` | 必填 | `api_key` / `jwt` / `persistent_token` / `sso_ticket` / `rs256_private_key` |
+| `auth.token-secret` | 空 | **环境变量名**，其值才是令牌（`rs256_private_key` 时为应用 token，作为令牌的 `iss`）；YAML 不保存令牌本身 |
+| `auth.private-key-secret` | 空 | `rs256_private_key` 必填：RSA 私钥的环境变量名（PKCS#1/PKCS#8 PEM，或裸 base64 内容）；Worker 用它自签 5 分钟有效的 RS256 令牌，剩余不足 60 秒时自动重签 |
 | `auth.credential-file` / `auth.key-file` | 无 | `persistent_token`、`sso_ticket` 必填：加密凭证文件与密钥文件，应位于 workspace 与 state 之外，且放在持久卷上 |
 | `auth.principal-credential-secret` | 空 | 可选的接入凭证环境变量名（`tyac-` 开头的主体凭证） |
 | `identity.worker-id` | 空 | 为空时需要 `extensions.worker-registrar` 向平台登记并取得身份 |

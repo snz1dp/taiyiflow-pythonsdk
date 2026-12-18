@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
+import os
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,7 +22,9 @@ from taiyiagent import (
     TaiyiAgent,
     TransportError,
 )
+from taiyiagent.collaboration import TaskDispatch
 from taiyiagent.worker import DigitalWorker, WorkerAuth, WorkerIdentity, WorkerState
+from taiyiagent.worker.session_owners import SESSION_OWNERS_FILENAME, SessionOwnerStore
 from taiyiagent.worker.session_tasks import AgentSessionTaskHandler, _new_execution
 
 BASE = "https://example.test"
@@ -325,3 +330,182 @@ async def test_worker_paused_or_offline_acks_ignored_stopped(tmp_path: Path) -> 
     assert len(sent) == 2
     assert sent[1][3] == "ignored_stopped"
     await worker.aclose()
+
+
+# --- session workspace owner survives a worker restart (D10) ---------------------
+
+
+def source_user_task(task_id: str, session_id: str, user: str) -> TaskDispatch:
+    fields: dict[str, str] = {
+        "task_id": task_id,
+        "task_kind": "remote_task",
+        "task_type": "task",
+        "flow_id": "flow-1",
+        "input_value": "hello",
+        "session_id": session_id,
+        "instance_id": "",
+        "request_mode": "agent",
+        "version": "1",
+        "child_session_id": "",
+        "child_run_id": "",
+        "source_session_id": "",
+        "source_run_id": "",
+        "source_message_id": "",
+        "schedule_id": "",
+        "run_record_id": "",
+        "source_principal_type": "user",
+        "source_principal_id": user,
+    }
+    return TaskDispatch(**fields, payload={})  # type: ignore[arg-type]  # noqa: PGH003
+
+
+def make_worker(tmp_path: Path, *, state: bool = True) -> DigitalWorker:
+    return DigitalWorker(
+        base_url=BASE,
+        auth=WorkerAuth.api_key("secret"),
+        workspace=tmp_path / "workspace",
+        state_dir=tmp_path / "state" if state else None,
+        identity=WorkerIdentity("worker-1", "Worker"),
+        identity_validator=SimpleNamespace(validate=lambda *args: None),
+    )
+
+
+@respx.mock
+async def test_resumed_session_keeps_its_source_user_workspace_after_a_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mock_resumable(checkpoint())
+    worker = make_worker(tmp_path)
+    before = worker._session_handler.agent_for("flow-1")
+    patch_stream(monkeypatch, before, complete, [])
+    await worker.execute(source_user_task("task-1", "session-1", "user-a"), None)
+    await worker.execute(source_user_task("task-2", "session-2", "user-a"), None)
+    await worker.execute(source_user_task("task-3", "session-3", "user-b"), None)
+    shared = before.workspace_for("flow-1", "session-1")
+    assert before.workspace_for("flow-1", "session-2") == shared
+    user_b = before.workspace_for("flow-1", "session-3")
+    assert user_b != shared
+    state_file = tmp_path / "state" / SESSION_OWNERS_FILENAME
+    assert json.loads(state_file.read_text(encoding="utf-8")) == {
+        "flow-1\0session-1": "user\0user-a",
+        "flow-1\0session-2": "user\0user-a",
+        "flow-1\0session-3": "user\0user-b",
+    }
+    await worker.aclose()
+
+    # 重启：全新的进程内状态，同一个 state 目录与工作区
+    restarted = make_worker(tmp_path)
+    after = restarted._session_handler.agent_for("flow-1")
+    resumed: list[ChatRequest] = []
+    patch_stream(monkeypatch, after, complete, resumed)
+    acks: list[str] = []
+
+    async def ack(result: str) -> None:
+        acks.append(result)
+
+    await restarted._session_handler.resume_agent_loop(resume_request(), ack)
+    execution = restarted._session_handler._sessions[KEY]
+    assert execution.resume_task is not None
+    await execution.resume_task
+
+    assert acks == ["accepted"]
+    assert resumed[0].execution_mode == "resume"
+    assert resumed[0].session_id == "session-1"
+    # 恢复的会话落在来源用户 A 重启前共用的工作区，而不是按会话新建的目录
+    assert after.workspace_for("flow-1", "session-1") == shared
+    assert after.workspace_for("flow-1", "session-2") == shared
+    # 其他来源用户的会话仍然隔离
+    assert after.workspace_for("flow-1", "session-3") == user_b
+    assert after.workspace_for("flow-1", "session-4") not in {shared, user_b}
+    await restarted.aclose()
+
+
+@respx.mock
+async def test_session_owner_bindings_stay_in_memory_without_a_state_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = make_worker(tmp_path, state=False)
+    agent = worker._session_handler.agent_for("flow-1")
+    patch_stream(monkeypatch, agent, complete, [])
+    await worker.execute(source_user_task("task-1", "session-1", "user-a"), None)
+    await worker.execute(source_user_task("task-2", "session-2", "user-a"), None)
+    await worker.execute(source_user_task("task-3", "session-3", "user-b"), None)
+
+    shared = agent.workspace_for("flow-1", "session-1")
+    assert agent.workspace_for("flow-1", "session-2") == shared
+    assert agent.workspace_for("flow-1", "session-3") != shared
+    assert worker.state_dir is None
+    written = {name for _, _, files in os.walk(tmp_path) for name in files}
+    assert SESSION_OWNERS_FILENAME not in written
+    await worker.aclose()
+
+
+def _restored(store: SessionOwnerStore, flow_id: str = "flow-1") -> list[tuple[str, str, str]]:
+    bound: list[tuple[str, str, str]] = []
+    store.restore(SimpleNamespace(bind_session_owner=lambda *args: bound.append(args)), flow_id)
+    return bound
+
+
+def _warnings(caplog: pytest.LogCaptureFixture, text: str) -> int:
+    return sum(text in record.getMessage() for record in caplog.records)
+
+
+def test_session_owner_store_ignores_an_unreadable_file(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    state_dir = tmp_path / "state"
+    state_file = state_dir / SESSION_OWNERS_FILENAME
+    state_dir.mkdir()
+    for content in ("not json", "{"):
+        state_file.write_text(content, encoding="utf-8")
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="taiyiagent.worker.session_owners"):
+            assert _restored(SessionOwnerStore(state_dir)) == []
+            assert _warnings(caplog, "Unable to read") == 1
+
+    # 合法的 JSON 但条目不合法时静默忽略
+    for content in ('["flow-1"]', '{"flow-1\\0session-1": 7, 5: "user\\0user-a"}'):
+        state_file.write_text(content, encoding="utf-8")
+        assert _restored(SessionOwnerStore(state_dir)) == []
+
+    # 损坏的文件不影响之后的写入：下一次绑定会整体替换成合法内容
+    store = SessionOwnerStore(state_dir)
+    store.bind("flow-1", "session-1", "user\0user-a")
+    assert json.loads(state_file.read_text(encoding="utf-8")) == {
+        "flow-1\0session-1": "user\0user-a"
+    }
+    assert _restored(SessionOwnerStore(state_dir)) == [("flow-1", "session-1", "user\0user-a")]
+    # 其他 flow 的绑定不会被恢复到当前 flow
+    store.bind("flow-2", "session-1", "user\0user-b")
+    assert _restored(SessionOwnerStore(state_dir)) == [("flow-1", "session-1", "user\0user-a")]
+
+
+def test_session_owner_store_keeps_the_binding_when_the_write_fails(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # 占住状态目录路径的文件让 mkdir 失败
+    state_dir = tmp_path / "state"
+    state_dir.write_text("", encoding="utf-8")
+    store = SessionOwnerStore(state_dir)
+    with caplog.at_level(logging.WARNING, logger="taiyiagent.worker.session_owners"):
+        store.bind("flow-1", "session-1", "user\0user-a")
+        store.bind("flow-1", "session-2", "user\0user-b")
+    assert _warnings(caplog, "Unable to persist") == 2
+    # 写入失败不影响本次运行内的共享
+    assert _restored(store) == [
+        ("flow-1", "session-1", "user\0user-a"),
+        ("flow-1", "session-2", "user\0user-b"),
+    ]
+    assert [item.name for item in tmp_path.iterdir()] == ["state"]
+
+
+def test_session_owner_store_skips_blank_session_ids_without_creating_the_directory(
+    tmp_path: Path,
+) -> None:
+    store = SessionOwnerStore(tmp_path / "state")
+    store.bind("flow-1", "", "user\0user-a")
+    store.bind("flow-1", "session-1", "user\0user-a")
+    store.bind("flow-1", "session-1", "user\0user-a")
+    assert json.loads(
+        (tmp_path / "state" / SESSION_OWNERS_FILENAME).read_text(encoding="utf-8")
+    ) == {"flow-1\0session-1": "user\0user-a"}
