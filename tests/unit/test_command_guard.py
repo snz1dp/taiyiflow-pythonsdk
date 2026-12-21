@@ -185,6 +185,58 @@ def test_script_destructive_operations_are_denied() -> None:
     assert_denied("powershell -c 'Remove-Item -Recurse -Force C:\\Users\\alice\\Documents'")
 
 
+def test_script_destructive_ignores_interpreter_path() -> None:
+    assert_allowed(
+        "/Users/neeker/miniforge3/envs/voiceprint/bin/python -c "
+        '"import os, tempfile; f = tempfile.NamedTemporaryFile(delete=False); os.unlink(f.name)"'
+    )
+    assert_allowed("/usr/bin/python3 -c \"import os; os.remove('/tmp/cache.bin')\"")
+    assert_allowed("/usr/bin/python3 -c \"import os; os.chmod('/tmp/run.sh', 0o755)\"")
+    assert_allowed(
+        "/Users/neeker/.nvm/versions/node/v22.0.0/bin/node -e "
+        "\"require('fs').unlinkSync('/tmp/a.txt')\""
+    )
+    assert_allowed(
+        "/usr/bin/python3 -c \"import subprocess; subprocess.run(['black', '--check', 'src'])\""
+    )
+    assert_allowed(
+        "/usr/bin/python3 -c \"import os; p = '/bin/ls'; print(p); os.remove('/tmp/x')\""
+    )
+    assert_allowed(
+        "/usr/bin/python3 -c \"import os; os.remove('/tmp/x')\np = '/etc/data'\""
+    )
+    assert_allowed("ruby -e 'FileUtils.rm_rf(\"/tmp/build\")'")
+    assert_allowed("perl -e 'rmdir \"/tmp/empty\"'")
+    assert_allowed(
+        "python3 -c \"import os; os.remove('D:\\\\work\\\\cache.bin')\""
+    )
+    assert_allowed("python3 -c \"import os; os.remove('/tmp/lib/data.bin')\"")
+    assert_allowed("python3 -c \"import os; os.remove('/tmp/etc/notes.txt')\"")
+    assert_allowed("python3 -c \"import os; os.remove('/etcetera')\"")
+
+
+def test_script_destructive_still_denies_sensitive_call_arguments() -> None:
+    assert_denied("python3 -c 'import os; os.remove(\"/etc/passwd\")'")
+    assert_denied("python3 -c 'import os; os.unlink(\"/usr/lib/x.so\")'")
+    assert_denied("node -e \"require('fs').unlinkSync('/home/user/file')\"")
+    assert_denied("python3 -c 'import os; os.remove(\"~/.ssh/id_rsa\")'")
+    assert_denied("powershell -Command 'Remove-Item C:\\Users\\alice\\.ssh\\id_rsa'")
+    assert_denied("powershell -Command 'Remove-Item ~/Documents/notes.txt'")
+    assert_denied("powershell -Command 'Remove-Item -Recurse -Force /home/alice'")
+    assert_denied("ruby -e 'FileUtils.rm_rf(\"/etc/\")'")
+    assert_denied("ruby -e \"FileUtils.rm_rf('/home/user')\"")
+    assert_denied("php -r \"unlink('/etc/passwd');\"")
+    assert_denied("php -r 'unlink(\"/usr/bin/x\");'")
+    assert_denied("perl -e 'unlink \"/etc/passwd\"'")
+    assert_denied("perl -e 'unlink(\"/etc/passwd\")'")
+    assert_denied("python3 -c \"import os; os.remove('C:\\\\Windows\\\\System32\\\\x.dll')\"")
+    assert_denied("python3 -c \"import os; os.remove('C:\\\\Users\\\\alice\\\\.ssh\\\\id_rsa')\"")
+    assert_denied("ruby -e 'FileUtils.rm_rf(\"/etc\")'")
+    assert_denied("ruby -e \"FileUtils.rm_rf('/home')\"")
+    assert_denied("python3 -c \"import os; os.remove('/usr')\"")
+    assert_denied("perl -e 'unlink \"/etc\"'")
+
+
 # ---------- windows destructive ----------
 
 

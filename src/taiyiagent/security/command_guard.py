@@ -257,6 +257,25 @@ SCRIPT_DESTRUCTIVE_APIS = (
     "remove-itemproperty",
     "clear-item",
 )
+# 解释器自身就在 bin/ 等系统目录里，整条命令匹配会把任意 unlink 误判成删除系统路径；
+# 只认破坏性调用同一行的实参窗口内的路径。实参窗口以 "(" 或空白起头：
+# PowerShell cmdlet 形如 Remove-Item ~/Documents/x，不带括号
+SCRIPT_DESTRUCTIVE_CALL = re.compile(
+    r"(?:"
+    + "|".join(re.escape(api.removesuffix("(")) for api in SCRIPT_DESTRUCTIVE_APIS)
+    + r")(?:\s*\(\s*|\s+)[^)\n]{0,200}"
+)
+# 系统目录片段带尾斜杠：既匹配不到 rm_rf("/etc") 这种无尾斜杠写法，又会误中 /tmp/lib/x 这类子串；
+# 实参窗口里按完整路径段匹配，目录名后须接斜杠、引号、空白或结尾
+_SCRIPT_SYSTEM_DIR_SEGMENTS = tuple(
+    d.rstrip("/") for d in (*SYSTEM_DIRECTORIES, *HOME_DIRECTORY_FRAGMENTS) if d.startswith("/")
+)
+_SCRIPT_SYSTEM_DIR = re.compile(
+    r"(?:^|[\"'`\s(])("
+    + "|".join(re.escape(d) for d in _SCRIPT_SYSTEM_DIR_SEGMENTS)
+    + r")(?=[/\"'`\s)]|$)"
+)
+_SCRIPT_HOME_FRAGMENTS = tuple(f for f in HOME_DIRECTORY_FRAGMENTS if not f.startswith("/"))
 
 VARIABLE_EXPANSION = re.compile(r"\$(?:[A-Za-z_0-9?@*#!]|\{|\()")
 ENV_FILE = re.compile(
@@ -876,17 +895,19 @@ def _dangerous_message_for_nested(analysis: AnalysisResult, preview: str) -> str
 def _script_destructive_message(analysis: AnalysisResult, preview: str) -> str | None:
     if not (_candidate_bases(analysis) & SCRIPT_EXECUTABLES):
         return None
-    if not _contains_any(preview, SCRIPT_DESTRUCTIVE_APIS):
-        return None
-    fragment = _matching_fragment(preview, SENSITIVE_PATH_FRAGMENTS)
-    if fragment is None:
-        fragment = _matching_fragment(preview, SYSTEM_DIRECTORIES)
-    if fragment is None:
-        fragment = _matching_fragment(preview, HOME_DIRECTORY_FRAGMENTS)
-    if fragment is None and MAC_HOME_ROOT.search(preview):
-        fragment = "/users/"
-    if fragment is not None:
-        return f"检测到脚本语言对敏感路径执行破坏性操作（{fragment}），已拦截。"
+    for match in SCRIPT_DESTRUCTIVE_CALL.finditer(preview):
+        fragment = _matching_fragment(match.group(0), SENSITIVE_PATH_FRAGMENTS)
+        if fragment is None:
+            fragment = _matching_fragment(match.group(0), _SCRIPT_HOME_FRAGMENTS)
+        if fragment is None:
+            system_dir = _SCRIPT_SYSTEM_DIR.search(match.group(0))
+            fragment = system_dir.group(1) if system_dir else None
+        if fragment is None and MAC_HOME_ROOT.search(match.group(0)):
+            fragment = "/users/"
+        if fragment is None and WINDOWS_SYSTEM_PATH.search(match.group(0)):
+            fragment = "Windows 系统目录"
+        if fragment is not None:
+            return f"检测到脚本语言对敏感路径执行破坏性操作（{fragment}），已拦截。"
     if "shutil.rmtree" in preview:
         return "检测到脚本语言递归删除目录，已拦截。"
     if "os.system" in preview and RM_WORD.search(preview):
