@@ -10,6 +10,7 @@
 - 一个 `TaiyiAgent` 绑定一个 Flow，多会话并行且独立取消、审批和恢复。
 - WebSocket/SSE 流式对话、REST 能力面与四类 Hook。
 - File/Search/Shell、媒体理解、SKILL、可选 Chromium、Streamable HTTP/stdio MCP。
+- 代码模式（`code_mode_enabled=True`，默认关闭）：模型用一段 JavaScript 脚本编排多次工具调用，脚本由本机 Node.js 22+ 子进程执行，见[代码模式](docs/code-mode.md)。
 - `pause`/`cancel`/`attach`/`resume`/`retry`/`repeat` 与有界结果 Outbox。
 - 可选协同连接、DigitalWorker、身份 SPI、平台审批、加密凭证与受控子任务。
 
@@ -64,7 +65,7 @@ if __name__ == "__main__":
 - [快速开始](docs/getting-started.md)
 - [智能体与会话](docs/agent-and-session.md)
 - [Hook 与权限审批](docs/hooks.md)
-- [内置工具](docs/plugins.md)、[技能](docs/skills.md)、[浏览器](docs/browser.md)、[MCP](docs/mcp.md)
+- [内置工具](docs/plugins.md)、[技能](docs/skills.md)、[代码模式](docs/code-mode.md)、[浏览器](docs/browser.md)、[MCP](docs/mcp.md)
 - [执行控制与恢复](docs/execution-control.md)
 - [DigitalWorker](docs/digital-worker.md) 与 [协同插件](docs/collaboration.md)
 - [部署](docs/deployment.md)、[可观测性](docs/observability.md)、[质量验证与验收](docs/verification.md)、[协议参考](docs/protocol.md)

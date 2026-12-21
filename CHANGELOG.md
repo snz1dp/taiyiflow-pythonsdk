@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 新增（代码模式，2026-12-21）
+
+- 新增代码模式（代码编排）：`TaiyiAgent(code_mode_enabled=True)` 开启后，模型通过 `run_code` 提交一段 JavaScript 脚本编排多次工具调用，脚本由本机 Node.js 22+ 子进程执行（可用环境变量 `TAIYI_CODE_MODE_NODE` 指定可执行文件）。默认关闭；`agent.session(code_mode_override="on" | "off")` 与 `AgentSession.code_mode_override` 可按会话覆盖。
+- 开启后首帧的 `client_mcp_servers.local` 只保留 `run_code` 与对话控制工具，`available_tools` 列出脚本可调的 `c_local_<工具名>`、`c_<组名>_<工具名>`，并追加 `code_mode` 指令层；服务端工具经 `GET /api/v1/agents/client/tool/list` 发现，脚本里的 `p_`/`s_` 调用经 `POST /api/v1/agents/client/tool/call` 执行，本机子调用在结果之前一次性上报到 `POST /api/v1/agents/client/tool/sub-calls`。
+- 脚本内的工具调用按预批准派发：权限 Hook 的 `ASK` 视为 `ALLOW`、`DENY` 照常拒绝，问答、计划模式对变更类工具的拦截同样生效；`run_code` 自身按变更类工具审批。单次脚本最多 200 次调用、同时 3 个、默认 600 秒。Java 与 Node SDK 同日做相同修改。详见[代码模式](docs/code-mode.md)。
+
 ### 变更（交付文件提示词改走系统提示词，2026-12-18）
 
 - 数字员工挂了文件交付能力时，不再把「需要交给用户的文件，请调用 `deliver_file` 工具发送给用户。」拼在任务正文末尾，而是通过 `client_instructions` 随每个请求发送，由服务端注入系统提示词（**行为变更**）。任务正文与用户消息里不再出现这句话；Worker 的所有会话都带上这句提示，不再限于派发任务。
