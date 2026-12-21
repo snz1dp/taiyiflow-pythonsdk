@@ -433,9 +433,7 @@ class PersistentWorkerAuth(WorkerAuth):
         base_url = self._base_url or ""
         try:
             session_data = _successful_data(
-                await self._client.post(
-                    self._base_url + "/sso", data={"websso_token": ticket}
-                ),
+                await self._client.post(self._base_url + "/sso", data={"websso_token": ticket}),
                 base_url,
             )
             session_token = _required_text(session_data, "access_token")

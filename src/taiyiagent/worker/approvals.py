@@ -165,10 +165,7 @@ class WorkerApprovalHook(PermissionHook):
         if policy_result.decision is not PermissionDecision.ASK:
             return policy_result
         if self._approval_handler is None:
-            if (
-                self._channel is ApprovalChannel.PLATFORM
-                and self._approval_forwarder is not None
-            ):
+            if self._channel is ApprovalChannel.PLATFORM and self._approval_forwarder is not None:
                 return await self._approval_forwarder.evaluate(
                     session_id, tool_call, policy_result.reason
                 )
