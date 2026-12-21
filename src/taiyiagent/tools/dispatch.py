@@ -51,16 +51,17 @@ class ToolDispatcher:
         *,
         tool_hooks: list[ToolExecutionHook] | None = None,
         permission_hooks: list[PermissionHook] | None = None,
+        pre_approved: bool = False,
     ) -> ToolResult:
         otel = self._otel
         if otel is None:
-            return await self._dispatch(context, call, tool_hooks, permission_hooks)
+            return await self._dispatch(context, call, tool_hooks, permission_hooks, pre_approved)
         span = otel.begin_tool(call)
         started = time.monotonic()
         result: ToolResult | None = None
         error: BaseException | None = None
         try:
-            result = await self._dispatch(context, call, tool_hooks, permission_hooks)
+            result = await self._dispatch(context, call, tool_hooks, permission_hooks, pre_approved)
             return result
         except asyncio.CancelledError as exc:
             error = exc
@@ -77,6 +78,7 @@ class ToolDispatcher:
         call: ToolCall,
         tool_hooks: list[ToolExecutionHook] | None = None,
         permission_hooks: list[PermissionHook] | None = None,
+        pre_approved: bool = False,
     ) -> ToolResult:
         tool_hooks = tool_hooks or []
         permission_hooks = permission_hooks or []
@@ -90,7 +92,9 @@ class ToolDispatcher:
             )
 
         try:
-            decision = await self._check_permission(context.session_id, call, permission_hooks)
+            decision = await self._check_permission(
+                context.session_id, call, permission_hooks, pre_approved
+            )
         except ApprovalSuspended as suspended:
             return ToolResult.suspended(
                 call.id,
@@ -136,10 +140,14 @@ class ToolDispatcher:
         session_id: str,
         call: ToolCall,
         hooks: list[PermissionHook],
+        pre_approved: bool = False,
     ) -> Approval:
         if self.permission_hook is None:
             approval = await self._apply_decision(
-                session_id, call, PermissionResult(self.permission_policy.decide(call))
+                session_id,
+                call,
+                PermissionResult(self.permission_policy.decide(call)),
+                pre_approved,
             )
             if approval.decision is PermissionDecision.DENY:
                 return approval
@@ -160,17 +168,23 @@ class ToolDispatcher:
                 raise
             except Exception as exc:
                 return Approval(PermissionDecision.DENY, f"Permission check failed: {redact(exc)}")
-            approval = await self._apply_decision(session_id, call, decision)
+            approval = await self._apply_decision(session_id, call, decision, pre_approved)
             if approval.decision is PermissionDecision.DENY:
                 return approval
         return Approval(PermissionDecision.ALLOW)
 
     async def _apply_decision(
-        self, session_id: str, call: ToolCall, decision: PermissionResult
+        self,
+        session_id: str,
+        call: ToolCall,
+        decision: PermissionResult,
+        pre_approved: bool = False,
     ) -> Approval:
         if decision.decision is PermissionDecision.DENY:
             return Approval(PermissionDecision.DENY, decision.reason or "Permission denied by hook")
-        if decision.decision is PermissionDecision.ALLOW:
+        # A pre-approved call (a code mode script's own call, already gated by the
+        # outer run_code permission) skips the user prompt; DENY still applies.
+        if decision.decision is PermissionDecision.ALLOW or pre_approved:
             return Approval(PermissionDecision.ALLOW)
         try:
             return await self.approvals.wait_for(session_id, call.id, self.permission_timeout)

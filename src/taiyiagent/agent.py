@@ -36,6 +36,7 @@ from .models import (
     ToolCall,
 )
 from .plugins import (
+    CodeModePlugin,
     FileDelivery,
     MediaUnderstandingPlugin,
     PluginManager,
@@ -58,6 +59,7 @@ from .skills import (
     validate_skill_package_payloads,
 )
 from .tools import (
+    CodeModeToolClient,
     FileReportOutbox,
     InMemoryReportOutbox,
     OutboxStatus,
@@ -66,6 +68,16 @@ from .tools import (
     ToolDispatcher,
     ToolResultReporter,
     reconcile_outbox_dead_letters,
+)
+from .tools.code_mode import (
+    RUN_CODE_TOOL_NAME,
+    append_code_mode_instructions,
+    build_code_mode_instructions,
+    code_mode_available_tools,
+    filter_code_mode_direct_tools,
+    resolve_code_mode_enabled,
+    run_code_tool_definition,
+    string_list,
 )
 from .transport import (
     ExecutionController,
@@ -150,6 +162,7 @@ class TaiyiAgent:
         enable_media_tools: bool | None = None,
         user_interaction_handler: UserInteractionHandler | None = None,
         enable_request_user_action: bool = False,
+        code_mode_enabled: bool = False,
         skill_supplier: SkillSupplier | None = None,
         default_skill_names: list[str] | tuple[str, ...] = (),
         skill_manager: SkillManager | None = None,
@@ -212,6 +225,9 @@ class TaiyiAgent:
         self.stream_idle_timeout = stream_idle_timeout
         self.tool_execution_timeout = tool_execution_timeout
         self.permission_policy = _enum_value(PermissionPolicy, permission_policy)
+        # Code mode (代码编排): off by default; a session may override it per
+        # AgentSession.code_mode_override. Execution tools then move behind run_code.
+        self.code_mode_enabled = code_mode_enabled
         self.permission_gate = PermissionGate(
             permission_settings
             if permission_settings is not None
@@ -302,6 +318,7 @@ class TaiyiAgent:
         )
         self.sessions = SessionManager(self, max_sessions)
         self.plugins = PluginManager()
+        self._code_mode = CodeModeToolClient(self.rest)
         self.skill_supplier = skill_supplier
         self.default_skill_names = tuple(default_skill_names)
         # Worker-only ledger for task output files (plugins.delivery); None for
@@ -334,6 +351,11 @@ class TaiyiAgent:
             MediaUnderstandingPlugin.register(self.plugins, self.rest)
         if enable_request_user_action:
             RequestUserActionPlugin.register(self.plugins, self.support_suspend)
+        CodeModePlugin.register(
+            self.plugins,
+            client=self._code_mode,
+            client_tool_groups=lambda: self.client_tool_groups,
+        )
         self.browser_runtime: BrowserRuntime | None = register_browser_tools(
             self.plugins, self.rest, browser_settings or BrowserSettings.disabled()
         )
@@ -636,8 +658,15 @@ class TaiyiAgent:
                 allowed_tools,
                 self.permission_policy,
             )
+        code_mode = request.request_type == "agent" and resolve_code_mode_enabled(
+            self.code_mode_enabled, session.code_mode_override
+        )
+        if not code_mode:
+            supply = [item for item in supply if _item_name(item) != RUN_CODE_TOOL_NAME]
+        elif not any(_item_name(item) == RUN_CODE_TOOL_NAME for item in supply):
+            supply = [*supply, run_code_tool_definition()]
         session.run_context.available_tools = deepcopy(supply)
-        request.available_tools = supply
+        request.available_tools = deepcopy(supply)
         # Client tools bind to the model only through client_mcp_servers;
         # available_tools alone is a server-side MCP tool-ID selector and the
         # backend silently drops definition objects there (Java ToolCatalog
@@ -679,6 +708,8 @@ class TaiyiAgent:
         # parity). The backend resume path restores client_mcp_servers from the
         # persisted origin_message and ignores the recovery first frame; the
         # snapshot keeps the SDK wire contract complete regardless.
+        if code_mode:
+            await self._apply_code_mode(session, request, flow_id)
         session.run_context.client_mcp_servers = deepcopy(request.client_mcp_servers)
         if self.skill_supplier is not None and request.client_skill_packages is None:
             query = SkillQuery(
@@ -719,6 +750,49 @@ class TaiyiAgent:
             request, self.workspace_for(flow_id, session.session_id), self.client_kind
         )
         session.run_context.last_request = request.model_copy(deep=True)
+
+    async def _apply_code_mode(
+        self, session: AgentSession, request: ChatRequest, flow_id: str
+    ) -> None:
+        servers: dict[str, Any] = dict(request.client_mcp_servers or {})
+        local = [
+            item for item in servers.get("local", []) if _item_name(item) != RUN_CODE_TOOL_NAME
+        ]
+        servers["local"] = [*local, run_code_tool_definition()]
+        script_names = set(code_mode_available_tools(servers))
+        others = [
+            item
+            for item in request.available_tools or []
+            if _item_name(item) is None
+            or (
+                _item_name(item) not in script_names
+                and f"c_local_{_item_name(item)}" not in script_names
+            )
+        ]
+        request.available_tools = [*script_names, *others]
+        request.client_mcp_servers = filter_code_mode_direct_tools(servers)
+        server_tools: list[dict[str, Any]] = []
+        try:
+            server_tools = await self._code_mode.list_tools(
+                flow_id=flow_id,
+                session_id=session.session_id,
+                client_type=self.client_type,
+                client_tools=sorted(script_names),
+                knowledge_scopes=string_list(request.knowledge_scopes),
+                knowledge_docs=string_list(request.knowledge_docs),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - discovery is best effort
+            log.warning("Unable to discover code mode server tools: %s", redact(exc))
+        request.client_instructions = append_code_mode_instructions(
+            request.client_instructions,
+            build_code_mode_instructions(
+                server_tools,
+                servers,
+                subtask=request.parent_id is not None,
+            ),
+        )
 
     def _new_stream_watchdog(self) -> StreamIdleWatchdog:
         derived = StreamIdleWatchdog.derive_tool_timeout(self.plugins.max_tool_execution_time())
@@ -836,6 +910,21 @@ class TaiyiAgent:
             except ValueError as exc:
                 raise ProtocolError("Invalid client tool event") from exc
             call.run_id = call.run_id or session.run_context.run_id
+            tool_hooks = [*self._tool_hooks, *session._tool_hooks]
+            permission_hooks = [*self._permission_hooks, *session._permission_hooks]
+            context: ToolExecutionContext
+
+            def dispatch_script_call(script_call: ToolCall) -> Any:
+                # The outer run_code already passed the gate; the script's own
+                # calls keep the hook chain but skip a second user prompt.
+                return self.tools.dispatch(
+                    context,
+                    script_call,
+                    tool_hooks=tool_hooks,
+                    permission_hooks=permission_hooks,
+                    pre_approved=True,
+                )
+
             context = ToolExecutionContext(
                 session_id=session.session_id,
                 run_id=call.run_id,
@@ -847,6 +936,7 @@ class TaiyiAgent:
                 allowed_tools=_request_tool_names(session.run_context.last_request),
                 workspace=self.workspace_for(flow_id, session.session_id),
                 cancellation_requested=lambda: cancellation.cancelled,
+                dispatch_script_call=dispatch_script_call,
                 capabilities={
                     "requested_skill_names": list(session.run_context.requested_skill_names),
                     "skill_diagnostics": list(session.run_context.skill_diagnostics),
@@ -867,8 +957,8 @@ class TaiyiAgent:
             result = await self.tools.dispatch(
                 context,
                 call,
-                tool_hooks=[*self._tool_hooks, *session._tool_hooks],
-                permission_hooks=[*self._permission_hooks, *session._permission_hooks],
+                tool_hooks=tool_hooks,
+                permission_hooks=permission_hooks,
             )
             # Late results after abort/pause must not drive a terminated run; the server
             # marks unfinished calls cancelled at its cancel/pause checkpoint.
@@ -916,6 +1006,14 @@ async def _drain_stored_report(stream: SessionStream) -> None:
         log.warning("Stored-report resume stream failed", exc_info=True)
     finally:
         await stream.aclose()
+
+
+def _item_name(item: Any) -> str | None:
+    if isinstance(item, str):
+        return item.strip() or None
+    if isinstance(item, Mapping) and isinstance(item.get("name"), str):
+        return item["name"].strip() or None
+    return None
 
 
 def _request_tool_names(request: ChatRequest | None) -> frozenset[str] | None:

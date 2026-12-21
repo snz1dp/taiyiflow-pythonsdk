@@ -70,6 +70,7 @@ from .models import (
 from .observability import JsonLogFormatter, RedactingFormatter, setup_json_logging
 from .plugins import (
     AskUserPlugin,
+    CodeModePlugin,
     ImageUnderstandingService,
     InteractionImage,
     InteractionQuestion,
@@ -119,9 +120,12 @@ from .skills import (
     SkillTools,
 )
 from .tools import (
+    RUN_CODE_TOOL_NAME,
     Approval,
     ApprovalBroker,
     CheckpointToolResultsAdapter,
+    CodeModeError,
+    CodeModeToolClient,
     FileReportOutbox,
     InMemoryReportOutbox,
     OutboxEntry,
@@ -134,6 +138,7 @@ from .tools import (
     ReportStatus,
     ToolDispatcher,
     ToolResultReporter,
+    resolve_code_mode_enabled,
 )
 from .transport import (
     CollaborationTaskClient,
@@ -193,6 +198,9 @@ __all__ = [
     "ClientSkillFile",
     "ClientSkillPackage",
     "CheckpointToolResultsAdapter",
+    "CodeModeError",
+    "CodeModePlugin",
+    "CodeModeToolClient",
     "CloseCode",
     "CollaborationPlugin",
     "CollaborationTaskClient",
@@ -252,6 +260,8 @@ __all__ = [
     "ReconcileVerdict",
     "RecoveryError",
     "RecoveryPolicy",
+    "resolve_code_mode_enabled",
+    "resolve_code_mode_enabled",
     "RedactingFormatter",
     "ReportConflictError",
     "ReportOutcome",
@@ -313,6 +323,7 @@ __all__ = [
     "ToolCategory",
     "ToolDecisionResult",
     "ToolDefinition",
+    "RUN_CODE_TOOL_NAME",
     "ToolDispatcher",
     "ToolExecutionContext",
     "ToolExecutionError",

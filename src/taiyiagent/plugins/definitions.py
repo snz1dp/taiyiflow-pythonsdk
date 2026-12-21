@@ -13,6 +13,7 @@ def tool_definition(
     *,
     required: Iterable[str] = (),
     feature: str | None = None,
+    extras: Mapping[str, Any] | None = None,
 ) -> ToolDefinition:
     schema: dict[str, Any] = {
         "type": "object",
@@ -22,4 +23,4 @@ def tool_definition(
     required_names = list(required)
     if required_names:
         schema["required"] = required_names
-    return ToolDefinition(name, description, schema, feature)
+    return ToolDefinition(name, description, schema, feature, extras or {})

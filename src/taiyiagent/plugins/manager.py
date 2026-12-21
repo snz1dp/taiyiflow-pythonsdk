@@ -4,7 +4,7 @@ import inspect
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -22,19 +22,24 @@ class ToolDefinition:
     description: str
     input_schema: Mapping[str, Any]
     required_feature: str | None = None
+    extras: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.name.strip() or not self.description.strip():
             raise ValueError("Tool name and description are required")
         if not isinstance(self.input_schema, Mapping):
             raise ValueError("Tool input_schema must be an object")
+        if not isinstance(self.extras, Mapping):
+            raise ValueError("Tool extras must be an object")
         object.__setattr__(self, "input_schema", deepcopy(dict(self.input_schema)))
+        object.__setattr__(self, "extras", deepcopy(dict(self.extras)))
 
     def to_json(self) -> dict[str, Any]:
         return {
             "name": self.name,
             "description": self.description,
             "input_schema": deepcopy(dict(self.input_schema)),
+            **deepcopy(dict(self.extras)),
         }
 
 
@@ -51,6 +56,9 @@ class ToolExecutionContext:
     workspace: Path | None = None
     cancellation_requested: Callable[[], bool] | None = None
     capabilities: Mapping[str, Any] | None = None
+    # Code mode: dispatches one script-issued client tool call through the normal
+    # dispatcher chain (hooks, permission policy) and returns its result.
+    dispatch_script_call: Callable[[ToolCall], Awaitable[ToolResult]] | None = None
 
 
 ToolHandler = Callable[

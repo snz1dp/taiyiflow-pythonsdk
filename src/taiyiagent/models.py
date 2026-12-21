@@ -419,6 +419,8 @@ class ToolCall(WireModel):
     session_id: str | None = None
     run_id: str | None = None
     message_id: str | None = None
+    # Server run budget of the tool event, read by code mode to cap the script.
+    timeout_seconds: float | None = None
 
     @property
     def arguments_dict(self) -> dict[str, Any]:
@@ -454,6 +456,12 @@ class ToolCall(WireModel):
             session_id=str(context.get("session_id") or default_session_id),
             run_id=context.get("run_id"),
             message_id=context.get("message_id"),
+            timeout_seconds=(
+                timeout_seconds
+                if isinstance(timeout_seconds := event.data.get("timeout_seconds"), (int, float))
+                and not isinstance(timeout_seconds, bool)
+                else None
+            ),
         )
 
 

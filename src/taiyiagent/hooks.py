@@ -132,6 +132,7 @@ _READONLY_PREFIXES = {
 }
 
 MUTATING_TOOLS = {
+    "run_code",
     "shell",
     "bash",
     "execute_command",

@@ -45,6 +45,7 @@ from .tools import (
     PlatformResultReconciler,
     ReconcileVerdict,
 )
+from .tools.code_mode import CodeModeOverride, validate_code_mode_override
 from .tools.outbox import PreparedToolResults, entry_id
 from .transport.websocket import StreamClosedError
 from .watchdog import StreamIdleWatchdog
@@ -218,9 +219,11 @@ class AgentSession:
         tool_hooks: list[ToolExecutionHook] | None = None,
         permission_hooks: list[PermissionHook] | None = None,
         session_hooks: list[SessionHook] | None = None,
+        code_mode_override: CodeModeOverride = None,
     ) -> None:
         self._agent = agent
         self._session_id = session_id
+        self._code_mode_override = validate_code_mode_override(code_mode_override)
         self._stream_hooks = stream_hooks or []
         self._tool_hooks = tool_hooks or []
         self._permission_hooks = permission_hooks or []
@@ -248,6 +251,15 @@ class AgentSession:
     @property
     def session_id(self) -> str:
         return self._session_id
+
+    @property
+    def code_mode_override(self) -> CodeModeOverride:
+        """Session-level code mode switch (``"on"``/``"off"``/``None`` = agent default)."""
+        return self._code_mode_override
+
+    @code_mode_override.setter
+    def code_mode_override(self, value: CodeModeOverride) -> None:
+        self._code_mode_override = validate_code_mode_override(value)
 
     @property
     def state(self) -> SessionState:
