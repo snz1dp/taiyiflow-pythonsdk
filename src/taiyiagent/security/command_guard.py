@@ -415,6 +415,29 @@ def guard(
     return message
 
 
+def guard_sensitive_paths(
+    command: str | None, analysis: AnalysisResult | None = None
+) -> str | None:
+    """Return the deny message when the command touches credential-class sensitive paths.
+
+    Unlike :func:`guard` (AUTO-only), this check also runs before the CONFIRM-mode
+    confirmation prompt: credential paths must be rejected even if the user would
+    confirm, mirroring taiyiflow-electron security.js. Explicit allow rules remain
+    an administrator escape hatch and are evaluated before this check by the gate.
+    """
+    if analysis is None:
+        analysis = analyze(command)
+    if analysis is None:
+        return None
+    preview = (command or "").strip().lower()
+    message = _sensitive_file_message(analysis, preview)
+    if message is None:
+        return None
+    return message.replace(
+        "当前为自动模式，拒绝执行。", "凭据类敏感路径受保护，用户确认也无法放行，拒绝执行。"
+    )
+
+
 def _budget_exhausted(analysis: AnalysisResult) -> bool:
     return any(reason in _BUDGET_EXHAUSTION_REASONS for reason in analysis.reasons)
 

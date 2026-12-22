@@ -19,7 +19,7 @@ from typing import Any
 
 from ..hooks import PermissionDecision, PermissionHook, PermissionPolicy, PermissionResult
 from ..models import ToolCall
-from .command_guard import OVERFLOW_ANALYSIS_LIMITS, guard, guard_loader_env
+from .command_guard import OVERFLOW_ANALYSIS_LIMITS, guard, guard_loader_env, guard_sensitive_paths
 from .permission import (
     BrowserPermissionMode,
     PermissionRule,
@@ -96,6 +96,10 @@ class PermissionGate(PermissionHook):
                     if message is not None
                     else PermissionResult(PermissionDecision.ALLOW)
                 )
+            # 凭据类敏感路径在确认前硬拒绝：用户确认也不能放行（对齐 Electron security.js）
+            sensitive = guard_sensitive_paths(command, analysis)
+            if sensitive is not None:
+                return PermissionResult(PermissionDecision.DENY, sensitive)
             reasons = ", ".join(analysis.reasons)
             return PermissionResult(
                 PermissionDecision.ASK, f"命令无法完全解析 ({reasons})，需确认未覆盖的命令规则"
@@ -119,6 +123,10 @@ class PermissionGate(PermissionHook):
             if message is not None:
                 return PermissionResult(PermissionDecision.DENY, message)
             return PermissionResult(PermissionDecision.ALLOW)
+        # CONFIRM 档：凭据类敏感路径在确认前硬拒绝（显式 allow 规则已在上方豁免）
+        sensitive = guard_sensitive_paths(command, analysis)
+        if sensitive is not None:
+            return PermissionResult(PermissionDecision.DENY, sensitive)
         if not mutating:
             return PermissionResult(PermissionDecision.ALLOW)
         return PermissionResult(PermissionDecision.ASK)

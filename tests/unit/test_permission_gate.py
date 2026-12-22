@@ -817,3 +817,52 @@ def test_structured_args_beyond_candidate_budget_are_reanalysed_for_the_guard() 
         id="tc-1", name="shell", arguments={"command": "xargs", "args": ["xargs"] * 200 + ["sudo"]}
     )
     assert g.decide(tool_call).decision is PermissionDecision.DENY
+
+
+# --- credential-path hard deny before confirmation (CONFIRM mode, aligned with Electron) ---
+
+
+def test_confirm_denies_sensitive_read_before_confirmation() -> None:
+    g = gate(PermissionPolicy.CONFIRM)
+    result = g.decide(call("shell", "cat ~/.ssh/id_rsa"))
+    assert result.decision is PermissionDecision.DENY
+    assert result.reason and "用户确认也无法放行" in result.reason
+
+
+def test_confirm_denies_sensitive_write_before_confirmation() -> None:
+    # 守卫按可执行名识别敏感访问（tee/cp 在清单内，echo 重定向不在），与 AUTO 档口径一致
+    g = gate(PermissionPolicy.CONFIRM)
+    assert g.decide(call("shell", "tee ~/.zshrc < payload")).decision is PermissionDecision.DENY
+
+
+def test_confirm_denies_sensitive_read_even_for_non_mutating_command() -> None:
+    # ls 非变更命令在 CONFIRM 下原本直接 ALLOW，凭据路径同样必须硬拒绝
+    g = gate(PermissionPolicy.CONFIRM)
+    assert g.decide(call("shell", "ls ~/.ssh/")).decision is PermissionDecision.DENY
+
+
+def test_confirm_denies_sensitive_path_in_wrapped_command() -> None:
+    # 包装命令（bash -c）展开后仍命中敏感路径，CONFIRM 下同样硬拒绝
+    g = gate(PermissionPolicy.CONFIRM)
+    result = g.decide(call("shell", "bash -c 'cat ~/.ssh/id_rsa'"))
+    assert result.decision is PermissionDecision.DENY
+
+
+def test_confirm_allow_rule_remains_admin_escape_hatch_for_sensitive_paths() -> None:
+    # 显式 allow 规则是管理员豁免通道，保持可绕过（与既有 allow 语义一致）
+    g = gate(PermissionPolicy.CONFIRM, rule("allow", "shell"))
+    assert g.decide(call("shell", "cat ~/.ssh/id_rsa")).decision is PermissionDecision.ALLOW
+
+
+def test_confirm_benign_commands_keep_asking() -> None:
+    g = gate(PermissionPolicy.CONFIRM)
+    assert g.decide(call("shell", "cat README.md")).decision is PermissionDecision.ASK
+    assert g.decide(call("shell", "ls -la")).decision is PermissionDecision.ASK
+
+
+def test_auto_sensitive_deny_message_unchanged() -> None:
+    # AUTO 档守卫文案与行为保持不变
+    g = gate(PermissionPolicy.AUTO)
+    result = g.decide(call("shell", "cat ~/.ssh/id_rsa"))
+    assert result.decision is PermissionDecision.DENY
+    assert result.reason and "当前为自动模式" in result.reason
