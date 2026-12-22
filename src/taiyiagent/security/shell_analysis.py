@@ -646,6 +646,11 @@ def _tokenize(state: _State, raw: str) -> list[list[str]]:
                 if after < length and raw[after] == "&":
                     operator += "&"
                     consumed += 1
+                elif c == ">" and after < length and raw[after] == "|":
+                    # bash >| forces overwrite under noclobber; keep it in the operator
+                    # token so the target stays a redirect target instead of a new command.
+                    operator += "|"
+                    consumed += 1
             prefix = "".join(current)
             fd_prefix = token_started and bool(prefix) and all(ch in "0123456789" for ch in prefix)
             if fd_prefix:

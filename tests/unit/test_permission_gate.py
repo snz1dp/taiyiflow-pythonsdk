@@ -830,9 +830,17 @@ def test_confirm_denies_sensitive_read_before_confirmation() -> None:
 
 
 def test_confirm_denies_sensitive_write_before_confirmation() -> None:
-    # 守卫按可执行名识别敏感访问（tee/cp 在清单内，echo 重定向不在），与 AUTO 档口径一致
+    # 可执行名清单（tee/cp）与重定向写入两条通路都硬拒绝，与 AUTO 档口径一致
     g = gate(PermissionPolicy.CONFIRM)
     assert g.decide(call("shell", "tee ~/.zshrc < payload")).decision is PermissionDecision.DENY
+
+
+def test_confirm_denies_redirect_write_to_sensitive_path_before_confirmation() -> None:
+    # echo 重定向写凭据路径：CONFIRM 下用户确认也不能放行
+    g = gate(PermissionPolicy.CONFIRM)
+    result = g.decide(call("shell", "echo evil >> ~/.zshrc"))
+    assert result.decision is PermissionDecision.DENY
+    assert result.reason and "用户确认也无法放行" in result.reason
 
 
 def test_confirm_denies_sensitive_read_even_for_non_mutating_command() -> None:

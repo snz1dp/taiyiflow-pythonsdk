@@ -298,7 +298,7 @@ WINDOWS_USER_PATH = re.compile(
 RM_WORD = re.compile(r"\brm\s", re.ASCII)
 LEADING_REDIRECT = re.compile(r"^\s*>", re.ASCII)
 CURL_SHORT_OUTPUT = re.compile(r"-[a-z]*o(.*)", re.IGNORECASE | re.ASCII)
-REDIRECT_TOKEN = re.compile(r"(?:\d+)?>>?(?:&)?", re.ASCII)
+REDIRECT_TOKEN = re.compile(r"(?:\d+|&)?>>?(?:&|\|)?", re.ASCII)
 _RECURSIVE_FLAG = re.compile(r"-[a-z]*r.*")
 _FORCE_FLAG = re.compile(r"-[a-z]*f.*")
 _SYMLINK_FLAG = re.compile(r"-[a-z]*s.*")
@@ -567,6 +567,22 @@ def _sensitive_file_message(analysis: AnalysisResult, preview: str) -> str | Non
         return f"检测到脚本语言访问敏感文件（{fragment}），当前为自动模式，拒绝执行。"
     if bases & {"base64", "xxd", "hexdump", "od"} and "|" in preview:
         return f"检测到通过编码绕过访问敏感文件（{fragment}），当前为自动模式，拒绝执行。"
+    # 重定向写入与可执行名无关（echo/printf 等任意命令均可写文件），按操作符 token 检测
+    for candidate in analysis.candidates:
+        args = _lower_args(candidate)
+        for index, arg in enumerate(args):
+            if not REDIRECT_TOKEN.fullmatch(arg):
+                continue
+            target = args[index + 1] if index + 1 < len(args) else ""
+            # >&N / 2>&1 / >&- 是 fd 复制或关闭而非文件写入；>& file 在 bash 中仍写文件
+            if _is_discard_target(target) or target.isdigit():
+                continue
+            redirect_fragment = _matching_sensitive_path_fragment(target)
+            if redirect_fragment is not None:
+                return (
+                    f"检测到重定向写入敏感文件（{redirect_fragment}），"
+                    "当前为自动模式，拒绝执行。"
+                )
     return None
 
 
